@@ -204,3 +204,31 @@ def test_external_field_scf_cg_agreement_and_restart(helium, sign, tmp_path):
     restored.kernel(mo_coeff=cg.mo_coeff, mo_occ=cg.mo_occ)
     assert restored.converged
     np.testing.assert_allclose(restored.polarization(), cg.polarization(), atol=2e-10, rtol=0)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('solver', ['scf','cg'])
+def test_iterations_only_active_and_final_complete(helium, solver, monkeypatch):
+    from gpu4pyscf.pbc.properties.external_field.field_state import FieldState
+    events=[]
+    original=FieldState.evaluate
+    def observe(self, *args, **kwargs):
+        result=original(self,*args,**kwargs)
+        events.append((kwargs.get('full_polarization', True),result))
+        return result
+    monkeypatch.setattr(FieldState,'evaluate',observe)
+    ef=apply(helium,field=[0.,0.,1e-4],solver=solver)
+    ef.conv_tol_grad=1e-9
+    ef.conv_tol_dm=1e-8
+    ef.max_cycle=150
+    ef.kernel()
+    assert ef.converged and not ef._active_only
+    assert events[0][0] and events[-1][0]
+    partial=[r for full,r in events if not full]
+    assert partial and all(r.links[:2]==(None,None) for r in partial)
+    assert all(r.polarization is None for r in partial)
+    assert ef._result.polarization_complete
+    assert all(p is not None for p in ef._field_state.branch)
+    assert ef.polarization().shape==(3,)
+    assert ef.history[-1]['polarization_complete']
+    assert all(row['polarization'] is None for row in ef.history[:-1])

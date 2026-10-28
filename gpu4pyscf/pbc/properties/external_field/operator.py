@@ -25,17 +25,20 @@ class LinkGradient:
     dual_backward: tuple
     gradient: object
 
-def evaluate(state, coeff):
+def evaluate(state, coeff, directions=None):
     """Return M, inverse M, Q+/- and G_E for occupied coefficients.
 
     The covariant action G_E contributes to F C. For closed-shell orbitals,
     dH = 4/nk Re sum(dC.conj() * G_E). No Hamiltonian is constructed.
+    directions selects lattice-string indices; uncomputed entries in the
+    three-element link/inverse/dual tuples are None. Defaults to all three.
     """
 
     c = cp.asarray(coeff)
-    links, inverse, forward, backward = [], [], [], []
+    directions = range(3) if directions is None else directions
+    links, inverse, forward, backward = ([None]*3 for _ in range(4))
     gradient = cp.zeros_like(c, dtype=cp.complex128)
-    for d in range(3):
+    for d in directions:
         t = cp.asarray(state.ao_links[d])
         n, prev = state.neighbors[d], state.previous[d]
         y = t @ c[n]
@@ -50,10 +53,10 @@ def evaluate(state, coeff):
         qm = ym @ inv[prev].conj().swapaxes(-1, -2)
         if d in state.active:
             gradient += state.gamma[d] * (qm - qp)
-        links.append(m)
-        inverse.append(inv)
-        forward.append(qp)
-        backward.append(qm)
+        links[d] = m
+        inverse[d] = inv
+        forward[d] = qp
+        backward[d] = qm
     return LinkGradient(tuple(links), tuple(inverse), tuple(forward),
                         tuple(backward), gradient)
 
