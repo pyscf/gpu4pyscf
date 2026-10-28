@@ -67,6 +67,7 @@ class ExternalFieldSCF(ExternalField):
         self.converged = False
         self.e_ks = self.e_field = None
         self._field_running = False
+        self._active_only = False
         self.time_reversal_symmetry = False
         self._user_check_convergence = getattr(mf, "check_convergence", None)
 
@@ -137,13 +138,16 @@ class ExternalFieldSCF(ExternalField):
 
         Trial evaluation does not commit a Berry branch or diagonalize H_E.
         Return (enthalpy, KS energy, density, KS Fock, field result, vo gradient).
+        During SCF/CG only active string directions are evaluated; outside
+        the solver this callback returns complete three-component polarization.
         """
         dm = super().make_rdm1(coeff, self.mo_occ)
         v = super().get_veff(self.cell, dm)
         f = self.hcore + v
         e_ks = float(super().energy_tot(dm, self.hcore, v))
         result = self._field_state.evaluate(coeff[:, :, :self.nocc], self.overlap,
-            reference=reference, with_hamiltonian=with_operator)
+            reference=reference, with_hamiltonian=with_operator,
+            full_polarization=not self._active_only)
         g = orbital_gradient(coeff, self.nocc, f, result.gradient)
         return e_ks+result.enthalpy, e_ks, dm, f, result, g
 
@@ -166,6 +170,31 @@ class ExternalFieldSCF(ExternalField):
         self.cycles = len(self.history)
 
     def kernel(self, dm0=None, mo_coeff=None, mo_occ=None, **kwargs):
+        # Establish a complete initial branch once, update active directions
+        # throughout SCF/CG, then restore complete observables on convergence.
+        self._active_only = False
+        try:
+            self._kernel(dm0, mo_coeff, mo_occ, **kwargs)
+        finally:
+            self._active_only = False
+        if (self.converged and self._field_state is not None
+                and not self._result.polarization_complete):
+            # Complete Berry observables at the accepted stationary orbitals;
+            # no additional KS density/J/XC evaluation is needed here.
+            self._result = self._field_state.evaluate(
+                self.mo_coeff[:, :, :self.nocc], self.overlap,
+                reference=self._branch, full_polarization=True)
+            self._field_state.accept(self._result)
+            self._branch = self._result.phases
+            self.e_field = self._result.enthalpy
+            self.e_tot = self.e_ks+self.e_field
+            self.scf_summary.update(e_field=self.e_field)
+            if self.history:
+                self.history[-1].update(polarization=self.polarization().tolist(),
+                                        polarization_complete=True)
+        return self.e_tot
+
+    def _kernel(self, dm0=None, mo_coeff=None, mo_occ=None, **kwargs):
         self.history = []
         self.converged = False
         if mo_coeff is None:
@@ -181,9 +210,11 @@ class ExternalFieldSCF(ExternalField):
         c = self._initialize_field(mo_coeff, mo_occ)
         state = self.evaluate_orbitals(c, self._initial_branch, True)
         self._accept(c, state)
+        self._initial_branch = self._branch
         if not np.any(self.field):
             self.converged = self._scf.converged
             return self.e_tot
+        self._active_only = True
         if self.solver == 'cg' or self.orbital_optimizer is not None:
             from .optimizer import minimize, LineSearchError
             optimizer = self.orbital_optimizer or minimize
@@ -228,7 +259,7 @@ class ExternalFieldSCF(ExternalField):
             self._density_norm = float(cp.asnumpy(cp.linalg.norm(dm-self._last_dm)))
             self._last_dm = dm
             result = self._field_state.evaluate(mo_coeff[:, :, :self.nocc], self.overlap,
-                                                reference=self._branch)
+                reference=self._branch, full_polarization=not self._active_only)
             self._field_state.accept(result)
             self._result, self._branch = result, result.phases
         return dm
@@ -285,7 +316,9 @@ class ExternalFieldSCF(ExternalField):
                    e_ks=self.e_ks, delta_e=float(env['e_tot']-env['last_hf_e']),
                    gradient_norm=float(cp.asnumpy(cp.linalg.norm(g))),
                    density_norm=float(cp.asnumpy(env['norm_ddm'])),
-                   polarization=self.polarization().tolist())
+                   polarization=(None if self._result.polarization is None else
+                                 self._result.polarization.tolist()),
+                   polarization_complete=self._result.polarization_complete)
         self.history.append(row)
         if callback:
             callback(env)
@@ -297,7 +330,9 @@ class ExternalFieldSCF(ExternalField):
                    delta_e=float(state[0]-old[0]),
                    gradient_norm=float(cp.asnumpy(cp.linalg.norm(state[5]))),
                    density_norm=float(cp.asnumpy(cp.linalg.norm(state[2]-old[2]))),
-                   polarization=state[4].polarization.tolist())
+                   polarization=(None if state[4].polarization is None else
+                                 state[4].polarization.tolist()),
+                   polarization_complete=state[4].polarization_complete)
         self.history.append(row)
         logger.info(self, 'external-field cg cycle %d H=%.12g |g|=%.3g |dD|=%.3g',
                     cycle+1, row['enthalpy'], row['gradient_norm'], row['density_norm'])
@@ -327,8 +362,15 @@ class ExternalFieldSCF(ExternalField):
         raise NotImplementedError("External-field Hessian is not implemented")
 
     def polarization(self):
+        """Return complete Cartesian polarization after convergence.
+
+        Iteration callbacks expose polarization=None and
+        polarization_complete=False until the final completion step.
+        """
         if self._branch is None:
             raise RuntimeError('Run kernel before requesting polarization')
+        if not self._result.polarization_complete:
+            raise RuntimeError('Full polarization is available after convergence')
         return self._result.polarization.copy()
 
     def save_branch(self, path):

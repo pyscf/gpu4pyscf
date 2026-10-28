@@ -35,6 +35,7 @@ class FieldResult:
     links: tuple
     dual_forward: tuple
     dual_backward: tuple
+    polarization_complete: bool = True
 
 
 class FieldState:
@@ -64,7 +65,7 @@ class FieldState:
 
     def _build_links(self):
         from gpu4pyscf.pbc.df import ft_ao
-        from ..berry.overlap import _commensurate_bvk_mesh
+        from ..berry.overlap import _commensurate_bvkmesh as _commensurate_bvk_mesh
         top = self.topology
         steps = np.array([top.reciprocal_step(d) for d in range(3)])
         opt = ft_ao.FTOpt(self.cell, _commensurate_bvk_mesh(self.cell, top.kpts, top.kmesh))
@@ -73,7 +74,14 @@ class FieldState:
         return raw.conj().swapaxes(-1, -2).swapaxes(0, 1)
 
     def evaluate(self, coeff, overlap, reference=None, spin_factor=2,
-                 with_hamiltonian=True):
+                 with_hamiltonian=True, full_polarization=True):
+        """Evaluate all directions, or only active directions during iteration.
+
+        Inactive phases retain their reference for final branch matching but
+        are not recomputed in partial results. electronic/polarization are
+        None until all directions have been evaluated; the active-direction
+        electric enthalpy and orbital gradient remain complete.
+        """
         if self.ao_links is None:
             self.ao_links = self._build_links()
 
@@ -85,25 +93,35 @@ class FieldState:
         orth_error = float(cp.asnumpy(cp.max(cp.abs(c.conj().swapaxes(-1, -2) @ s @ c - cp.eye(nocc)))))
         if orth_error > 1e-7:
             raise ValueError(f'Occupied orbitals are not S-orthonormal: {orth_error:.3g}')
-        data = evaluate_gradient(self, c)
-        phases = []
-        for d, m in enumerate(data.links):
+        directions = range(3) if full_polarization else self.active
+        data = evaluate_gradient(self, c, directions=directions)
+        phases = [None]*3 if reference is None else list(reference)
+        for d in directions:
+            m = data.links[d]
             principal = cp.asnumpy(berry_phase(m, self.topology.strings(d)))
             phase = continuous_phases(principal, self.topology.kmesh, d,
                                       None if reference is None else reference[d])
-            phases.append(phase)
-        electronic = spin_factor/(2*np.pi*self.cell.vol) * np.array([p.mean() for p in phases]) @ self.lattice
+            phases[d] = phase
+        factor = spin_factor/(2*np.pi*self.cell.vol)
+        complete = all(m is not None for m in data.links)
+        electronic = (factor * np.array([p.mean() for p in phases]) @ self.lattice
+                      if complete else None)
         ionic = self.cell.atom_charges() @ self.cell.atom_coords() / self.cell.vol
-        polarization = electronic + ionic
-        energy = field_enthalpy(self.cell, self.field, polarization)
+        polarization = electronic + ionic if complete else None
+        # Only active lattice projections enter H; missing transverse phases
+        # must never be treated as measured polarization or enter the energy.
+        coupled_electronic = factor * sum(
+            (phases[d].mean()*self.lattice[d] for d in self.active),
+            np.zeros(3))
+        energy = field_enthalpy(self.cell, self.field, ionic+coupled_electronic)
         h = field_hamiltonian(c, s, data.gradient) if with_hamiltonian else None
         return FieldResult(tuple(phases), electronic, ionic, polarization, energy,
                            data.gradient, h, data.links, data.dual_forward,
-                           data.dual_backward)
+                           data.dual_backward, complete)
 
     def accept(self, result):
         """Commit only accepted orbitals; trial evaluation never moves branch."""
-        self.branch = tuple(p.copy() for p in result.phases)
+        self.branch = tuple(None if p is None else p.copy() for p in result.phases)
         self.result = result
 
     def reset(self):
@@ -112,8 +130,8 @@ class FieldState:
         self.branch = self.result = None
 
     def save_branch(self, path, nocc):
-        if self.branch is None:
-            raise RuntimeError('Run kernel before saving a branch')
+        if self.branch is None or self.result is None or not self.result.polarization_complete:
+            raise RuntimeError('Complete the polarization before saving a branch')
         import json
         from pathlib import Path
         data = self.identity()
