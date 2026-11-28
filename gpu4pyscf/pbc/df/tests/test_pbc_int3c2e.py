@@ -579,7 +579,10 @@ def test_pair_recontractor_gpu():
     opt = int3c2e.SRInt3c2eOpt(cell, auxcell, .3, [2, 1, 1]).build()
     rng = np.random.default_rng(12)
     for cart in (False, True):
-        batches = opt.int3c2e_evaluator(ao_pair_batch_size=128, cart=cart)[1]
+        # This basis has one contraction group, which cannot fit in 128 pairs.
+        with np.testing.assert_raises(AssertionError):
+            opt.int3c2e_evaluator(ao_pair_batch_size=128, cart=cart)
+        batches = opt.int3c2e_evaluator(cart=cart)[1]
         cpu, addresses = int3c2e._create_pair_recontractor(
             opt.cell, batches, cart, 2)
         gpu, gpu_addresses = int3c2e._create_pair_recontractor(

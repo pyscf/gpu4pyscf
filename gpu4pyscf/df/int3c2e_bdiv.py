@@ -152,7 +152,7 @@ class Int3c2eOpt:
         bas_pair_cache = _cache_q_cond_and_non0pairs(
             mol, self._int3c2e_envs, cutoff, tril=tril)
         self.bas_ij_cache = {
-            k: cp.sort(v[0]) for k, v in mol.iter_pair_by_l(bas_pair_cache)}
+            k: cp.sort(v[0]) for k, v in mol.iter_pair_by_contraction_group(bas_pair_cache)}
         return self
 
     @property
@@ -163,13 +163,13 @@ class Int3c2eOpt:
         return _int3c2e_envs.copy()
 
     def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
-                          reorder_aux=False, cart=None, pair_batch_by_l=False,
+                          reorder_aux=False, cart=None,
                           return_clone_context=False, clone_context=None,
                           omega=None, lr_factor=None, sr_factor=None):
-        """Create an evaluator for batches of three-center integrals.
+        """Create an evaluator with contraction-group pair boundaries.
 
-        pair_batch_by_l=True actually requires splitting shl_pair according to
-        contraction-group boundaries specified by mol.contraction_group_ids.
+        ao_pair_batch_size must accommodate the largest contraction-group pair.
+        Without a limit, all pairs are evaluated in one batch.
         """
         if self._int3c2e_envs is None:
             self.build()
@@ -201,29 +201,15 @@ class Int3c2eOpt:
                 pair_splits = np.array([0, len(shl_pair_offsets)-1])
                 ao_pair_offsets = np.array([0, nao_pair])
 
-            elif pair_batch_by_l:
+            else:
                 # A batch contains a complete contraction-group pair, so its
                 # AO pairs can be recontracted without another batch's data.
-                ids = mol.contraction_group_ids
-                pair_batch_sizes = []
-                last_key = None
-                for (i, j), bas_ij in bas_ij_cache.items():
-                    key = (ids[i], ids[j])
-                    if key != last_key:
-                        last_key = key
-                        pair_batch_sizes.append(bas_ij.size)
-                    else:
-                        pair_batch_sizes[-1] += bas_ij.size
+                batch_offsets = contraction_group_pair_offsets(
+                    bas_ij_cache, mol.contraction_group_ids)
                 ao_pair_offsets = ao_pair_loc[shl_pair_offsets].get()
-                pair_splits = np.unique(np.append(0, np.searchsorted(
-                    shl_pair_offsets.get(), np.cumsum(pair_batch_sizes), side='left')))
+                pair_splits = np.searchsorted(shl_pair_offsets.get(), batch_offsets)
                 ao_pair_offsets = ao_pair_offsets[pair_splits]
                 assert max(ao_pair_offsets[1:]-ao_pair_offsets[:-1]) <= ao_pair_batch_size
-
-            else:
-                ao_pair_offsets = ao_pair_loc[shl_pair_offsets].get()
-                pair_splits = splits_by_blocksize(ao_pair_offsets, ao_pair_batch_size)
-                ao_pair_offsets = ao_pair_offsets[pair_splits]
 
             l_ctr_aux_offsets = np.append(0, np.cumsum(auxmol.l_ctr_counts))
             uniq_l_ctr_aux = auxmol.uniq_l_ctr
@@ -661,6 +647,33 @@ def argsort_aux(l_ctr_aux_offsets, uniq_l_ctr_aux):
         aux0, aux1 = aux1, aux1 + nf[k] * nksh[k]
         aux_sorting.append(np.arange(aux0, aux1).reshape(nf[k], nksh[k]).T.ravel())
     return cp.asarray(np.hstack(aux_sorting))
+
+def contraction_group_pair_offsets(bas_ij_cache, contraction_group_ids):
+    """Return shell-pair offsets delimiting nonempty contraction-group pairs.
+
+    bas_ij_cache maps shell-pattern pairs (i, j) to shell-pair arrays. Its
+    entries must already be ordered by contraction-group pairs, as returned by
+    iter_pair_by_contraction_group. The cache is not reordered: its order may
+    already determine integral rows and lattice-image offsets.
+
+    The returned NumPy array starts at zero and ends at the total number of
+    shell pairs. Empty groups are skipped; an empty cache returns [0]. These
+    are shell-pair offsets, not AO-pair offsets or kernel block indices.
+    """
+    ids = contraction_group_ids
+    offsets = [0]
+    count = 0
+    last_key = None
+    for (i, j), pairs in bas_ij_cache.items():
+        key = (ids[i], ids[j])
+        if key != last_key:
+            if count != offsets[-1]:
+                offsets.append(count)
+            last_key = key
+        count += len(pairs)
+    if count != offsets[-1]:
+        offsets.append(count)
+    return np.asarray(offsets, dtype=np.int64)
 
 def get_ao_pair_loc(uniq_l, bas_ij_cache, cart=True):
     '''

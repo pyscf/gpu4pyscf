@@ -33,11 +33,10 @@ from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools import k2gamma
 from pyscf.pbc.lib.kpts_helper import is_zero, conj_mapping as get_conj_mapping
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, fft_matrix
-from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     load_library, contract, get_avail_mem, asarray, ndarray, hermi_triu)
-from gpu4pyscf.df.int3c2e_bdiv import get_ao_pair_loc
+from gpu4pyscf.df.int3c2e_bdiv import get_ao_pair_loc, contraction_group_pair_offsets
 from gpu4pyscf.scf.jk import (
     _nearest_power2, _scale_sp_ctr_coeff, SHM_SIZE)
 from gpu4pyscf.pbc.lib.kpts_helper import (
@@ -267,6 +266,8 @@ class FTOpt:
             sub_mask = mask[ish0:ish1,:,jsh0:jsh1]
             bas_ij_cache[i, j] = bas_ij[sub_mask]
 
+        self.bas_ij_cache = bas_ij_cache = dict(
+            cell.iter_pair_by_contraction_group(bas_ij_cache))
         bas_ij_idx = cp.hstack(list(bas_ij_cache.values()), dtype=np.uint32)
         img_counts = img_counts[bas_ij_idx]
         img_offsets = cp.empty(img_counts.size+1, dtype=np.uint32)
@@ -386,6 +387,10 @@ class FTOpt:
         By default, the output tensor is saved in the shape [nGv, nao, nao] for
         single k-point case and [nkpts, nGv, nao, nao] for multiple k-points
 
+        batch_size limits AO pairs, keeping each contraction-group pair intact.
+        It must accommodate the largest group pair. With no limit, all pairs
+        are evaluated in one batch.
+
         bas_ij_batches accepts the (pair indices, block offsets) batches
         returned by SRInt3c2eOpt.int3c2e_evaluator directly. They must
         partition the full cache in cache order. Their batch boundaries
@@ -423,13 +428,15 @@ class FTOpt:
                 'SR batch boundaries must coincide with FT block boundaries'
             pair_splits = np.searchsorted(block_offsets, batch_offsets)
             ao_pair_offsets = ao_pair_loc[shl_pair_offsets[pair_splits]].get()
-        elif batch_size is None:
+        elif batch_size is None or ao_pair_loc[-1].get() <= batch_size:
             pair_splits = [0, len(shl_pair_offsets)-1]
             ao_pair_offsets = [0, ao_pair_loc[-1].get()]
         else:
-            ao_pair_offsets = ao_pair_loc[shl_pair_offsets].get()
-            pair_splits = splits_by_blocksize(ao_pair_offsets, batch_size)
-            ao_pair_offsets = ao_pair_offsets[pair_splits]
+            batch_offsets = contraction_group_pair_offsets(
+                self.bas_ij_cache, cell.contraction_group_ids)
+            pair_splits = np.searchsorted(shl_pair_offsets.get(), batch_offsets)
+            ao_pair_offsets = ao_pair_loc[shl_pair_offsets[pair_splits]].get()
+            assert np.diff(ao_pair_offsets).max(initial=0) <= batch_size
 
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*POOL_SIZE+1, dtype=np.float64)

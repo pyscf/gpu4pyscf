@@ -661,7 +661,7 @@ def test_int3c2e_evaluator_clone_and_batches(cart, reorder_aux):
         {'He': [[0, [.9, 1.]], [1, [.7, 1.]], [2, [.5, 1.]]]})
     opt = int3c2e_bdiv.Int3c2eOpt(mol, auxmol)
     assert opt.int3c2e_envs is None
-    whole = opt.int3c2e_evaluator(cart=cart, pair_batch_by_l=True)[0]()
+    whole = opt.int3c2e_evaluator(cart=cart)[0]()
     largest_group = 0
     for (i, j), shells in opt.mol.iter_pair_by_l(opt.bas_ij_cache):
         li, lj = opt.mol.uniq_l_ctr[[i, j], 0]
@@ -670,7 +670,7 @@ def test_int3c2e_evaluator_clone_and_batches(cart, reorder_aux):
         largest_group = max(largest_group, len(shells)*ni*nj)
     evaluator, sorting, pairs, aux, context = opt.int3c2e_evaluator(
         ao_pair_batch_size=largest_group+1, aux_batch_size=7,
-        cart=cart, pair_batch_by_l=True, reorder_aux=reorder_aux,
+        cart=cart, reorder_aux=reorder_aux,
         return_clone_context=True)
     clone, sorting2, pairs2, aux2 = opt.int3c2e_evaluator(
         clone_context=context, reorder_aux=reorder_aux)
@@ -703,8 +703,8 @@ def test_compressed_orbital_pair_cart2sph():
                   basis=[[0, [1.2, 1.]], [1, [.8, 1.]], [2, [.6, 1.]]])
     auxmol = pyscf.df.addons.make_auxmol(mol, {'He': [[0, [.9, 1.]], [1, [.7, 1.]]]})
     opt = int3c2e_bdiv.Int3c2eOpt(mol, auxmol).build()
-    cart = opt.int3c2e_evaluator(cart=True, pair_batch_by_l=True)[0]()
-    sphere = opt.int3c2e_evaluator(cart=False, pair_batch_by_l=True)[0]()
+    cart = opt.int3c2e_evaluator(cart=True)[0]()
+    sphere = opt.int3c2e_evaluator(cart=False)[0]()
     converted = opt.orbital_pair_cart2sph(cart)
     np.testing.assert_allclose(converted.get(), sphere.get(), atol=1e-11, rtol=0)
     addresses = opt.pair_and_diag_indices(cart=False)[0].get()
@@ -726,7 +726,7 @@ def test_int3c2e_contraction_group_batches():
     # Each d group has three spherical shells: 225 AO pairs fit exactly,
     # whereas a batch containing all d-d pairs would exceed this limit.
     evaluate, _, offsets, _, context = opt.int3c2e_evaluator(
-        cart=False, pair_batch_by_l=True, ao_pair_batch_size=225,
+        cart=False, ao_pair_batch_size=225,
         return_clone_context=True)
     assert max(np.diff(offsets)) == 225
     bas_ij, shell_offsets, splits = context[:3]

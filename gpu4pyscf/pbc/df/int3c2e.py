@@ -29,12 +29,13 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, asarray, transpose_sum, ndarray, empty_aligned, hermi_triu,
     get_avail_mem)
-from gpu4pyscf.lib.utils import splits_by_blocksize, nearest_power2
+from gpu4pyscf.lib.utils import nearest_power2
 from gpu4pyscf.gto.mole import (
     groupby, PTR_BAS_COORD, extract_pgto_params, SortedCell,
     PBCIntEnvVars, _scale_sp_ctr_coeff)
 from gpu4pyscf.df.int3c2e_bdiv import (
-    get_ao_pair_loc, argsort_aux, _split_l_ctr_pattern, libvhf_rys,
+    get_ao_pair_loc, contraction_group_pair_offsets, argsort_aux,
+    _split_l_ctr_pattern, libvhf_rys,
     int3c2e_scheme as mol_int3c2e_scheme)
 from gpu4pyscf.pbc.df.ft_ao import (
     libpbc, most_diffuse_pgto, FTOpt, ft_ao_scheme)
@@ -362,9 +363,9 @@ class SRInt3c2eOpt:
         self.bas_ij_cache = bas_ij_cache = {}
         groups = len(cell.uniq_l_ctr)
         l_ctr_offsets = _counts_to_offsets(cell.l_ctr_counts)
-        ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
         img = cp.arange(bvk_ncells, dtype=np.uint32) * nbas
-        for i, j in cell.iter_pair_by_l(ij_tasks):
+        ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
+        for i, j in ij_tasks:
             ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
             jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
             ish = cp.arange(ish0, ish1, dtype=np.uint32)
@@ -378,6 +379,8 @@ class SRInt3c2eOpt:
                 sub_mask = dd_mask[ish0:ish1,:,jsh0:jsh1]
                 dd_bas_ij_cache[i, j] = bas_ij[sub_mask]
 
+        self.bas_ij_cache = bas_ij_cache = dict(cell.iter_pair_by_contraction_group(bas_ij_cache))
+        dd_bas_ij_cache = dict(cell.iter_pair_by_contraction_group(dd_bas_ij_cache))
         bas_ij_idx = cp.hstack(list(bas_ij_cache.values()), dtype=np.uint32)
         img_offsets = cp.empty(bas_ij_idx.size+1, dtype=np.uint32)
         img_counts[bas_ij_idx].cumsum(out=img_offsets[1:])
@@ -480,42 +483,23 @@ class SRInt3c2eOpt:
                    for (i, j), pairs in self.bas_ij_cache.items())
 
     def _split_bas_ij_idx(self, batch_size, pair_per_block):
-        '''Split consecutive shell pairs into Cartesian AO-pair batches.
-        batch_size is the target number of Cartesian AO pairs per batch.
-        '''
+        """Batch complete contraction-group pairs within a Cartesian AO limit."""
         cell = self.cell
-        if batch_size is None:
+        if batch_size is None or self.get_n_compact_pairs() <= batch_size:
             return [cell.aggregate_shl_pairs(self.bas_ij_cache, pair_per_block)]
 
-        # If int3c2e nsp_per_block is smaller than ft_aopair nsp_per_block,
-        # multiple int3c2e blocks can correspond to one ft_aopair block.
-        # An int3c2e batch boundary may cut through an ft_aopair block,
-        # causing SR and LR batches to be misaligned.
-        nsp_per_block = ft_ao_scheme(cache_cart_idx=True)[0]
-        nsp_per_block = np.maximum(pair_per_block, nsp_per_block)
+        batch_offsets = contraction_group_pair_offsets(
+            self.bas_ij_cache, cell.contraction_group_ids)
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
-            self.bas_ij_cache, nsp_per_block)
-
-        ao_pair_loc = get_ao_pair_loc(
-            cell.uniq_l_ctr[:,0], self.bas_ij_cache, cart=True)
-        ao_pair_size_offsets = ao_pair_loc[shl_pair_offsets].get()
-        splits = splits_by_blocksize(ao_pair_size_offsets, batch_size)
-        block_offsets = shl_pair_offsets.get()
-
+            self.bas_ij_cache, pair_per_block)
+        ao_pair_loc = get_ao_pair_loc(cell.uniq_l_ctr[:,0], self.bas_ij_cache, cart=True)
+        counts = np.diff(ao_pair_loc[cp.asarray(batch_offsets)].get())
+        assert counts.max(initial=0) <= batch_size
+        block_splits = np.searchsorted(shl_pair_offsets.get(), batch_offsets)
         batches = []
-        for s0, s1 in zip(splits[:-1], splits[1:]):
-            p0, p1 = block_offsets[s0], block_offsets[s1]
-            assert p0 != p1
-            # block sliced by shl_pair_offsets must be <= pair_per_block due to
-            # the limit of POOL_SIZE. Generate new offsets:
-            # [np.arange(b0, b1, pair_per_block)
-            #  for b0, b1 in zip(block_offsets[s0:s1], block_offsets[s0+1:s1+1])]
-            counts = np.diff(block_offsets[s0:s1+1])
-            repeats = (counts + pair_per_block - 1) // pair_per_block
-            sizes = np.full(repeats.sum(), pair_per_block, dtype=np.int32)
-            sizes[np.cumsum(repeats)-1] = (counts-1) % pair_per_block + 1
-            offsets = np.append(0, np.cumsum(sizes))
-            batches.append((bas_ij_idx[p0:p1], cp.asarray(offsets, dtype=np.int32)))
+        for p0, p1, b0, b1 in zip(batch_offsets[:-1], batch_offsets[1:],
+                                  block_splits[:-1], block_splits[1:]):
+            batches.append((bas_ij_idx[p0:p1], shl_pair_offsets[b0:b1+1]-int(p0)))
         return batches
 
     def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
@@ -527,6 +511,8 @@ class SRInt3c2eOpt:
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
         aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
         Pair recontraction is set up separately with _create_pair_recontractor.
+        Pair batches keep contraction groups intact. ao_pair_batch_size limits
+        Cartesian AO pairs and must accommodate the largest group pair.
         '''
         if self.bvkmesh_Ls is None:
             self.build()
@@ -555,7 +541,8 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, uniq_l_ctr_aux, aux_loc, aux_batch_size)
 
         pair_per_block = _get_shl_pair_per_block(np.diff(l_ctr_aux_offsets), bvk_ncells)
-        bas_ij_batches = self._split_bas_ij_idx(ao_pair_batch_size, pair_per_block)
+        bas_ij_batches = self._split_bas_ij_idx(
+            ao_pair_batch_size, pair_per_block)
         shl_pair_batch_offsets = _counts_to_offsets(
             np.asarray([len(pairs) for pairs, _ in bas_ij_batches], dtype=np.int64))
         ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)

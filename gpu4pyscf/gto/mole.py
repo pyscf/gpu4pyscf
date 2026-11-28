@@ -1076,6 +1076,7 @@ class SortedMole(Mole, SortedGTO):
         return _shell_overlap_mask(self, hermi, precision)[:,0]
 
     def generate_shl_pairs(self, hermi=1, mask=None):
+        """Generate shell-pair caches in contraction-group order."""
         if mask is None:
             mask = self.shell_overlap_mask(hermi)
         # The effective shell pair = ish*nbas+jsh
@@ -1098,7 +1099,7 @@ class SortedMole(Mole, SortedGTO):
             else:
                 sub_mask = mask[ish0:ish1,jsh0:jsh1]
             bas_ij_cache[i,j] = t_ij[sub_mask]
-        return bas_ij_cache
+        return dict(self.iter_pair_by_contraction_group(bas_ij_cache))
 
     def aggregate_shl_pairs(self, bas_ij_cache=None, nsp_per_block=512):
         if bas_ij_cache is None:
@@ -1122,19 +1123,26 @@ class SortedMole(Mole, SortedGTO):
         return bas_ij_idx, shl_pair_offsets
 
     def iter_pair_by_l(self, bas_ij_pairs):
-        '''Iterate over shell-pattern pairs ordered by angular momenta and
-        contraction-group IDs. Each contraction-group pair stays contiguous,
-        including its different primitive-count patterns, for recontraction
-        without contributions from other groups.
+        '''Iterate over the bas_ij pair in bas_ij_pairs based on the angular
+        momentum of the two bases of each pair
         '''
-        ls = self.uniq_l_ctr[:,0]
-        ids = self.contraction_group_ids
-        sorted_pairs = iter(sorted(
-            bas_ij_pairs, key=lambda ij: (ls[ij[0]], ls[ij[1]],
-                                         ids[ij[0]], ids[ij[1]], *ij)))
+        uniq_l = self.uniq_l_ctr[:,0].tolist()
+        li_lj = [uniq_l[i]*8+uniq_l[j] for i, j in bas_ij_pairs]
+        sorted_pairs = (k for _, k in sorted(zip(li_lj, bas_ij_pairs)))
         if isinstance(bas_ij_pairs, dict):
             return ((key, bas_ij_pairs[key]) for key in sorted_pairs)
         return sorted_pairs
+
+    def iter_pair_by_contraction_group(self, bas_ij_pairs):
+        '''Iterate over shell-pattern pairs ordered by contraction-group IDs.
+        Each contraction-group pair has fixed angular momenta and stays contiguous,
+        including its different primitive-count patterns, for recontraction
+        without contributions from other groups.
+        '''
+        assert isinstance(bas_ij_pairs, dict)
+        ids = self.contraction_group_ids
+        keys = sorted(bas_ij_pairs, key=lambda ij: (ids[ij[0]], ids[ij[1]], *ij))
+        return ((k, bas_ij_pairs[k]) for k in keys)
 
 class SortedCell(Cell, SortedGTO):
     @multi_gpu.property(cache='_rys_envs')
@@ -1154,6 +1162,7 @@ class SortedCell(Cell, SortedGTO):
 
     aggregate_shl_pairs = SortedMole.aggregate_shl_pairs
     iter_pair_by_l = SortedMole.iter_pair_by_l
+    iter_pair_by_contraction_group = SortedMole.iter_pair_by_contraction_group
 
 class RysIntEnvVars(ctypes.Structure):
     _fields_ = [
