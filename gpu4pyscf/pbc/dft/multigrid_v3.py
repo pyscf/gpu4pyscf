@@ -1594,6 +1594,10 @@ def _wannier_transform_dm(ni, dm_kpts, kpts, hermi=1, xctype='LDA', out=None):
     dms = _format_dms(dm_kpts, kpts)
     n_dm, nkpts, nao = dms.shape[:3]
 
+    phase = _wrap_phase(ni, kpts)
+    if phase is not None:
+        dms = phase.conj()[:,:,None] * dms * phase[:,None,:]
+
     if hermi != 1:
         # the integral kernel only processes tril part of orbital-pairs.
         # Due to the symmetry in integrals, the triu contributions can be folded
@@ -1638,6 +1642,10 @@ def _inverse_wannier_transform_fock(ni, veff, kpts):
         expLkz = expLk.view(np.float64).reshape(bvk_ncells, nkpts, 2)
         veff = contract('Lpq,Lkz->kpqz', veff, expLkz)
         veff = veff.view(np.complex128)[:,:,:,0]
+        phase = _wrap_phase(ni, kpts)
+        if phase is not None:
+            veff *= phase[:,:,None]
+            veff *= phase.conj()[:,None,:]
 
     veff = transpose_sum(veff)
     return veff
@@ -2028,6 +2036,29 @@ def get_veff_ip1(
         xc_code, dm_kpts, kpts, with_j, with_pseudo_vloc_orbital_derivative)
     return grad * nkpts
 
+def _wrap_atoms_into_cell(cell):
+    a = cell.lattice_vectors()
+    coords = cell.atom_coords()
+    shift = np.floor(coords.dot(np.linalg.inv(a)) + 1e-9)
+    shift[:,cell.dimension:] = 0
+    if not shift.any():
+        return None
+    wrap_Ls = shift.dot(a)
+    coords = coords - wrap_Ls
+    for ia, ptr in enumerate(cell._atm[:,PTR_COORD]):
+        cell._env[ptr:ptr+3] = coords[ia]
+    return wrap_Ls
+
+def _wrap_phase(ni, kpts):
+    wrap_Ls = ni._wrap_Ls
+    if wrap_Ls is None or kpts is None or is_zero(kpts):
+        return None
+    cell = ni.cell
+    kpts = np.asarray(kpts).reshape(-1, 3)
+    ao_loc = cell.ao_loc
+    ao_atom = np.repeat(cell._bas[:,ATOM_OF], ao_loc[1:] - ao_loc[:-1])
+    return cp.asarray(np.exp(1j * kpts.dot(wrap_Ls.T))[:,ao_atom])
+
 class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
     # Enable analytical Fourier transforms (AFT), which are typically more
     # efficient for small unit cells.
@@ -2064,6 +2095,7 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         self.aft_buckets = None
         self.fft_buckets = None
         self.xctype = None
+        self._wrap_Ls = None
         self._lattice_vectors = None
         self._reciprocal_lattice_vectors = None
         return self
@@ -2074,6 +2106,7 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         cell = self.sorted_cell = SortedGTO.from_cell(
             self.cell, decontract=True, diffuse_cutoff=1e200)
         assert cell.uniq_l_ctr[:,0].max() <= LMAX
+        self._wrap_Ls = _wrap_atoms_into_cell(cell)
 
         self.xctype = xctype
         self.bvkmesh = bvkmesh
