@@ -44,7 +44,7 @@ from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from gpu4pyscf import BACKEND
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
-    contract, transpose_sum, ndarray, asarray, tag_array, load_library, absmax,
+    contract, transpose_sum, ndarray, asarray, tag_array, load_library,
     get_avail_mem, vec_dot)
 from gpu4pyscf.lib.utils import nearest_power2
 from gpu4pyscf.__config__ import props as gpu_specs
@@ -1609,7 +1609,8 @@ def _wannier_transform_dm(ni, dm_kpts, kpts, hermi=1, xctype='LDA', out=None):
         assert kmesh is not None, "A complete MP mesh in cell.make_kpts ordering is required"
         expLk = fft_matrix(kmesh, with_gamma_point)
         dm_sc = contract('nkpq,Lk->nLqp', dms, expLk)
-        assert absmax(dm_sc.imag) < cell.precision*5e2
+        # faster than absmax(dm_sc.imag), avoids slow strided reduction
+        assert abs(dm_sc.imag).max() < cell.precision*5e2
     dm_sc = cp.asarray(dm_sc.real, order='C')
 
     dm_sc = cell.apply_C_mat_CT(dm_sc.reshape(-1,nao,nao), out=out)
