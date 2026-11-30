@@ -21,6 +21,17 @@
 constexpr int MGRID_SUBGROUP_SIZE = WARP_SIZE;
 static_assert(MGRID_SUBGROUP_SIZE == 32 || MGRID_SUBGROUP_SIZE == 64);
 
+// Lane mask for the warp reductions below and in the eval_* kernels.  Every lane
+// of the warp reaches them (inactive shell pairs contribute 0), so the mask is the
+// full warp, as before the HIP port.  __activemask() is equivalent but cost ~12%
+// in eval_density_kernel on H200 (CUDA 12.8: extra registers, slower reduction).
+// On wave64 the mask must have 64 bits (see WARP_FULL_MASK in gvhf-md).
+#if WARP_SIZE == 64
+#define MGRID_FULL_MASK 0xffffffffffffffffULL
+#else
+#define MGRID_FULL_MASK 0xffffffffU
+#endif
+
 template <typename T>
 __host__ __device__ T distance_squared(const T x, const T y, const T z) {
   return x * x + y * y + z * z;
@@ -40,7 +51,7 @@ double reduce(double val, double *swap, int thread_id)
 {
     setup_context();
     for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(__activemask(), val, offset, MGRID_SUBGROUP_SIZE);
+        val += __shfl_down_sync(MGRID_FULL_MASK, val, offset, MGRID_SUBGROUP_SIZE);
     }
     int lane = thread_id % MGRID_SUBGROUP_SIZE;
     int warp = thread_id / MGRID_SUBGROUP_SIZE;
@@ -52,7 +63,7 @@ double reduce(double val, double *swap, int thread_id)
         int nwarps = blockDim_x * blockDim_y * blockDim_z / MGRID_SUBGROUP_SIZE;
         val = (lane < nwarps) ? swap[lane] : 0.;
         for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
-            val += __shfl_down_sync(__activemask(), val, offset, MGRID_SUBGROUP_SIZE);
+            val += __shfl_down_sync(MGRID_FULL_MASK, val, offset, MGRID_SUBGROUP_SIZE);
         }
     }
     // Without this barrier the other warps can enter the next reduce and

@@ -230,7 +230,7 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
                     }
                     // Every lane participates, including inactive shell pairs.
                     for (int offset = nsp_per_block/2; offset > 0; offset >>= 1) {
-                        rho += __shfl_down_sync(__activemask(), rho, offset, MGRID_SUBGROUP_SIZE);
+                        rho += __shfl_down_sync(MGRID_FULL_MASK, rho, offset, MGRID_SUBGROUP_SIZE);
                     }
                     if (tx == 0) {
                         rho_cache[b_index*c_stride+c_index - bc_offset] += rho;
