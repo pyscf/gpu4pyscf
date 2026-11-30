@@ -402,10 +402,13 @@ C    D
 
     nao = cell.nao
     naux = auxcell.nao
-    recontract, pair_address = int3c2e._create_pair_recontractor(
+    params, pair_address, _ = int3c2e._pair_recontraction_info(
         opt.cell, batches, cell.cart)
-    cderi = np.zeros((naux, len(pair_address)))
-    recontract(0, cderi, dat[:,0].dot(opt.auxcell.ctr_coeff).get())
+    inp_idx, offsets, coef, output_ids = params[0]
+    pair_address = pair_address[output_ids]
+    cderi = np.zeros((naux, len(output_ids)))
+    int3c2e._recontract_cderi_cpu(
+        cderi, dat[:,0].dot(opt.auxcell.ctr_coeff).get(), inp_idx, offsets, coef)
     i, j = divmod(pair_address, nao)
     j3c = cp.zeros((nao, nao, naux))
     j3c[i, j] = cp.asarray(cderi.T)
@@ -569,7 +572,7 @@ def test_contract_auxvec_with_kpts():
     cp.testing.assert_allclose(single, batch[1], atol=1e-10, rtol=0)
 
 
-def test_pair_recontractor_gpu():
+def test_pair_recontraction_gpu():
     cell = pyscf.M(
         atom='C 0 0 0', a=np.eye(3)*5,
         basis=[[2, [3., .3, -.1], [1., .6, .2], [.5, .2, .8]]])
@@ -583,11 +586,8 @@ def test_pair_recontractor_gpu():
         with np.testing.assert_raises(AssertionError):
             opt.int3c2e_evaluator(ao_pair_batch_size=128, cart=cart)
         batches = opt.int3c2e_evaluator(cart=cart)[1]
-        cpu, addresses = int3c2e._create_pair_recontractor(
+        params, _, _ = int3c2e._pair_recontraction_info(
             opt.cell, batches, cart, 2)
-        gpu, gpu_addresses = int3c2e._create_pair_recontractor(
-            opt.cell, batches, cart, 2, on_gpu=True)
-        np.testing.assert_array_equal(addresses, gpu_addresses)
         counts = int3c2e._count_ao_pairs(opt.cell, batches, cart, 2)
         for dtype in (np.float64, np.complex128):
             with cp.cuda.Stream(non_blocking=True) as stream:
@@ -595,10 +595,14 @@ def test_pair_recontractor_gpu():
                     inp = rng.random((count, 7)).astype(dtype)
                     if dtype == np.complex128:
                         inp += 1j*rng.random(inp.shape)
-                    ref = np.zeros((7, len(addresses)), dtype=dtype)
-                    out = cp.full((len(addresses), 7), np.nan, dtype=dtype)
-                    cpu(batch_id, ref, inp)
-                    gpu(batch_id, out, cp.asarray(inp))
+                    inp_idx, offsets, coef, output_ids = params[batch_id]
+                    ref = np.zeros((7, len(output_ids)), dtype=dtype)
+                    out = cp.full((len(output_ids), 7), np.nan, dtype=dtype)
+                    int3c2e._recontract_cderi_cpu(
+                        ref, inp, inp_idx, offsets, coef)
+                    int3c2e._recontract_cderi_gpu(
+                        out, cp.asarray(inp), cp.asarray(inp_idx),
+                        cp.asarray(offsets), cp.asarray(coef))
                     stream.synchronize()
                     np.testing.assert_allclose(out.get().T, ref, atol=1e-12, rtol=1e-12)
 

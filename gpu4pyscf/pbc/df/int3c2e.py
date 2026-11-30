@@ -92,8 +92,10 @@ def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
     eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator(cart=cell.cell.cart)
-    recontract, pair_address = _create_pair_recontractor(
+    recontract_params, pair_address, _ = _pair_recontraction_info(
         cell, batches, cell.cell.cart, bvk_ncells)
+    inp_idx, offsets, coef, output_ids = recontract_params[0]
+    pair_address = pair_address[output_ids]
     aux_coeff = auxcell.ctr_coeff
     naux_cart, naux = aux_coeff.shape
     j3c = eval_j3c()
@@ -105,7 +107,7 @@ def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     npair = j3c.shape[0]
     j3c = j3c.reshape(-1, naux_cart).dot(aux_coeff)
     host_j3c = j3c.reshape(npair, -1).get()
-    recontract(0, cderi, host_j3c)
+    _recontract_cderi_cpu(cderi, host_j3c, inp_idx, offsets, coef)
     j3c = cp.asarray(cderi)
     cderi = None
     if is_gamma_point:
@@ -921,39 +923,6 @@ def _counts_to_offsets(counts):
     counts.cumsum(out=out[1:])
     out[0] = 0
     return out
-
-def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1, on_gpu=False):
-    '''Create an ordered partial CDERI tensor from a primitive shell triangle.
-
-    Preserve (i, image, j) orientation and half-weight diagonal primitive shell
-    blocks. Unpacking must add the exchanged tensor, not copy a triangle.
-    With on_gpu=True, create device metadata and return a GPU recontractor
-    for contiguous float64 or complex128 arrays on the current device.
-    Outputs contain only the selected batch's contracted pairs.
-    GPU output [contracted_pair, aux] is overwritten for a complete batch.
-    CPU output [aux, contracted_pair] accumulates contributions and supports slices.
-    '''
-    recontraction_params, pair_addresses, _ = _pair_recontraction_info(
-        cell, bas_ij_batches, cart, bvk_ncells)
-
-    def recontract(batch_id, cderi, j3c, pair_start=0):
-        inp_idx, offsets, coef, _ = recontraction_params[batch_id]
-        return _recontract_cderi_cpu(
-            cderi, j3c, inp_idx, offsets, coef, pair_start)
-
-    if not on_gpu:
-        return recontract, pair_addresses
-
-    recontraction_params = [
-        tuple(cp.asarray(x) for x in params)
-        for params in recontraction_params]
-
-    def recontract_gpu(batch_id, cderi, j3c):
-        inp_idx, offsets, coef, _ = recontraction_params[batch_id]
-        return _recontract_cderi_gpu(
-            cderi, j3c, inp_idx, offsets, coef)
-
-    return recontract_gpu, pair_addresses
 
 def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     """Build per-output gather metadata and contracted addresses in cache order.
