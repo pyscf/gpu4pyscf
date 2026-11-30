@@ -39,7 +39,6 @@ from gpu4pyscf.lib.cupy_helper import (
     contract, get_avail_mem, asarray, sandwich_dot, empty_mapped, ndarray,
     libcupy_helper, zero_fill, mapped_view)
 from gpu4pyscf.lib import multi_gpu
-from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.df.int3c2e_bdiv import libvhf_rys
 from gpu4pyscf.pbc.df import ft_ao, int3c2e
 from gpu4pyscf.pbc.df.aft import _get_ZSI, _fake_nuc
@@ -406,138 +405,9 @@ def compressed_cderi_gamma_point(cell, auxcell, omega=None,
     return compressed_cderi_j_only(
         cell, auxcell, bvkmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
 
-def _build_j_only_sr(opt, cart, with_dd):
-    """Build all compact pairs in auxiliary slabs, then save [aux, pair]."""
-    cell, auxcell = opt.cell, opt.auxcell
-    ncells = len(opt.bvkmesh_Ls)
-    batch = cell.aggregate_shl_pairs(opt.bas_ij_cache)
-    batches = [batch]
-    if with_dd:
-        batches.append(cell.aggregate_shl_pairs(opt.dd_ft_opt.bas_ij_cache))
-    params, pair_addresses = int3c2e._pair_recontraction_info(
-        cell, batches, cart, ncells)
-    npairs = int(int3c2e._count_ao_pairs(cell, [batch], cart, ncells)[0])
-    ncols = len(pair_addresses)
-    naux = auxcell.nao
-    context_device = cp.cuda.device.get_device_id()
-
-    sr_bytes = naux*ncols*8
-    avail_mem = get_avail_mem(exclude_memory_pool=True)
-    #TODO: if sr_on_gpu, recontract output can be set to sr_on_gpu
-    sr_on_gpu = multi_gpu.num_devices == 1 and sr_bytes < avail_mem*.7
-
-    def allocate_sr():
-        with cp.cuda.Device(context_device):
-            if sr_on_gpu:
-                sr = cp.zeros((naux, ncols))
-                cp.cuda.get_current_stream().synchronize()
-                return sr
-            return empty_mapped((naux, ncols))
-
-    if npairs == 0:
-        sr = allocate_sr()
-        if not sr_on_gpu:
-            zero_fill(sr)
-        return sr, params, pair_addresses
-
-    # Every SR launch retains all primitive pairs. Limit the auxiliary shells
-    # so the input, image sum and contracted output fit together on the GPU.
-    metadata_bytes = sum(x.nbytes for x in params[0])
-    mem_free = int((avail_mem - (sr_bytes if sr_on_gpu else 0))*.7) - metadata_bytes
-    aux_capacity = mem_free // (8*(npairs*(ncells+1) + ncols))
-    lmax = int(auxcell.uniq_l_ctr[:,0].max())
-    max_nf = (lmax+1)*(lmax+2)//2
-    aux_batch_size = min(naux, aux_capacity)
-    if aux_batch_size < max_nf:
-        raise RuntimeError('Insufficient GPU memory for all SR pairs and one auxiliary shell')
-    context = opt.int3c2e_evaluator(aux_batch_size=aux_batch_size, cart=cart)
-    aux_offsets = context[2]
-    logger.debug1(cell, 'SR pairs = %d, contracted pairs = %d, auxiliary slabs = %d',
-                  npairs, ncols, len(aux_offsets)-1)
-    tasks = iter(range(len(aux_offsets)-1))
-
-    def proc():
-        local_context = context
-        if cp.cuda.device.get_device_id() != context_device:
-            local_context = opt.int3c2e_evaluator(
-                aux_batch_size=aux_batch_size, cart=cart)
-        evaluate = local_context[0]
-        scatter = tuple(cp.asarray(x) for x in params[0])
-        for aux_id in tasks:
-            a0, a1 = aux_offsets[aux_id:aux_id+2]
-            j3c = evaluate(aux_batch_id=aux_id)
-            j3c = j3c.sum(axis=1)
-            if sr_on_gpu:
-                contracted = sr_future.result()[a0:a1]
-            else:
-                contracted = cp.zeros((a1-a0, ncols))
-            int3c2e._recontract_cderi_gpu(contracted, j3c, scatter)
-            if not sr_on_gpu:
-                contracted.get(out=sr_future.result()[a0:a1])
-            contracted = j3c = None
-
-    with ThreadPoolExecutor(max_workers=1) as allocator:
-        sr_future = allocator.submit(allocate_sr)
-        multi_gpu.run(proc, non_blocking=True)
-        multi_gpu.synchronize()
-        sr = sr_future.result()
-    return sr, params, pair_addresses
-
-def _j_only_lr_groups(opt, params, cart):
-    """Yield contiguous SR column slices and their matching primitive FT pairs."""
-    cell = opt.cell
-    ids = cell.contraction_group_ids
-    ls = cell.uniq_l_ctr[:,0]
-    nf = (ls+1)*(ls+2)//2 if cart else 2*ls+1
-    caches = list(opt.bas_ij_cache.items())
-    out_idx, out_offsets, coef = params
-    shell_start = pair_start = column_end = 0
-    start = 0
-    while start < len(caches):
-        i, j = caches[start][0]
-        group = (ids[i], ids[j])
-        end = start + 1
-        while end < len(caches):
-            i, j = caches[end][0]
-            if (ids[i], ids[j]) != group:
-                break
-            end += 1
-        cache = dict(caches[start:end])
-        nshells = sum(len(pairs) for pairs in cache.values())
-        npairs = sum(len(pairs)*int(nf[i]*nf[j]) for (i, j), pairs in cache.items())
-        c0, c1 = out_offsets[pair_start:pair_start+npairs+1][[0, -1]]
-        if c1 > c0:
-            indices = out_idx[c0:c1]
-            q0, q1 = int(indices.min()), int(indices.max())+1
-            assert q0 == column_end
-            column_end = q1
-            # A contraction-group pair owns a contiguous range of SR columns.
-            scatter = (indices-q0,
-                       out_offsets[pair_start:pair_start+npairs+1]-c0,
-                       coef[c0:c1])
-            ft_opt = ft_ao.FTOpt.from_intopt(opt)
-            ft_opt.bas_ij_cache = cache
-            img_offsets = opt.img_offsets[shell_start:shell_start+nshells+1]
-            img0, img1 = img_offsets[[0, -1]].get()
-            ft_opt.img_offsets = img_offsets-img0
-            ft_opt.img_idx = opt.img_idx[int(img0):int(img1)]
-            yield slice(q0, q1), ft_opt, scatter
-        shell_start += nshells
-        pair_start += npairs
-        start = end
-
-
 def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
                             linear_dep_threshold=LINEAR_DEP_THR,
                             exclude_dd=False, int3c2e_opt=None):
-    """Build J-only integrals in separate SR and LR stages.
-
-    SR retains all primitive pairs and blocks auxiliary shells, storing
-    GPU-recontracted [aux, pair] slabs on the GPU when they fit, or in mapped
-    memory. LR follows the same contraction-group pair order, transforms SR and
-    auxiliary Fourier integrals with the metric, and recontracts the pair
-    Fourier integrals before accumulation into the same output allocation.
-    """
     assert bvkmesh is not None
     log = logger.new_logger(cell)
     t0 = t1 = log.init_timer()
@@ -548,32 +418,21 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         omega = abs(omega)
     if int3c2e_opt is None:
         rsdf_omega = max(omega, _guess_omega(cell, bvkmesh))
-        sorted_aux = SortedGTO.from_cell(auxcell)
-        sorted_cell = SortedGTO.from_cell(cell, decontract=True, diffuse_cutoff=.25)
-        # Bound a group-pair tensor including BvK images and auxiliary AOs.
-        group_size = max(1, int((get_avail_mem()*.5 /
-                                (8*sorted_aux.nao*np.prod(bvkmesh)))**.5))
-        ls = sorted_cell.uniq_l_ctr[:,0]
-        nf = (ls+1)*(ls+2)//2
-        group_nao = np.bincount(sorted_cell.contraction_group_ids,
-                                weights=sorted_cell.l_ctr_counts*nf)
-        if group_nao.max() > group_size:
-            sorted_cell = SortedGTO.from_cell(
-                sorted_cell.cell, group_size=group_size,
-                decontract=True, diffuse_cutoff=.25)
         int3c2e_opt = SRInt3c2eOpt(
-            sorted_cell, sorted_aux, omega=rsdf_omega,
-            bvkmesh=bvkmesh).build(separate_dd=True)
+            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(separate_dd=True)
 
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega
     log.debug('omega = %g, rsdf_builder omega = %g', omega, rsdf_omega)
+    bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
     log.debug('Generate auxcell 2c2e integrals. naux=%d', auxcell.nao)
     cd_j2c_cache, negative_metric_size = _precontract_j2c_aux_coeff(
         auxcell, None, omega, rsdf_omega, linear_dep_threshold)
     naux_cart, naux = cd_j2c_cache[0].shape
+
+    is_gamma_point = bvkmesh is None or np.prod(bvkmesh) == 1
 
     with_long_range = omega < rsdf_omega
     if with_long_range:
@@ -586,74 +445,150 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     Gv = cell.get_Gv(mesh)
     ngrids = len(Gv)
 
+    n_compact_pairs = int3c2e_opt.get_n_compact_pairs()
+    mem_free = get_avail_mem(exclude_memory_pool=True)
+    mem_free -= cd_j2c_cache[0].nbytes # cd_j2c_cache
+    mem_free -= ngrids * naux * 16 # auxG_cache
+    # To ensure tasks consistently distributed to each processor, the same batch
+    # size should be used for int3c2e_evaluator for each processor.
+    batch_size = min(n_compact_pairs+1, int(mem_free*0.7) // (naux_cart*bvk_ncells*16*4))
+    log.debug('Avail GPU mem = %s GB. batch_size = %d', mem_free*1e-9, batch_size)
+    if batch_size < 1:
+        raise RuntimeError('Insufficient GPU memory')
+
     cart = cell.cell.cart
+    context_device = cp.cuda.device.get_device_id()
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=cart)
+    bas_ij_batches = context[1]
+
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
-    sr, recontraction_params, pair_addresses = _build_j_only_sr(
-        int3c2e_opt, cart, with_dd)
+    metadata_batches = list(bas_ij_batches)
+    if with_dd:
+        metadata_batches.append(cell.aggregate_shl_pairs(
+            int3c2e_opt.dd_ft_opt.bas_ij_cache, ft_ao.ft_ao_scheme()[0]))
+    params, pair_addresses = int3c2e._pair_recontraction_info(
+        cell, metadata_batches, cart, bvk_ncells)
+
+    # Compact batches own disjoint, contiguous output columns. DD may also
+    # contribute to these columns and retains global output-pair offsets.
+    pair_slices = []
+    column_end = 0
+    for _, offsets, _ in params[:len(bas_ij_batches)]:
+        active = np.flatnonzero(np.diff(offsets))
+        if active.size:
+            q0, q1 = int(active[0]), int(active[-1])+1
+            assert q0 == column_end
+            column_end = q1
+        else:
+            q0 = q1 = column_end
+        pair_slices.append((q0, q1))
+    max_contracted_pairs = max((q1-q0 for q0, q1 in pair_slices), default=0)
+
+    # Primitive diagonal blocks were half-weighted before contraction.
+    # No additional contracted-diagonal correction is needed by J contractions.
+    diag = np.empty(0, dtype=np.int32)
+    cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), diag
     nao_pairs = len(pair_addresses)
-    cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), np.empty(0, dtype=np.int32)
-    t1 = log.timer_debug1('SR integrals and GPU pair recontraction', *t0)
+    log.debug('nao_pairs = %d, n_compact_pairs = %d', nao_pairs, n_compact_pairs)
 
-    # SR and FT share contraction-group pair order. Each FT group recontracts
-    # directly into a contiguous slice of the existing SR allocation.
-    aux_coeff = cp.asarray(cd_j2c_cache[0])
-    assert naux <= naux_cart
-    sr_gpu = sr if isinstance(sr, cp.ndarray) else mapped_view(sr)
-    compact_end = 0
-    for columns, ft_opt, params in _j_only_lr_groups(
-            int3c2e_opt, recontraction_params[0], cart):
-        compact_end = columns.stop
-        ncolumns = columns.stop-columns.start
-        mem_free = int(get_avail_mem(exclude_memory_pool=True) * .7)
-        if 8*(naux_cart+naux)*ncolumns > mem_free:
-            raise RuntimeError('Insufficient GPU memory for a contraction-group pair')
-        target = aux_coeff.T.dot(sr_gpu[:,columns])
-        params = tuple(cp.asarray(x) for x in params)
-        mem_free = int(get_avail_mem(exclude_memory_pool=True) * .7)
-        ft_batch_size = max(1, mem_free // (64*naux_cart))
-        eval_ft, pair_offsets = ft_opt.ft_evaluator(
-            batch_size=ft_batch_size, cart=cart, original_ao_order=False)
-        max_pairs = int(np.diff(pair_offsets).max(initial=0))
-        # pqG and its recontracted form are complex; auxG additionally
-        # needs the Cartesian-to-metric transformation workspace.
-        Gblksize = min(ngrids, mem_free //
-                       (16*(max_pairs + ncolumns + 2*naux_cart + naux)))
-        if Gblksize < 1:
-            raise RuntimeError('Insufficient GPU memory for a whole FT shell group')
-        for g0, g1 in lib.prange(0, ngrids, Gblksize):
-            auxG = aux_coeff.T.dot(ft_ao.ft_ao(auxcell, Gv[g0:g1]).T)
-            auxG *= cp.asarray(coulG[0,g0:g1])
-            for batch_id, p0 in enumerate(pair_offsets[:-1]):
-                pqG = eval_ft(Gv[g0:g1], batch_id)
-                # Rows interleave real/imaginary G components; columns
-                # are contracted AO pairs in this output group.
-                pqG_contracted = cp.zeros((2*(g1-g0), ncolumns))
+    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
+    max_pair_size = int(max(ao_pair_counts, default=0))
+    log.info('Requires %.6g GB mapped memory on host', naux*nao_pairs*8e-9)
+
+    def allocate_cderi():
+        out = empty_mapped((naux, nao_pairs))
+        zero_fill(out)
+        return out
+
+    tasks = iter(range(len(ao_pair_counts)))
+    def proc():
+        device_id = cp.cuda.device.get_device_id()
+        stream = cp.cuda.get_current_stream()
+        t1 = log.init_timer()
+
+        local_context = context
+        if device_id != context_device:
+            local_context = int3c2e_opt.int3c2e_evaluator(
+                ao_pair_batch_size=batch_size, cart=cart)
+        eval_j3c, bas_ij_batches, _ = local_context
+
+        shl_pair_batches = len(ao_pair_counts)
+        aux_coeff = cp.asarray(cd_j2c_cache[0])
+
+        ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
+        eval_ft, _ = ft_opt.ft_evaluator(
+            cart=cart, original_ao_order=False, bas_ij_batches=bas_ij_batches)
+
+        log.debug1('cache auxG')
+        auxG = aux_coeff.T.dot(ft_ao.ft_ao(auxcell, Gv).T)
+        auxG *= cp.asarray(coulG[0])
+
+        # Reserve SR input, image sum, recontracted SR and final batch output.
+        avail_mem = int(mem_free*.7)
+        avail_mem -= max_pair_size*naux_cart*(bvk_ncells+1)*8
+        avail_mem -= max_contracted_pairs*(naux_cart+naux)*8
+        Gblksize = min(ngrids, int(avail_mem //
+                        (16*(max_pair_size+max_contracted_pairs+naux*2))))
+        if Gblksize <= 0:
+            raise RuntimeError('Insufficient GPU memory')
+        log.debug1('ngrids = %d Gblksize = %d naux=%d max_pair_size=%d',
+                   ngrids, Gblksize, naux, max_pair_size)
+        pair_buf = cp.empty(max(max_pair_size*naux_cart*bvk_ncells,
+                                2*max_pair_size*Gblksize))
+        contracted_buf = cp.empty(max(naux_cart*max_contracted_pairs,
+                                      2*Gblksize*max_contracted_pairs))
+        output_buf = cp.empty(naux*max_contracted_pairs)
+        cderi = mapped_view(cderi_future.result())
+        for batch_id in tasks:
+            q0, q1 = pair_slices[batch_id]
+            log.debug1('batch %d/%d', batch_id+1, shl_pair_batches)
+            inp_idx, offsets, coef = params[batch_id]
+            ncolumns = q1-q0
+            offsets = offsets[q0:q1+1]
+            inp_idx, offsets, coef = (cp.asarray(x) for x in (inp_idx, offsets, coef))
+            j3c = eval_j3c(shl_pair_batch_id=batch_id, out=pair_buf)
+            if is_gamma_point:
+                j3c = j3c[:,0,:]
+            else:
+                j3c = j3c.sum(axis=1)
+            sr = ndarray((ncolumns, naux_cart), buffer=contracted_buf)
+            int3c2e._recontract_cderi_gpu(sr, j3c, inp_idx, offsets, coef)
+            j3c = None
+            target = ndarray((ncolumns, naux), buffer=output_buf)
+            sr.dot(aux_coeff, out=target)
+            t1 = log.timer_debug1(f'sr int3c2e on Device {device_id}', *t1)
+
+            # This LR contraction must run even for SR-only integrals (omega == rsdf_omega).
+            # In that case, only G=0 remains, and its correction removes the
+            # zero mode included in the real-space SR integrals.
+            for p0, p1 in lib.prange(0, ngrids, Gblksize):
+                pqG = eval_ft(Gv[p0:p1], batch_id, out=pair_buf)
+                # \sum_G coulG * ints(ij * exp(-i G * r)) * ints(P * exp(i G * r))
+                # = \sum_G FT(ij, G) conj(FT(aux, G)) , where aux
+                # functions |P> are assumed to be real
+                pqG_contracted = ndarray((ncolumns, 2*(p1-p0)), buffer=contracted_buf)
                 int3c2e._recontract_cderi_gpu(
-                    pqG_contracted, pqG.view(np.float64), params, pair_start=p0)
-                contract('Gp,rG->rp', pqG_contracted,
-                         auxG.view(np.float64), beta=1, out=target)
-                pqG = pqG_contracted = None
-            auxG = None
-        eval_ft = None
-        sr_gpu[:naux,columns] = target
-        target = None
-    sr_gpu[:naux,compact_end:] = 0.
-    cp.cuda.get_current_stream().synchronize()
-    # Row truncation preserves C contiguity and retains the original allocation.
-    cderi = {0: sr[:naux]}
-    t1 = log.timer_debug1('LR integrals and auxiliary metric contraction', *t1)
+                    pqG_contracted, pqG.view(np.float64), inp_idx, offsets, coef)
+                # Real/imaginary components give Re[FT(ij,G) conj(FT(P,G))].
+                contract('pG,rG->pr', pqG_contracted,
+                         auxG[:,p0:p1].view(np.float64), beta=1, out=target)
+            t1 = log.timer_debug1(f'ft_ao and lr int3c2e on Device {device_id}', *t1)
+            cderi[:,q0:q1] = target.T
+            t1 = log.timer_debug1(f'store int3c2e on Device {device_id}', *t1)
 
-    if with_dd and isinstance(sr, cp.ndarray):
-        dd_params = tuple(cp.asarray(x) for x in recontraction_params[-1])
-
-    def recontract(batch_id, target, j3c, pair_start=0):
-        if isinstance(target, cp.ndarray):
-            return int3c2e._recontract_cderi_gpu(target, j3c, dd_params, pair_start)
-        return int3c2e._recontract_cderi(
-            target, j3c, recontraction_params[batch_id], pair_start)
+    with ThreadPoolExecutor(max_workers=1) as allocator:
+        cderi_future = allocator.submit(allocate_cderi)
+        if n_compact_pairs > 0:
+            multi_gpu.run(proc, non_blocking=True)
+            multi_gpu.synchronize()
+        cderi = {0: cderi_future.result()}
 
     if with_dd:
         t1 = log.timer_debug1('compact part of GDF tensor', *t0)
+        def recontract(batch_id, target, j3c, pair_start=0):
+            inp_idx, offsets, coef = params[batch_id]
+            return int3c2e._recontract_cderi_cpu(
+                target, j3c, inp_idx, offsets, coef, pair_start)
         _append_dd_cderi(
             int3c2e_opt, cderi, cd_j2c_cache, omega, recontract)
         t1 = log.timer_debug1('diffuse part of GDF tensor', *t1)

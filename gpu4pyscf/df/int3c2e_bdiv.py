@@ -125,10 +125,12 @@ class Int3c2eOpt:
     def build(self, cutoff=1e-14, tril=True):
         auxmol = self.auxmol = SortedMole.from_cell(self.auxmol)
         mol = SortedMole.from_cell(self.mol)
+        assert mol.uniq_l_ctr[:,0].max() <= LMAX
+        assert auxmol.uniq_l_ctr[:,0].max() <= L_AUX_MAX
 
         # If a l_ctr group has too many shells, the ao_pair batching in
         # evaluator method may fail.
-        group_size = int((get_avail_mem() * .5 / (8 * auxmol.nao))**.5)
+        group_size = int((get_avail_mem() * .2 / (8 * auxmol.nao))**.5)
         ls = mol.uniq_l_ctr[:,0]
         nf = (ls + 1) * (ls + 2) // 2
         group_nao = np.bincount(mol.contraction_group_ids,
@@ -782,28 +784,52 @@ def _create_pair_recontractor(mol, int3c2e_context):
     pair_addresses = pair_addresses[:offset]
 
     def recontract(batch_id, j3c, out=None):
-        naux = j3c.shape[1]
         out_count = contracted_ao_pair_counts[batch_id]
-        out = ndarray((out_count, naux), buffer=out)
-        if out_count == 0:
-            return out
-        # Gather owns each output row and overwrites it once; no zero-fill.
-        inp_idx, offsets, coef = recontraction_params[batch_id]
-        inp_idx = asarray(inp_idx)
-        offsets = asarray(offsets)
-        coef = asarray(coef)
-        err = libvhf_rys.recontract_ao_pair_gather(
-            ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.cast(j3c.data.ptr, ctypes.c_void_p),
-            ctypes.cast(inp_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(coef.data.ptr, ctypes.c_void_p),
-            ctypes.cast(offsets.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(naux), ctypes.c_int(out_count),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        if err != 0:
-            raise RuntimeError('recontract_ao_pair_gather kernel failed')
-        return out
+        out = ndarray((out_count, j3c.shape[1]), dtype=j3c.dtype, buffer=out)
+        inp_idx, offsets, coef = (
+            asarray(x) for x in recontraction_params[batch_id])
+        return _recontract_cderi_gpu(out, j3c, inp_idx, offsets, coef)
     return recontract, ao_pair_counts, contracted_ao_pair_counts, pair_addresses
+
+def _recontract_cderi_gpu(cderi, j3c, inp_idx, offsets, coef):
+    """Recontract a complete primitive-pair batch on the GPU.
+
+    Args:
+        cderi: C-contiguous output array of shape (contracted_pair, aux).
+        j3c: C-contiguous input array of shape (primitive_pair, aux), with
+            the same float64 or complex128 dtype as cderi.
+        inp_idx: Primitive-pair row indices into j3c.
+        offsets: Gather offsets of length cderi.shape[0] + 1. For output
+            pair p, offsets[p]:offsets[p+1] selects its entries in inp_idx
+            and coef.
+        coef: Real recontraction coefficients for the gather entries.
+
+    Returns:
+        cderi, overwritten by the recontraction on the current CUDA stream.
+
+    Note:
+        All arrays must reside on the same device. Gather metadata can be reused
+        for inputs with the same primitive-pair ordering.
+
+        Batches must preserve contraction-group boundaries: all primitive
+        contributions to a contracted pair must belong to a single batch.
+        Output-pair ranges must not overlap between batches, since this
+        function overwrites the output rather than accumulating into it.
+    """
+    assert j3c.dtype == cderi.dtype
+    assert j3c.flags.c_contiguous and cderi.flags.c_contiguous
+    naux = j3c.shape[1]
+    if j3c.dtype == np.complex128:
+        naux *= 2
+    err = libvhf_rys.recontract_ao_pair_gather(
+        ctypes.c_void_p(cderi.data.ptr), ctypes.c_void_p(j3c.data.ptr),
+        ctypes.c_void_p(inp_idx.data.ptr), ctypes.c_void_p(coef.data.ptr),
+        ctypes.c_void_p(offsets.data.ptr), ctypes.c_int(naux),
+        ctypes.c_int(cderi.shape[0]),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err != 0:
+        raise RuntimeError('recontract_ao_pair_gather kernel failed')
+    return cderi
 
 def int3c2e_scheme_ip1(omega=0, gout_width=None):
     if omega is None:

@@ -35,7 +35,7 @@ from gpu4pyscf.gto.mole import (
     PBCIntEnvVars, _scale_sp_ctr_coeff)
 from gpu4pyscf.df.int3c2e_bdiv import (
     get_ao_pair_loc, contraction_group_pair_offsets, argsort_aux,
-    _split_l_ctr_pattern, libvhf_rys,
+    _split_l_ctr_pattern, libvhf_rys, _recontract_cderi_gpu,
     int3c2e_scheme as mol_int3c2e_scheme)
 from gpu4pyscf.pbc.df.ft_ao import (
     libpbc, most_diffuse_pgto, FTOpt, ft_ao_scheme)
@@ -251,11 +251,22 @@ class SRInt3c2eOpt:
         """
         assert not self.cell.space_group_symmetry
         auxcell = self.auxcell = SortedCell.from_cell(self.auxcell)
+        cell = SortedCell.from_cell(self.cell, decontract=True, diffuse_cutoff=0.25)
+        assert cell.uniq_l_ctr[:,0].max() <= LMAX
         assert auxcell.uniq_l_ctr[:,0].max() <= L_AUX_MAX
 
-        cell = self.cell = SortedCell.from_cell(
-            self.cell, decontract=True, diffuse_cutoff=0.25)
-        assert cell.uniq_l_ctr[:,0].max() <= LMAX
+        bvkmesh = self.bvkmesh
+        bvk_ncells = np.prod(bvkmesh)
+
+        group_size = int((get_avail_mem()*.15 / (8*auxcell.nao*bvk_ncells))**.5)
+        ls = cell.uniq_l_ctr[:,0]
+        nf = (ls + 1) * (ls + 2) // 2
+        group_nao = np.bincount(cell.contraction_group_ids,
+                                weights=cell.l_ctr_counts * nf)
+        if group_nao.max() > group_size:
+            cell = SortedCell.from_cell(
+                cell.cell, group_size=group_size, decontract=True, diffuse_cutoff=.25)
+        self.cell = cell
 
         omega = self.omega
         cell.omega = -omega
@@ -264,8 +275,6 @@ class SRInt3c2eOpt:
         # overlap integrals
         self.auxcell.rcut = _estimate_sr_2c2e_rcut(auxcell, -omega, cell.precision*1e-3)
 
-        bvkmesh = self.bvkmesh
-        bvk_ncells = np.prod(bvkmesh)
         self.bvkmesh_Ls = translation_vectors_for_kmesh(cell, bvkmesh, True)
         if np.prod(bvkmesh) == 1:
             bvkcell = cell
@@ -1039,49 +1048,6 @@ def _recontract_cderi_cpu(cderi, j3c, inp_idx, offsets, coef, pair_start=0):
          ctypes.c_int(npair), ctypes.c_int(pair_start))
     return cderi
 
-
-def _recontract_cderi_gpu(cderi, j3c, inp_idx, offsets, coef):
-    """Recontract a complete primitive-pair batch on the GPU.
-
-    Args:
-        cderi: C-contiguous output array of shape (contracted_pair, aux).
-        j3c: C-contiguous input array of shape (primitive_pair, aux), with
-            the same float64 or complex128 dtype as cderi.
-        inp_idx: Primitive-pair row indices into j3c.
-        offsets: Gather offsets of length cderi.shape[0] + 1. For output
-            pair p, offsets[p]:offsets[p+1] selects its entries in inp_idx
-            and coef.
-        coef: Real recontraction coefficients for the gather entries.
-
-    Returns:
-        cderi, overwritten by the recontraction on the current CUDA stream.
-
-    Note:
-        All arrays must reside on the same device. Gather metadata is prepared
-        by _pair_recontraction_info and can be reused.
-
-        Batches must preserve contraction-group boundaries: all primitive
-        contributions to a contracted pair must belong to a single batch.
-        Output-pair ranges must not overlap between batches, since this
-        function overwrites the output rather than accumulating into it.
-    """
-    assert isinstance(cderi, cp.ndarray) and isinstance(j3c, cp.ndarray)
-    assert j3c.dtype == cderi.dtype and j3c.dtype in (np.float64, np.complex128)
-    assert j3c.flags.c_contiguous and cderi.flags.c_contiguous
-    naux = j3c.shape[1]
-    assert cderi.shape[1] == naux
-    assert len(offsets) == cderi.shape[0] + 1
-    # Real coefficients act independently on interleaved real/imaginary doubles.
-    naux_doubles = naux * (j3c.dtype.itemsize // 8)
-    err = libvhf_rys.recontract_ao_pair_gather(
-        ctypes.c_void_p(cderi.data.ptr), ctypes.c_void_p(j3c.data.ptr),
-        ctypes.c_void_p(inp_idx.data.ptr), ctypes.c_void_p(coef.data.ptr),
-        ctypes.c_void_p(offsets.data.ptr), ctypes.c_int(naux_doubles),
-        ctypes.c_int(cderi.shape[0]),
-        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-    if err != 0:
-        raise RuntimeError('recontract_ao_pair_gather kernel failed')
-    return cderi
 
 def _count_ao_pairs(cell, bas_ij_batches, cart, ncells=1):
     l = cp.asarray(cell._bas[:,ANG_OF])
