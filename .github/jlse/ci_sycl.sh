@@ -10,7 +10,6 @@
 # Optional environment (GitLab CI/CD variables):
 #   CI_ROOT        shared dir for envs, caches, builds  (default $HOME/gitlab-sycl-ci)
 #   SYCL_ARCHITECTURES  generic | pvc                   (default generic)
-#   ZE_DRIVER_DIR  dir with libze_intel_gpu             (default /soft intel-gpu-umd 821.36)
 #   SYCL_TILES     GPU tiles to shard the tests over    (default: all visible)
 #   Invariant: never more than ONE test process on a tile at any time
 #   (several processes sharing a tile caused GPU page faults and wrong results),
@@ -107,7 +106,14 @@ mm_create_attempt() {
     rc_args=(--rc-file "$CI_ROOT/mambarc-nozst.yml")
   fi
   rm -rf "$ENV_PREFIX"
-  "$MM" create -y ${rc_args[@]+"${rc_args[@]}"} -p "$ENV_PREFIX" -f "$env_file"
+  "$MM" create -y ${rc_args[@]+"${rc_args[@]}"} -p "$ENV_PREFIX" -f "$env_file" || return 1
+  # env.yml: nightly dpnp/dpctl WITHOUT their dependencies, so conda
+  # does not pull in mkl / intel-sycl-rt / tbb / onemkl-sycl-* / opencl-rt: the
+  # oneAPI runtime comes from the system modules (and the level-zero stack from the image).
+  if [ "$(basename "$env_file")" = env.yml ]; then
+    "$MM" install -y --no-deps ${rc_args[@]+"${rc_args[@]}"} -p "$ENV_PREFIX" \
+      -c dppy/label/dev -c conda-forge dppy/label/dev::dpnp dppy/label/dev::dpctl || return 1
+  fi
 }
 
 # Fail fast with a clear log if the solved env cannot run the port.
@@ -128,19 +134,11 @@ create_env() {
   export MAMBA_ROOT_PREFIX="$CI_ROOT/mroot"
   mkdir -p "$MAMBA_ROOT_PREFIX"
   with_mroot_lock fetch_micromamba "$MM" || { echo "could not install micromamba"; return 1; }
-  # Modules mode (default, USE_MODULES=1): toolchain from system modules, conda
-  # env carries only python + nightly dpnp/dpctl + build tools (env.yml).
-  # USE_MODULES=0: full toolchain in conda (env-conda.yml). Override the file
-  # with SYCL_CI_ENV_FILE.
-  local env_file="${SYCL_CI_ENV_FILE:-}"
-  if [ -z "$env_file" ]; then
-    if [ "${USE_MODULES:-1}" = "1" ]; then
-      env_file="$TRUSTED_DIR/.github/jlse/env.yml"
-    else
-      env_file="$TRUSTED_DIR/.github/jlse/env-conda.yml"
-    fi
-  fi
-  echo "conda env file: $env_file (USE_MODULES=${USE_MODULES:-1})" | tee "$LOG_DIR/04_env_file.log"
+  # The toolchain comes from the node's system modules (setup_env), so the conda
+  # env carries only python + nightly dpnp/dpctl + pip test deps (env.yml).
+  # Override the file with SYCL_CI_ENV_FILE.
+  local env_file="${SYCL_CI_ENV_FILE:-$TRUSTED_DIR/.github/jlse/env.yml}"
+  echo "conda env file: $env_file" | tee "$LOG_DIR/04_env_file.log"
   for attempt in $(seq 1 "$tries"); do
     echo "=== micromamba create: attempt $attempt/$tries ==="
     with_mroot_lock mm_create_attempt "$MM" "$env_file" "$attempt" 2>&1 |
@@ -154,45 +152,45 @@ create_env() {
   "$MM" list -p "$ENV_PREFIX" 2>&1 | grep -E 'dpnp|dpctl|dpcpp|intel-sycl-rt|mkl ' | tee "$LOG_DIR/05_env_versions.log"
   # Exact solve of the moving nightly label, for reproducing a past pipeline.
   "$MM" env export -p "$ENV_PREFIX" --explicit > "$LOG_DIR/05_env_explicit.txt" 2>&1 || true
-  env_sanity || { echo "env $ENV_PREFIX was created but is unusable (see 06_env_sanity.log)"; return 1; }
-  touch "$ENV_PREFIX/.ci_env_ok"
+  # The import check is NOT run here: with --no-deps (env.yml) the env deliberately
+  # carries no oneAPI runtime, so dpctl only imports after setup_env has loaded the
+  # node modules. do_build runs env_sanity right after setup_env and only then marks
+  # the env usable (.ci_env_ok), so a test job never picks up an unverified env.
+
   # Drop envs of old pipelines.
   find "$CI_ROOT/envs" -mindepth 1 -maxdepth 1 -type d -mtime +3 -exec rm -rf {} + 2>/dev/null
 }
 
 setup_env() {
   export PATH="$ENV_PREFIX/bin:$PATH"
-  if [ "${USE_MODULES:-1}" = "1" ]; then
-    # Modules mode (default): toolchain from the node's system modules —
-    # icx/icpx/ifx, MKL, TBB, cmake, level-zero loader, IGC/ocloc. The conda env
-    # provides python, nightly dpnp/dpctl and the small build tools.
-    if ! command -v module >/dev/null 2>&1 && [ -f /etc/profile.d/modules.sh ]; then
-      . /etc/profile.d/modules.sh
-    fi
-    module use "${SYCL_MODULE_PATH:-/soft/modulefiles}"
-    # shellcheck disable=SC2086
-    module load ${SYCL_MODULES:-intel/oneapi/release/2026.2.0 compiler mkl cmake}
-    export CC=icx CXX=icpx FC=ifx
-    # MKLROOT/TBBROOT are set by the mkl/compiler modules.
-    if ! command -v ocloc >/dev/null 2>&1 && [ -e "$ENV_PREFIX"/bin/ocloc-* ]; then
-      ln -sf "$(basename "$ENV_PREFIX"/bin/ocloc-*)" "$ENV_PREFIX/bin/ocloc"
-    fi
-  else
-    # Conda toolchain mode (USE_MODULES=0): everything from the conda env.
-    # conda-forge's intel-compute-runtime ships only a versioned ocloc-<ver>;
-    # icpx looks for plain `ocloc`.
-    if [ ! -e "$ENV_PREFIX/bin/ocloc" ]; then
-      for f in "$ENV_PREFIX"/bin/ocloc-*; do
-        [ -x "$f" ] && ln -sf "$(basename "$f")" "$ENV_PREFIX/bin/ocloc" && break
-      done
-    fi
-    export MKLROOT="$ENV_PREFIX" TBBROOT="$ENV_PREFIX"
-    export CC=icx CXX=icpx FC=ifx
+  # Toolchain from the node's system modules — icx/icpx/ifx, MKL, TBB, cmake,
+  # IGC/ocloc; patchelf and ccache from the spack modules; the level-zero loader +
+  # GPU driver from the node image (/usr/lib64). The conda env provides only python,
+  # nightly dpnp/dpctl and the test deps.
+  if ! command -v module >/dev/null 2>&1 && [ -f /etc/profile.d/modules.sh ]; then
+    . /etc/profile.d/modules.sh
   fi
-  # Level-zero: loader from modules or the conda env, GPU driver (libze_intel_gpu)
-  # from the node's system install (no conda package exists).
-  ZE_DRIVER_DIR="${ZE_DRIVER_DIR:-/soft/libraries/intel-gpu-umd/821.36/lib64}"
-  export LD_LIBRARY_PATH="$ENV_PREFIX/lib:$ZE_DRIVER_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  module use "${SYCL_MODULE_PATH:-/soft/modulefiles}"
+  # shellcheck disable=SC2086
+  module load ${SYCL_MODULES:-intel/oneapi/release/2026.2.0 compiler mkl cmake}
+  module load spack
+  module load patchelf
+  module load ccache
+  # Modules prepend to PATH: keep the conda env's python/pytest first.
+  export PATH="$ENV_PREFIX/bin:$PATH"
+  command -v patchelf >/dev/null 2>&1 || { echo "ERROR: patchelf not found after 'module load spack patchelf'"; return 1; }
+  command -v ccache >/dev/null 2>&1 || { echo "ERROR: ccache not found after 'module load spack ccache'"; return 1; }
+  export CC=icx CXX=icpx FC=ifx
+  # MKLROOT/TBBROOT are set by the mkl/compiler modules.
+  if ! command -v ocloc >/dev/null 2>&1 && [ -e "$ENV_PREFIX"/bin/ocloc-* ]; then
+    ln -sf "$(basename "$ENV_PREFIX"/bin/ocloc-*)" "$ENV_PREFIX/bin/ocloc"
+  fi
+  # Level-zero (libze_loader + libze_intel_gpu) comes from the node image in
+  # /usr/lib64 and is found by the dynamic linker: add NOTHING for it here. The
+  # old /soft/libraries/intel-gpu-umd/*/lib64 dirs (loader <= 1.17) must not be on
+  # LD_LIBRARY_PATH: the oneAPI 2026.2 UR adapter needs a newer loader, otherwise
+  # dpctl sees zero GPUs and `import gpu4pyscf` aborts (toolchain_check catches it).
+  export LD_LIBRARY_PATH="$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export CCACHE_DIR="$CI_ROOT/ccache" CCACHE_MAXSIZE=10G
   export SYCL_CACHE_PERSISTENT=1 SYCL_CACHE_DIR="$CI_ROOT/sycl_cache"
   # chiatta nodes have 8 two-tile Max 1550 cards. Single-GPU CI: with the FLAT
@@ -206,19 +204,48 @@ setup_env() {
 }
 
 toolchain_check() {
+  # The group's exit status is that of its LAST command, so the GPU check's status
+  # is kept in gpu_rc and re-raised at the end (before, a trailing
+  # `sycl-ls | head || true` made this check always succeed and a node without a
+  # usable GPU only failed after the full build, at the import smoke test).
   {
     hostname; date
-    env | grep -E '^(ZE_|ONEAPI_DEVICE_SELECTOR|OMP_NUM_THREADS)' | sort
-    icpx --version | head -1
+    env | grep -E '^(ZE_|ONEAPI_DEVICE_SELECTOR|OMP_NUM_THREADS)' | sort || true
+    { icpx --version | head -1; } || true
     python -c "import dpctl, dpnp; print('dpctl', dpctl.__version__, '| dpnp', dpnp.__version__); dpctl.lsplatform()"
-    # Identify the actual device running this CI at the top of the log.
-    python -c "import dpctl; d = dpctl.get_devices(device_type='gpu'); print('GPU devices:', *d, sep='\n  '); assert d, 'no SYCL GPU device'"
-    sycl-ls --verbose 2>/dev/null | head -20 || true
+    # Identify the actual device running this CI at the top of the log, show which
+    # level-zero loader was really loaded, and run one real kernel (JIT + launch).
+    python - <<'PYEOF'
+import sys
+import dpctl
+d = dpctl.get_devices(device_type='gpu')   # loads the level-zero loader lazily
+loaders = sorted({l.split()[-1] for l in open('/proc/self/maps') if 'libze_loader' in l})
+drivers = sorted({l.split()[-1] for l in open('/proc/self/maps') if 'libze_intel_gpu' in l})
+print('level-zero loader:', *(loaders or ['<not loaded>']))
+print('level-zero driver:', *(drivers or ['<not loaded>']))
+# The loader and driver MUST be the ones installed in the node image.
+stray = [p for p in loaders + drivers if not p.startswith('/usr/lib64/')]
+if stray:
+    sys.exit('ERROR: level-zero must come from the node image (/usr/lib64), but loaded: '
+             + ' '.join(stray) + ' (check LD_LIBRARY_PATH and the conda env for libze_*)')
+print('GPU devices:', *d, sep='\n  ')
+if not d:
+    sys.exit('ERROR: no SYCL GPU device visible. Check the level-zero loader above: it '
+             'must be the image one (/usr/lib64/libze_loader.so.1, >= 1.24); the old '
+             '/soft/libraries/intel-gpu-umd loaders are too old for the 2026.2 runtime.')
+import dpnp
+s = float(dpnp.arange(8.0).sum())
+assert s == 28.0, f'GPU kernel returned {s}, expected 28.0'
+print('GPU kernel OK')
+PYEOF
+    gpu_rc=$?
+    { sycl-ls --verbose 2>/dev/null | head -20; } || true
+    exit "$gpu_rc"
   } 2>&1 | tee "$LOG_DIR/10_toolchain.log"
   if [ "${PIPESTATUS[0]}" -ne 0 ]; then
     echo "toolchain check failed; diagnostics:"
-    ls -l "$ZE_DRIVER_DIR"/libze_* 2>&1 | head
-    ldd "$ZE_DRIVER_DIR/libze_intel_gpu.so.1" 2>&1 | grep -i "not found"
+    ls -l /usr/lib64/libze_* 2>&1 | head
+    ldd /usr/lib64/libze_intel_gpu.so.1 2>&1 | grep -i "not found"
     ls /dev/dri 2>&1 | head -3
     SYCL_UR_TRACE=-1 ZE_ENABLE_LOADER_DEBUG_TRACE=1 \
       python -c "import dpctl; print(dpctl.get_devices())" 2>&1 | head -40
@@ -268,6 +295,8 @@ do_build() {
   mkdir -p "$CI_ROOT/envs"
   create_env || fail env "conda environment creation failed (see 05_env_create_*.log / 06_env_sanity.log)"
   setup_env || fail env "environment setup (modules / PATH) failed"
+  env_sanity || fail env "env $ENV_PREFIX cannot import the port's dependencies (see 06_env_sanity.log)"
+  touch "$ENV_PREFIX/.ci_env_ok"   # marked usable only after the import check passed
   checkout_pr || fail checkout "could not fetch PR $PR_NUMBER from GitHub (see 03_pr.log)"
   cd "$SRC_DIR"
   # A CMake cache left by an earlier job would point at that job's conda env.
@@ -322,6 +351,7 @@ do_test() {
   check_disk "${CI_MIN_FREE_GB_TEST:-10}" || fail test-setup "not enough free disk on $CI_ROOT"
 
   setup_env || fail test-setup "environment setup (modules / PATH) failed"
+  env_sanity || fail test-setup "env $ENV_PREFIX cannot import the port's dependencies (see 06_env_sanity.log)"
   cd "$BUILD_DIR"
   export PYTHONPATH="$BUILD_DIR"
   toolchain_check || fail test-setup "toolchain / GPU device check failed (see 10_toolchain.log)"

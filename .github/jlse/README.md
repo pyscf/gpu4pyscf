@@ -8,22 +8,29 @@ This is the SYCL CI. It replaces the former GitHub-hosted CPU/OpenCL workflow
 | File | Role |
 |---|---|
 | `ci_sycl.sh` | `build` (fresh conda env per pipeline, PVC AOT build, tile 0) and `test <paths>` sharded over all tiles |
-| `env.yml` | conda env (modules mode, default): **only** python + nightly dpnp/dpctl + test deps; toolchain from system modules |
-| `env-conda.yml` | fallback full conda env incl. oneAPI 2026.2.0 toolchain (`USE_MODULES=0`) |
+| `env.yml` | conda env: **only** python + nightly dpnp/dpctl + pip test deps; the toolchain comes from the node's system modules |
 | `poll_prs.py` | scheduled job: finds new/updated upstream PRs and starts a pipeline for each |
 | `report_pr.py` | end of a PR pipeline: publishes logs (gist) and a commit status on the PR |
 
-## Toolchain: system modules (default) vs conda
+## Toolchain: system modules
 
-By default (`USE_MODULES=1`) the compiler toolchain comes from the node's system
-modules, loaded in `ci_sycl.sh setup_env`: `module use $SYCL_MODULE_PATH` (default
+The compiler toolchain comes from the node's system modules, loaded in
+`ci_sycl.sh setup_env`: `module use $SYCL_MODULE_PATH` (default
 `/soft/modulefiles`) then `module load $SYCL_MODULES` (default
 `intel/oneapi/release/2026.2.0 compiler mkl cmake`), which provides icx/icpx/ifx,
-MKL, TBB, cmake, the level-zero loader and ocloc. The conda env (`env.yml`) then
-only carries python 3.13, nightly dpnp/dpctl (`dppy/label/dev` + conda-forge), and
-small build/test tools. The GPU driver (`libze_intel_gpu`) always comes from the
-node via `ZE_DRIVER_DIR`. Set `USE_MODULES=0` to use the full conda toolchain from
-`env-conda.yml` instead; override the env file with `SYCL_CI_ENV_FILE`.
+MKL, TBB, cmake and ocloc; `patchelf` and `ccache` come from the spack modules
+(`module load spack`, then `module load patchelf`, `module load ccache`). The conda env
+(`env.yml`) then only carries python 3.13, nightly dpnp/dpctl (`dppy/label/dev` +
+conda-forge) and the test dependencies.
+
+The whole level-zero stack (`libze_loader` and the GPU driver `libze_intel_gpu`) comes
+from the node image in `/usr/lib64`, found by the dynamic linker; the CI adds nothing
+for it to `LD_LIBRARY_PATH`. Do not put the loaders under
+`/soft/libraries/intel-gpu-umd` (<= 1.17) on the path: they are too old for the oneAPI
+2026.2 Level-Zero adapter, which then sees zero GPUs and `import gpu4pyscf` aborts with
+`sycl_set_device: no queue registered for device 0`. `toolchain_check` prints the loader
+actually loaded and fails the job early if no GPU is visible or a trivial kernel cannot
+run. Override the env file with `SYCL_CI_ENV_FILE`.
 
 ## Multi-tile testing
 
@@ -145,9 +152,8 @@ from the GitHub accounts noted below.
 Optional: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_ALLOWED_ASSOCIATIONS` (default
 OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR), `PR_MAX_TRIGGERS` (default 2), `PR_SKIP_DRAFTS`
 (default off: draft PRs are built too, like the CUDA CI), `SYCL_TESTS`,
-`SYCL_TILES`, `SYCL_TILE_OMP`, `SYCL_ARCHITECTURES`, `USE_MODULES`,
-`SYCL_MODULES`, `SYCL_MODULE_PATH`, `SYCL_CI_ENV_FILE`, `CI_ROOT`,
-`ZE_DRIVER_DIR`.
+`SYCL_TILES`, `SYCL_TILE_OMP`, `SYCL_ARCHITECTURES`,
+`SYCL_MODULES`, `SYCL_MODULE_PATH`, `SYCL_CI_ENV_FILE`, `CI_ROOT`.
 
 
 ## Security
