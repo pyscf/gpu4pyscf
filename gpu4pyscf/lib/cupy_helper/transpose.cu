@@ -124,24 +124,11 @@ void _transpose_zsum(double *a, int n, int counts, int hermi)
     }
 }
 
-static __device__ __forceinline__
-void transpose_add_value(double *out, double value)
-{
-    *out += value;
-}
-
-static __device__ __forceinline__
-void transpose_add_value(double2 *out, double2 value)
-{
-    out->x += value.x;
-    out->y += value.y;
-}
-
 // Load and store contiguous rows, transposing through a padded shared tile.
-template <typename T, bool indexed_add>
+template <typename T>
 static __global__
 void _transpose_copy(T *out, const T *inp, size_t out_stride,
-                     size_t rows, size_t cols, const int *indices)
+                     size_t rows, size_t cols)
 {
     setup_context();
     DECLARE_SHARED(T, tile, [32][33]);
@@ -160,14 +147,7 @@ void _transpose_copy(T *out, const T *inp, size_t out_stride,
         size_t y = y0 + threadIdx_x;
         for (int j = threadIdx_y; j < 32; j += blockDim_y) {
             if (y < rows && x0 + j < cols) {
-                if (indexed_add) {
-                    // indices are unique within this launch. Different launches
-                    // may overlap, provided they execute on the same stream.
-                    transpose_add_value(out + (x0 + j) * out_stride + indices[y],
-                                        tile[threadIdx_x][j]);
-                } else {
-                    out[(x0 + j) * out_stride + y] = tile[threadIdx_x][j];
-                }
+                out[(x0 + j) * out_stride + y] = tile[threadIdx_x][j];
             }
         }
         __syncthreads();
@@ -184,30 +164,11 @@ int transpose_copy(double *out, const double *inp, size_t out_stride,
     auto blocks = make_grid(nblocks);
     auto threads = make_block(32, 8);
     if (is_complex) {
-        LAUNCH_KERNEL((_transpose_copy<double2, false>), blocks, threads, 0, stream,
-                      (double2 *)out, (const double2 *)inp, out_stride, rows, cols, nullptr);
+        LAUNCH_KERNEL((_transpose_copy<double2>), blocks, threads, 0, stream,
+                      (double2 *)out, (const double2 *)inp, out_stride, rows, cols);
     } else {
-        LAUNCH_KERNEL((_transpose_copy<double, false>), blocks, threads, 0, stream,
-                      out, inp, out_stride, rows, cols, nullptr);
-    }
-    return cudaGetLastError() != cudaSuccess;
-}
-
-int transpose_add(double *out, const double *inp, const int *indices,
-                  size_t out_stride, size_t rows, size_t cols,
-                  int is_complex, cudaStream_t stream)
-{
-    if (rows == 0 || cols == 0) return 0;
-    size_t nblocks = ((rows + 31) / 32) * ((cols + 31) / 32);
-    if (nblocks > 65535) nblocks = 65535;
-    auto blocks = make_grid(nblocks);
-    auto threads = make_block(32, 8);
-    if (is_complex) {
-        LAUNCH_KERNEL((_transpose_copy<double2, true>), blocks, threads, 0, stream,
-                      (double2 *)out, (const double2 *)inp, out_stride, rows, cols, indices);
-    } else {
-        LAUNCH_KERNEL((_transpose_copy<double, true>), blocks, threads, 0, stream,
-                      out, inp, out_stride, rows, cols, indices);
+        LAUNCH_KERNEL((_transpose_copy<double>), blocks, threads, 0, stream,
+                      out, inp, out_stride, rows, cols);
     }
     return cudaGetLastError() != cudaSuccess;
 }

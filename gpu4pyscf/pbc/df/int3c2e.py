@@ -483,27 +483,28 @@ class SRInt3c2eOpt:
                       omega, theta, cutoff)
         return cutoff
 
-    def get_n_compact_pairs(self):
-        '''Count Cartesian AO pairs in the built SR shell-pair cache.'''
-        l = self.cell.uniq_l_ctr[:,0]
-        nf = (l + 1) * (l + 2) // 2
-        return sum(len(pairs) * int(nf[i]) * int(nf[j])
-                   for (i, j), pairs in self.bas_ij_cache.items())
+    def _split_bas_ij_idx(self, batch_size, pair_per_block, bas_ij_cache=None):
+        """Batch complete contraction-group pairs within a Cartesian AO limit.
 
-    def _split_bas_ij_idx(self, batch_size, pair_per_block):
-        """Batch complete contraction-group pairs within a Cartesian AO limit."""
+        bas_ij_cache defaults to the compact SR pairs; pass the DD cache to
+        use the same partitioning for its Fourier-transform batches.
+        """
         cell = self.cell
-        if batch_size is None or self.get_n_compact_pairs() <= batch_size:
-            return [cell.aggregate_shl_pairs(self.bas_ij_cache, pair_per_block)]
+        if bas_ij_cache is None:
+            bas_ij_cache = self.bas_ij_cache
+        if batch_size is None or _cart_ao_pairs(cell, bas_ij_cache) <= batch_size:
+            return [cell.aggregate_shl_pairs(bas_ij_cache, pair_per_block)]
 
         batch_offsets = contraction_group_pair_offsets(
-            self.bas_ij_cache, cell.contraction_group_ids)
+            bas_ij_cache, cell.contraction_group_ids)
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
-            self.bas_ij_cache, pair_per_block)
-        ao_pair_loc = get_ao_pair_loc(cell.uniq_l_ctr[:,0], self.bas_ij_cache, cart=True)
+            bas_ij_cache, pair_per_block)
+        ao_pair_loc = get_ao_pair_loc(cell.uniq_l_ctr[:,0], bas_ij_cache, cart=True)
         counts = np.diff(ao_pair_loc[cp.asarray(batch_offsets)].get())
         assert counts.max(initial=0) <= batch_size
-        block_splits = np.searchsorted(shl_pair_offsets.get(), batch_offsets)
+        block_offsets = shl_pair_offsets.get()
+        assert np.isin(batch_offsets, block_offsets).all()
+        block_splits = np.searchsorted(block_offsets, batch_offsets)
         batches = []
         for p0, p1, b0, b1 in zip(batch_offsets[:-1], batch_offsets[1:],
                                   block_splits[:-1], block_splits[1:]):
@@ -518,9 +519,7 @@ class SRInt3c2eOpt:
         GPU [primitive pair, image, aux] buffer for the selected batches.
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
         aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
-        Pair recontraction is set up separately with _create_pair_recontractor.
-        Pair batches keep contraction groups intact. ao_pair_batch_size limits
-        Cartesian AO pairs and must accommodate the largest group pair.
+        Pair recontraction is set up separately with _pair_recontraction_info.
         '''
         if self.bvkmesh_Ls is None:
             self.build()
@@ -930,14 +929,15 @@ def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1, on_gpu=F
     blocks. Unpacking must add the exchanged tensor, not copy a triangle.
     With on_gpu=True, create device metadata and return a GPU recontractor
     for contiguous float64 or complex128 arrays on the current device.
+    Outputs contain only the selected batch's contracted pairs.
     GPU output [contracted_pair, aux] is overwritten for a complete batch.
     CPU output [aux, contracted_pair] accumulates contributions and supports slices.
     '''
-    recontraction_params, pair_addresses = _pair_recontraction_info(
+    recontraction_params, pair_addresses, _ = _pair_recontraction_info(
         cell, bas_ij_batches, cart, bvk_ncells)
 
     def recontract(batch_id, cderi, j3c, pair_start=0):
-        inp_idx, offsets, coef = recontraction_params[batch_id]
+        inp_idx, offsets, coef, _ = recontraction_params[batch_id]
         return _recontract_cderi_cpu(
             cderi, j3c, inp_idx, offsets, coef, pair_start)
 
@@ -949,7 +949,7 @@ def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1, on_gpu=F
         for params in recontraction_params]
 
     def recontract_gpu(batch_id, cderi, j3c):
-        inp_idx, offsets, coef = recontraction_params[batch_id]
+        inp_idx, offsets, coef, _ = recontraction_params[batch_id]
         return _recontract_cderi_gpu(
             cderi, j3c, inp_idx, offsets, coef)
 
@@ -958,8 +958,18 @@ def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1, on_gpu=F
 def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     """Build per-output gather metadata and contracted addresses in cache order.
 
-    Each batch returns (inp_idx, offsets, coef). offsets indexes all contracted
-    output pairs; inp_idx indexes primitive AO pairs within that batch.
+    Returns:
+        recontraction_params: List of (inp_idx, offsets, coef, output_ids)
+            NumPy arrays, one tuple per input batch. For batch-local contracted
+            pair p, offsets[p]:offsets[p+1] selects its entries in inp_idx and
+            coef. inp_idx contains primitive-pair row indices local to the
+            batch; coef contains their recontraction weights. Only contributing
+            output pairs are included. output_ids maps these local pairs to
+            pair_addresses, for copying or adding the recontracted result.
+        pair_addresses: Contracted-pair addresses, encoded as
+            (i*bvk_ncells + image)*nao + j in the original contracted AO basis.
+        pair_offsets: Records the output-pair offsets for each batch. DD batches
+            can also contribute to previously registered output pairs.
     """
     recontract_bas = cp.asnumpy(cell.recontract_bas)
     recontract_coef = cp.asnumpy(cell.recontract_coef)
@@ -997,6 +1007,7 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     offsets[0] = 0
 
     recontraction_params = []
+    pair_offsets = [0]
 
     cderi_npairs = ctypes.c_int(0)
     for batch_id, (bas_ij_idx, _) in enumerate(bas_ij_batches):
@@ -1013,22 +1024,21 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
             ctypes.c_int(cell.nbas), ctypes.c_int(bvk_ncells),
             ctypes.c_int(nao), ctypes.c_int(cart))
 
+        pair_offsets.append(cderi_npairs.value)
+        # The native metadata uses the shared address table. Keep only pairs
+        # touched by this batch so recontraction always writes a local buffer.
+        counts = np.diff(offsets[:cderi_npairs.value+1])
+        output_ids = np.nonzero(counts)[0].astype(np.int32)
+        local_offsets = _counts_to_offsets(counts[output_ids])
         recontraction_params.append(
-            (inp_idx[:out_count].copy(), offsets[:cderi_npairs.value+1].copy(),
-             coef[:out_count].copy()))
+            (inp_idx[:out_count].copy(), local_offsets,
+             coef[:out_count].copy(), output_ids))
 
     pair_addresses = pair_addresses[:cderi_npairs.value].copy()
-
-    # Later batches (including DD) can introduce new output columns. Earlier
-    # batches have no contributions there, represented by repeated offsets.
-    recontraction_params = [
-        (idx, np.pad(off, (0, len(pair_addresses)+1-len(off)),
-                     constant_values=off[-1]), weights)
-        for idx, off, weights in recontraction_params]
-    return recontraction_params, pair_addresses
+    return recontraction_params, pair_addresses, np.asarray(pair_offsets, dtype=np.int32)
 
 def _recontract_cderi_cpu(cderi, j3c, inp_idx, offsets, coef, pair_start=0):
-    """Gather host [primitive_pair, aux] into CDERI [aux, contracted_pair].
+    """Gather host [primitive_pair, aux] into batch-local [aux, contracted_pair].
 
     inp_idx, offsets and coef use the same gather format as the GPU path.
     pair_start locates the input slice within its full primitive-pair batch.
@@ -1047,6 +1057,12 @@ def _recontract_cderi_cpu(cderi, j3c, inp_idx, offsets, coef, pair_start=0):
          ctypes.c_int(npair), ctypes.c_int(pair_start))
     return cderi
 
+def _cart_ao_pairs(cell, bas_ij_cache):
+    """Count Cartesian AO pairs in a compact or diffuse shell-pair cache."""
+    l = cell.uniq_l_ctr[:,0]
+    nf = (l + 1) * (l + 2) // 2
+    return sum(len(pairs) * int(nf[i]) * int(nf[j])
+               for (i, j), pairs in bas_ij_cache.items())
 
 def _count_ao_pairs(cell, bas_ij_batches, cart, ncells=1):
     l = cp.asarray(cell._bas[:,ANG_OF])

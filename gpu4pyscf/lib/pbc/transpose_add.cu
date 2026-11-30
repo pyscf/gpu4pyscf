@@ -1,0 +1,85 @@
+/*
+ * Copyright 2021-2024 The PySCF Developers. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "gpu_compat.h"
+
+static __device__ __forceinline__
+void transpose_add_value(double *out, double value)
+{
+    *out += value;
+}
+
+static __device__ __forceinline__
+void transpose_add_value(double2 *out, double2 value)
+{
+    out->x += value.x;
+    out->y += value.y;
+}
+
+// Load and store contiguous rows, transposing through a padded shared tile.
+template <typename T>
+static __global__
+void _transpose_add(T *out, const T *inp, size_t out_stride,
+                     size_t rows, size_t cols, const int *indices)
+{
+    setup_context();
+    DECLARE_SHARED(T, tile, [32][33]);
+    size_t nx = (cols + 31) / 32;
+    size_t ntiles = nx * ((rows + 31) / 32);
+    for (size_t t = blockIdx_x; t < ntiles; t += gridDim_x) {
+        size_t x0 = (t % nx) * 32;
+        size_t y0 = (t / nx) * 32;
+        size_t x = x0 + threadIdx_x;
+        for (int j = threadIdx_y; j < 32; j += blockDim_y) {
+            if (x < cols && y0 + j < rows) {
+                tile[j][threadIdx_x] = inp[(y0 + j) * cols + x];
+            }
+        }
+        __syncthreads();
+        size_t y = y0 + threadIdx_x;
+        for (int j = threadIdx_y; j < 32; j += blockDim_y) {
+            if (y < rows && x0 + j < cols) {
+                // indices are unique within this launch. Different launches
+                // may overlap, provided they execute on the same stream.
+                transpose_add_value(out + (x0 + j) * out_stride + indices[y],
+                                    tile[threadIdx_x][j]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" {
+int PBCtranspose_add(double *out, const double *inp, const int *indices,
+                  size_t out_stride, size_t rows, size_t cols,
+                  int is_complex, cudaStream_t stream)
+{
+    if (rows == 0 || cols == 0) return 0;
+    size_t nblocks = ((rows + 31) / 32) * ((cols + 31) / 32);
+    if (nblocks > 65535) nblocks = 65535;
+    auto blocks = make_grid(nblocks);
+    auto threads = make_block(32, 8);
+    if (is_complex) {
+        LAUNCH_KERNEL((_transpose_add<double2>), blocks, threads, 0, stream,
+                      (double2 *)out, (const double2 *)inp, out_stride, rows, cols, indices);
+    } else {
+        LAUNCH_KERNEL((_transpose_add<double>), blocks, threads, 0, stream,
+                      out, inp, out_stride, rows, cols, indices);
+    }
+    return cudaGetLastError() != cudaSuccess;
+}
+
+}

@@ -558,36 +558,6 @@ def transpose_copy(a, out):
     return out
 
 
-def transpose_add(a, out, indices):
-    """Add a.T into out[:, indices] on the current stream using shared tiles.
-
-    a is a C-contiguous float64 or complex128 matrix. out has the same dtype,
-    contiguous columns, and a positive row stride; it may view mapped host
-    memory. indices is a contiguous device int32 array of distinct, in-bounds
-    columns, one per row of a. Sorted indices improve destination locality.
-    Input and output must not overlap. Updates to overlapping output columns
-    must be ordered on the same stream; the kernel does not use atomics.
-    """
-    assert a.ndim == out.ndim == 2
-    assert a.dtype == out.dtype and a.dtype in (np.float64, np.complex128)
-    assert a.flags.c_contiguous and out.shape[0] == a.shape[1]
-    assert indices.ndim == 1 and indices.size == a.shape[0]
-    assert indices.dtype == np.int32 and indices.flags.c_contiguous
-    if a.size == 0:
-        return out
-    itemsize = a.dtype.itemsize
-    assert out.strides[1] == itemsize and out.strides[0] >= out.shape[1]*itemsize
-    err = libcupy_helper.transpose_add(
-        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(a.data.ptr),
-        ctypes.c_void_p(indices.data.ptr), ctypes.c_size_t(out.strides[0] // itemsize),
-        ctypes.c_size_t(a.shape[0]), ctypes.c_size_t(a.shape[1]),
-        ctypes.c_int(a.dtype == np.complex128),
-        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
-    if err:
-        raise RuntimeError('transpose_add kernel failed')
-    return out
-
-
 def transpose_sum(a, stream=None, inplace=True, hermi=1):
     '''
     perform

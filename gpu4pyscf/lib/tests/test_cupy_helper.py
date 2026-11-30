@@ -26,42 +26,6 @@ from gpu4pyscf.lib.cupy_helper import (
     copy_array, contract)
 from gpu4pyscf.lib import cusolver
 
-def test_transpose_add():
-    # Edge tiles, irregular destinations, and overlapping successive updates.
-    a = np.arange(35*67, dtype=np.float64).reshape(35, 67)
-    indices = np.arange(35, dtype=np.int32)*2
-    base = cupy.empty((67, 77), dtype=np.float64)
-    expected = np.full((67, 77), 3, dtype=np.float64)
-    with cupy.cuda.Stream(non_blocking=True) as stream:
-        base.fill(3)
-        out = base[:,3:73]
-        for first in (0, 7):
-            cupy_helper.transpose_add(cupy.asarray(a[first:]), out,
-                                     cupy.asarray(indices[first:]))
-            expected[:,3+indices[first:]] += a[first:].T
-        cupy_helper.transpose_add(cupy.empty((0, 67), dtype=np.float64), out,
-                                 cupy.empty(0, dtype=np.int32))
-        stream.synchronize()
-    np.testing.assert_array_equal(base.get(), expected)
-
-    # Repeat with complex values written directly into mapped host memory.
-    a = np.arange(35*67, dtype=np.float64).reshape(35, 67) * (1+.5j)
-    host = empty_mapped((67, 77), dtype=np.complex128)
-    base = cupy_helper.mapped_view(host)
-    expected = np.full((67, 77), 3, dtype=np.complex128)
-    with cupy.cuda.Stream(non_blocking=True) as stream:
-        base.fill(3)
-        out = base[:,3:73]
-        for first in (0, 7):
-            cupy_helper.transpose_add(cupy.asarray(a[first:]), out,
-                                     cupy.asarray(indices[first:]))
-            expected[:,3+indices[first:]] += a[first:].T
-        cupy_helper.transpose_add(cupy.empty((0, 67), dtype=np.complex128), out,
-                                 cupy.empty(0, dtype=np.int32))
-        stream.synchronize()
-    np.testing.assert_array_equal(host, expected)
-
-
 def cart2sph_cutensor(t, axis=0, ang=1, out=None):
     '''
     transform 'axis' of a tensor from cartesian basis into spherical basis with cutensor

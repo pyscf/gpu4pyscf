@@ -130,7 +130,7 @@ class Int3c2eOpt:
 
         # If a l_ctr group has too many shells, the ao_pair batching in
         # evaluator method may fail.
-        group_size = int((get_avail_mem() * .15 / (8 * auxmol.nao))**.5)
+        group_size = int((get_avail_mem() * .2 / (8 * auxmol.nao))**.5)
         ls = mol.uniq_l_ctr[:,0]
         nf = (ls + 1) * (ls + 2) // 2
         group_nao = np.bincount(mol.contraction_group_ids,
