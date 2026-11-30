@@ -37,7 +37,7 @@ from pyscf.pbc.lib.kpts_helper import member
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, get_avail_mem, asarray, sandwich_dot, empty_mapped, ndarray,
-    libcupy_helper, zero_fill, mapped_view, transpose_copy)
+    libcupy_helper, zero_fill, mapped_view, transpose_copy, transpose_add)
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.df.int3c2e_bdiv import libvhf_rys
 from gpu4pyscf.pbc.df import ft_ao, int3c2e
@@ -301,7 +301,7 @@ def _recontract_dd_cderi(target, j3c, inp_idx, offsets, coef, pair_start=0):
         gathered = cp.empty((len(rows), j3c.shape[1]), dtype=j3c.dtype)
         int3c2e._recontract_cderi_gpu(
             gathered, j3c, indices, cp.asarray(local_offsets), weights)
-        target[:,cp.asarray(rows)] += gathered.T
+        transpose_add(gathered, target, cp.asarray(rows, dtype=np.int32))
         return target
     return int3c2e._recontract_cderi_cpu(
         target, j3c, inp_idx, offsets, coef, pair_start)
@@ -368,9 +368,11 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract, kpts=None):
     j3c_buf = cp.empty(j3c_size, dtype=dtype)
     ft_buf = cp.empty(max_pair_size*Gblksize, dtype=np.complex128)
     stream = cp.cuda.get_current_stream()
-    write_buf = empty_mapped(j3c_size, dtype=dtype)
+    host_output = any(not isinstance(x, cp.ndarray) for x in cderi.values())
 
     for (kp, target), coeff, q in zip(cderi.items(), cd_j2c_cache, kpts):
+        if not isinstance(target, cp.ndarray):
+            target = mapped_view(target)
         coulG = get_coulG(cell, k=q, Gv=Gv, omega=-omega, wrap_around=True)
         coulG *= weights
         coeff = asarray(coeff)
@@ -409,13 +411,11 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract, kpts=None):
                 if auxG_cache is None:
                     auxG = None
 
-            if isinstance(target, cp.ndarray):
-                recontract(-1, target, j3c, pair_start=p0)
-            else:
-                host_j3c = write_buf[:pair_size*naux].reshape(pair_size, naux)
-                j3c.get(out=host_j3c, stream=stream)
-                stream.synchronize()
-                recontract(-1, target, host_j3c, pair_start=p0)
+            recontract(-1, target, j3c, pair_start=p0)
+
+    if host_output:
+        # Make mapped writes visible before CPU consumers access CDERI.
+        stream.synchronize()
 
 def compressed_cderi_gamma_point(cell, auxcell, omega=None,
                                  linear_dep_threshold=LINEAR_DEP_THR,
