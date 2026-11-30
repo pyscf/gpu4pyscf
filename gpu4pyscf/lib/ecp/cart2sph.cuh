@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 template <int L> __device__
 static void cart2sph(double *gsph, double *gcart){
     if constexpr (L == 0) {
@@ -553,7 +555,7 @@ static void cart2sph(double *gsph, double *gcart){
 // }
 
 __device__
-void cart2sph(double *gcart, int l, double *gsph){
+static void cart2sph(double *gcart, int l, double *gsph){
     switch (l){
         case 0: cart2sph<0>(gcart, gsph); break;
         case 1: cart2sph<1>(gcart, gsph); break;

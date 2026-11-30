@@ -110,8 +110,10 @@ header = """/*
  * limitations under the License.
  */
 
+#pragma once
+
 template <int l> __device__
-double type1_ang_nuc_l(const int i, const int j, const int k,
+static double type1_ang_nuc_l(const int i, const int j, const int k,
                     double * __restrict__ unitr){
 return 0.0;
 }
@@ -145,7 +147,7 @@ double type1_ang_nuc_l<{{ l }}>(const int i, const int j, const int k,
 
 template = Template(template_string)
 
-with open('type1_ang_nuc.cu', 'w') as f:
+with open('type1_ang_nuc.cuh', 'w') as f:
     f.write(header)
     for l in range(0, 11):
         c_scripts = calculate_c(l)

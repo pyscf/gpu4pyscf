@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """
-Code generator for type2_ang_nuc.cu
+Code generator for type2_ang_nuc.cuh
 """
 
 from pyscf.gto.mole import cart2sph
@@ -112,8 +112,10 @@ header = """/*
  * limitations under the License.
  */
 
+#pragma once
+
 template <int l> __device__
-void type2_ang_nuc_l(double * __restrict__ omega, const int lc,
+static void type2_ang_nuc_l(double * __restrict__ omega, const int lc,
                     const int i, const int j, const int k,
                     double * __restrict__ unitr){
 return;
@@ -152,7 +154,7 @@ void type2_ang_nuc_l<{{ l }}>(double * __restrict__ omega, const int lc,
 
 template = Template(template_string)
 
-with open('type2_ang_nuc.cu', 'w') as f:
+with open('type2_ang_nuc.cuh', 'w') as f:
     f.write(header)
     for l in range(0, 11):
         c_scripts = calculate_c(l)

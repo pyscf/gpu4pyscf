@@ -14,6 +14,19 @@
  * limitations under the License.
  */
 
+#include <stdio.h>
+#include "gpu_compat.h"
+#include "ecp.h"
+#include "ecp_launchers.h"
+#include "bessel.cuh"
+#include "cart2sph.cuh"
+#include "gauss_chebyshev.cuh"
+#include "common.cuh"
+#include "type1_ang_nuc.cuh"
+#include "ecp_type1.cuh"
+#include "ecp_type1_ip.cuh"
+
+
 __global__
 void type1_cart_ipipv(double *gctr,
                 const int LI, const int LJ,
@@ -168,4 +181,55 @@ void type1_cart_ipvip(double *gctr,
         _lj_up_and_write(gctr, buf, LI, LJ, nao);
     }
     return;
+}
+
+int ECP_type1_ipipv_cart(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream)
+{
+    // one task per thread block
+    auto threads = make_block(THREADS);
+    auto blocks = make_grid(ntasks);
+    const int lij1 = li+lj+3; //
+    const int lij3 = lij1*lij1*lij1;
+
+    int smem_size = 0;
+    smem_size += lij3;      // rad_ang
+    smem_size += lij1*lij1; // rad_all
+    LAUNCH_KERNEL((type1_cart_ipipv), blocks, threads, smem_size*sizeof(double), stream,
+        gctr, li, lj,
+        ao_loc, nao,
+        tasks, ntasks,
+        ecpbas, ecploc,
+        atm, bas, env);
+
+    return 0;
+}
+
+int ECP_type1_ipvip_cart(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream)
+{
+    // one task per thread block
+    auto threads = make_block(THREADS);
+    auto blocks = make_grid(ntasks);
+    const int lij1 = li+lj+3; //
+    const int lij3 = lij1*lij1*lij1;
+
+    int smem_size = 0;
+    smem_size += lij3;      // rad_ang
+    smem_size += lij1*lij1; // rad_all
+    LAUNCH_KERNEL((type1_cart_ipvip), blocks, threads, smem_size*sizeof(double), stream,
+        gctr, li, lj,
+        ao_loc, nao,
+        tasks, ntasks,
+        ecpbas, ecploc,
+        atm, bas, env);
+    return 0;
 }
