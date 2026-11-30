@@ -638,7 +638,6 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
 def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
                         linear_dep_threshold=LINEAR_DEP_THR, exclude_dd=False,
                         int3c2e_opt=None):
-    '''Build compressed integrals for coordinate arrays or KPointSampling.'''
     log = logger.new_logger(cell)
     t0 = log.init_timer()
 
@@ -690,8 +689,8 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
     ngrids = len(Gv)
 
     mem_free = get_avail_mem(exclude_memory_pool=True)
-    mem_free -= sum(x.size for x in cd_j2c_cache)*16 # complex aux_coeffs
-    mem_free -= ngrids * sum(x.shape[1] for x in cd_j2c_cache) * 16 # auxG_cache
+    mem_free -= cd_j2c_cache[0].nbytes * nqpts # cd_j2c_cache
+    mem_free -= ngrids * naux_cart * 16 * nqpts # auxG_conj
     # To ensure tasks consistently distributed to each processor, the same batch
     # size should be used for int3c2e_evaluator for each processor.
     # Per-pair storage for work0 (complex k-space integrals) and work1
@@ -780,8 +779,9 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
         auxG_cache = []
         for j2c_idx, q in enumerate(uniq_qpts):
             auxG = ft_ao.ft_ao(auxcell, Gv + q).T
-            # Conjugate before the metric transformation: the metric
-            # coefficients can themselves be complex at nonzero transfer.
+            # Note: in the case of ft_ao, auxG[kp].conj() != auxG[kp_conj]
+            # auxG_conj at -(kj-ki) = conj(kp)
+            #:auxG_conj = auxG.conj()
             auxG = aux_coeffs[j2c_idx].T.dot(auxG.conj())
             auxG *= cp.asarray(coulG[j2c_idx])
             auxG_cache.append(auxG)
