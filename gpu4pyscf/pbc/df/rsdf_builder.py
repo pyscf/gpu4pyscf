@@ -37,7 +37,7 @@ from pyscf.pbc.lib.kpts_helper import member
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, get_avail_mem, asarray, sandwich_dot, empty_mapped, ndarray,
-    libcupy_helper, zero_fill, mapped_view)
+    libcupy_helper, zero_fill, mapped_view, transpose_copy)
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.df.int3c2e_bdiv import libvhf_rys
 from gpu4pyscf.pbc.df import ft_ao, int3c2e
@@ -493,9 +493,21 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
 
     ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
     max_pair_size = int(max(ao_pair_counts, default=0))
-    log.info('Requires %.6g GB mapped memory on host', naux*nao_pairs*8e-9)
+    cderi_size = naux*nao_pairs*8
+    cderi_on_gpu = (multi_gpu.num_devices == 1 and
+                    cderi_size <= get_avail_mem(exclude_memory_pool=True)*.6)
+    if cderi_on_gpu:
+        mem_free -= cderi_size
+    log.info('Requires %.6g GB %s memory', cderi_size*1e-9,
+             'GPU' if cderi_on_gpu else 'mapped host')
 
     def allocate_cderi():
+        if cderi_on_gpu:
+            with cp.cuda.Device(context_device):
+                out = cp.zeros((naux, nao_pairs))
+                # Workers use other streams; publish only after initialization.
+                cp.cuda.get_current_stream().synchronize()
+                return out
         out = empty_mapped((naux, nao_pairs))
         zero_fill(out)
         return out
@@ -503,7 +515,6 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     tasks = iter(range(len(ao_pair_counts)))
     def proc():
         device_id = cp.cuda.device.get_device_id()
-        stream = cp.cuda.get_current_stream()
         t1 = log.init_timer()
 
         local_context = context
@@ -538,7 +549,9 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         contracted_buf = cp.empty(max(naux_cart*max_contracted_pairs,
                                       2*Gblksize*max_contracted_pairs))
         output_buf = cp.empty(naux*max_contracted_pairs)
-        cderi = mapped_view(cderi_future.result())
+        cderi = cderi_future.result()
+        if not cderi_on_gpu:
+            cderi = mapped_view(cderi)
         for batch_id in tasks:
             q0, q1 = pair_slices[batch_id]
             log.debug1('batch %d/%d', batch_id+1, shl_pair_batches)
@@ -573,7 +586,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
                 contract('pG,rG->pr', pqG_contracted,
                          auxG[:,p0:p1].view(np.float64), beta=1, out=target)
             t1 = log.timer_debug1(f'ft_ao and lr int3c2e on Device {device_id}', *t1)
-            cderi[:,q0:q1] = target.T
+            transpose_copy(target, cderi[:,q0:q1])
             t1 = log.timer_debug1(f'store int3c2e on Device {device_id}', *t1)
 
     with ThreadPoolExecutor(max_workers=1) as allocator:
@@ -587,6 +600,20 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         t1 = log.timer_debug1('compact part of GDF tensor', *t0)
         def recontract(batch_id, target, j3c, pair_start=0):
             inp_idx, offsets, coef = params[batch_id]
+            if isinstance(target, cp.ndarray):
+                # DD slices may contribute to the same output pairs. Gather
+                # only this slice into a temporary, then add it to CDERI.
+                rows = np.repeat(np.arange(len(offsets)-1), np.diff(offsets))
+                keep = (inp_idx >= pair_start) & (inp_idx < pair_start+j3c.shape[0])
+                rows, counts = np.unique(rows[keep], return_counts=True)
+                local_offsets = np.append(0, np.cumsum(counts)).astype(np.int32)
+                indices = cp.asarray(inp_idx[keep]-pair_start)
+                weights = cp.asarray(coef[keep])
+                gathered = cp.empty((len(rows), naux))
+                int3c2e._recontract_cderi_gpu(
+                    gathered, j3c, indices, cp.asarray(local_offsets), weights)
+                target[:,cp.asarray(rows)] += gathered.T
+                return target
             return int3c2e._recontract_cderi_cpu(
                 target, j3c, inp_idx, offsets, coef, pair_start)
         _append_dd_cderi(
