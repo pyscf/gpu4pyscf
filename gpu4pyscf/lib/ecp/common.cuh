@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 /*
 template <int l> __device__ __host__
 Cartesian<(l+1)*(l+2)/2> ang_nuc_l(double rx, double ry, double rz){
@@ -43,7 +45,7 @@ Cartesian<(l+1)*(l+2)/2> ang_nuc_l(double rx, double ry, double rz){
 */
 
 __device__
-double rad_part(const int ish, const int *ecpbas, const double *env){
+static double rad_part(const int ish, const int *ecpbas, const double *env){
     setup_context();
     const int npk = ecpbas[ish*BAS_SLOTS+NPRIM_OF];
     const int r_order = ecpbas[ish*BAS_SLOTS+RADI_POWER];
@@ -68,7 +70,7 @@ double rad_part(const int ish, const int *ecpbas, const double *env){
 }
 
 __device__
-void cache_fac(double *fx, int LI, double *ri){
+static void cache_fac(double *fx, int LI, double *ri){
     const int LI1 = LI + 1;
     double xx[AO_LMAX_IP+1], yy[AO_LMAX_IP+1], zz[AO_LMAX_IP+1];
     xx[0] = 1; yy[0] = 1; zz[0] = 1;
@@ -118,7 +120,7 @@ void cache_fac(double *fx, double *ri){
 }
 
 __device__
-void block_reduce(double val, double *d_out) {
+static void block_reduce(double val, double *d_out) {
     setup_context();
     DECLARE_SHARED(double, sdata, [THREADS]);
     const unsigned int tid = threadIdx_x;
@@ -151,7 +153,7 @@ void block_reduce(double val, double *d_out) {
 }
 
 __device__ __forceinline__
-void set_shared_memory(double *smem, const int size) {
+static void set_shared_memory(double *smem, const int size) {
     setup_context();
     for (int i = threadIdx_x; i < size; i += blockDim_x) {
         smem[i] = 0.0;
@@ -160,7 +162,7 @@ void set_shared_memory(double *smem, const int size) {
 }
 
 __device__
-void _li_up(double *out, double *buf, const int li, const int lj){
+static void _li_up(double *out, double *buf, const int li, const int lj){
     setup_context();
     const int nfj = (lj+1) * (lj+2) / 2;
     const int nfi = (li+1) * (li+2) / 2;
@@ -183,7 +185,7 @@ void _li_up(double *out, double *buf, const int li, const int lj){
 }
 
 __device__
-void _li_up_and_write(double *out, double *buf, const int li, const int lj, const int nao){
+static void _li_up_and_write(double *out, double *buf, const int li, const int lj, const int nao){
     setup_context();
     const int nfi0 = li * (li+1) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
@@ -221,7 +223,7 @@ void _li_up_and_write(double *out, double *buf, const int li, const int lj, cons
 
 
 __device__
-void _li_down(double *out, double *buf, const int li, const int lj){
+static void _li_down(double *out, double *buf, const int li, const int lj){
     setup_context();
     const int nfi = (li+1) * (li+2) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
@@ -241,7 +243,7 @@ void _li_down(double *out, double *buf, const int li, const int lj){
 }
 
 __device__
-void _li_down_and_write(double *out, double *buf, const int li, const int lj, const int nao){
+static void _li_down_and_write(double *out, double *buf, const int li, const int lj, const int nao){
     setup_context();
     const int nfi = (li+1) * (li+2) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
@@ -278,7 +280,7 @@ void _li_down_and_write(double *out, double *buf, const int li, const int lj, co
 
 
 __device__
-void _lj_up_and_write(double *out, double *buf, const int li, const int lj, const int nao){
+static void _lj_up_and_write(double *out, double *buf, const int li, const int lj, const int nao){
     setup_context();
     const int nfi = (li+1)*(li+2)/2;
     const int nfj0 = lj * (lj+1) / 2;
@@ -315,7 +317,7 @@ void _lj_up_and_write(double *out, double *buf, const int li, const int lj, cons
 }
 
 __device__
-void _lj_down_and_write(double *out, double *buf, const int li, const int lj, const int nao){
+static void _lj_down_and_write(double *out, double *buf, const int li, const int lj, const int nao){
     setup_context();
     const int nfi = (li+1) * (li+2) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
@@ -351,7 +353,7 @@ void _lj_down_and_write(double *out, double *buf, const int li, const int lj, co
 
 /*
 __device__
-void _li_up_up(double *out, double *buf, const int li, const int lj){
+static void _li_up_up(double *out, double *buf, const int li, const int lj){
     const int nfi = (li+1) * (li+2) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
     const int nfi0 = (li-1) * li / 2;
@@ -396,7 +398,7 @@ void _li_up_up(double *out, double *buf, const int li, const int lj){
 }
 
 __device__
-void _li_up_down(double *out, double *buf, const int li, const int lj){
+static void _li_up_down(double *out, double *buf, const int li, const int lj){
     const int nfi = (li+1) * (li+2) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
     double *outxx = out;
@@ -432,7 +434,7 @@ void _li_up_down(double *out, double *buf, const int li, const int lj){
 }
 
 __device__
-void _li_down_down(double *out, double *buf, const int li, const int lj){
+static void _li_down_down(double *out, double *buf, const int li, const int lj){
     const int nfi = (li+1) * (li+2) / 2;
     const int nfj = (lj+1) * (lj+2) / 2;
     const int nfi2 = (li+3) * (li+4) / 2;

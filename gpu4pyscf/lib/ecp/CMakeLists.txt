@@ -13,6 +13,10 @@
 # limitations under the License.
 
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --ptxas-options=-v")# -maxrregcount=128")
+# By default fatbinary compresses only large device images. Compress all of
+# them, so splitting the kernels into several translation units does not
+# grow libgecp.so.
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xfatbin=-compress-all")
 
 # If compiling with CUDA<13.1 and arch>100, ECP will silently provide incorrect result.
 set(HAS_BLACKWELL_OR_NEWER OFF)
@@ -41,6 +45,12 @@ endif()
 
 add_library(gecp SHARED
   nr_ecp_driver.cu
+  ecp_type1.cu
+  ecp_type1_ip.cu
+  ecp_type1_ipip.cu
+  ecp_type2.cu
+  ecp_type2_ip.cu
+  ecp_type2_ipip.cu
 )
 
 set_target_properties(gecp PROPERTIES

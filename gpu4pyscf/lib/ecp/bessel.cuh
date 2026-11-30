@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 __constant__
 static const double _factorial[] = {
     1.0, 1.0, 2.0, 6.0, 24.,
