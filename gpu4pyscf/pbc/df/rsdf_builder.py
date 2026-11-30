@@ -435,23 +435,26 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         omega = 0
     else:
         omega = abs(omega)
+    bvk_ncells = int(np.prod(bvkmesh))
     if int3c2e_opt is None:
         rsdf_omega = max(omega, _guess_omega(cell, bvkmesh))
+        contraction_group_size = int((get_avail_mem()*.25 /
+                                      (bvk_ncells * auxcell.nao * 8 * 3))**.5)
         int3c2e_opt = SRInt3c2eOpt(
-            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(separate_dd=True)
+            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(
+                separate_dd=True, contraction_group_size=contraction_group_size)
 
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega
     log.debug('omega = %g, rsdf_builder omega = %g', omega, rsdf_omega)
-    bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
     log.debug('Generate auxcell 2c2e integrals. naux=%d', auxcell.nao)
     cd_j2c_cache, negative_metric_size = _precontract_j2c_aux_coeff(
         auxcell, None, omega, rsdf_omega, linear_dep_threshold)
     naux_cart, naux = cd_j2c_cache[0].shape
 
-    is_gamma_point = bvkmesh is None or np.prod(bvkmesh) == 1
+    is_gamma_point = bvkmesh is None or bvk_ncells == 1
 
     with_long_range = omega < rsdf_omega
     if with_long_range:
@@ -470,8 +473,10 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     mem_free -= ngrids * naux * 16 # auxG_cache
     # To ensure tasks consistently distributed to each processor, the same batch
     # size should be used for int3c2e_evaluator for each processor.
-    batch_size = min(n_compact_pairs+1, int(mem_free*0.7) // (naux_cart*bvk_ncells*16*4))
-    log.debug('Avail GPU mem = %s GB. batch_size = %d', mem_free*1e-9, batch_size)
+    # Estimate one reduced SR input, recontracted SR, and final output,
+    pair_unit_size = 2*naux_cart + naux
+    batch_size = min(n_compact_pairs+1, int(mem_free*0.4) // (8 * pair_unit_size))
+    log.debug('Avail GPU mem = %.6g GB. batch_size = %d', mem_free*1e-9, batch_size)
     if batch_size < 1:
         raise RuntimeError('Insufficient GPU memory')
 
@@ -553,9 +558,9 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         auxG = aux_coeff.T.dot(ft_ao.ft_ao(auxcell, Gv).T)
         auxG *= cp.asarray(coulG[0])
 
-        # Reserve SR input, image sum, recontracted SR and final batch output.
+        # Budget the reduced SR input, recontracted SR and final output.
         avail_mem = int(mem_free*.7)
-        avail_mem -= max_pair_size*naux_cart*(bvk_ncells+1)*8
+        avail_mem -= max_pair_size*naux_cart*8
         avail_mem -= max_contracted_pairs*(naux_cart+naux)*8
         Gblksize = min(ngrids, int(avail_mem //
                         (16*(max_pair_size+max_contracted_pairs+naux*2))))
@@ -661,15 +666,18 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
         omega = abs(omega)
     if int3c2e_opt is None:
         rsdf_omega = max(omega, _guess_omega(cell, bvkmesh))
+        contraction_group_size = int((get_avail_mem()*.25 /
+                                      (bvk_ncells * auxcell.nao * 8 * (2*nqpts+5)))**.5)
         int3c2e_opt = SRInt3c2eOpt(
-            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(separate_dd=True)
+            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(
+                separate_dd=True, contraction_group_size=contraction_group_size)
 
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega
     log.debug('omega = %g, rsdf_builder omega = %g', omega, rsdf_omega)
-
     log.debug('Generate auxcell 2c2e integrals. naux=%d', auxcell.nao)
+
     cd_j2c_cache, negative_metric_size = _precontract_j2c_aux_coeff(
         auxcell, qpts, omega, rsdf_omega, linear_dep_threshold, qmesh)
     naux_cart = cd_j2c_cache[0].shape[0]
@@ -693,10 +701,8 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
     mem_free -= ngrids * naux_cart * 16 * nqpts # auxG_conj
     # To ensure tasks consistently distributed to each processor, the same batch
     # size should be used for int3c2e_evaluator for each processor.
-    # Per-pair storage for work0 (complex k-space integrals) and work1
-    # (real-space integrals / metric contraction).
-    pair_bytes = naux_cart * (nqpts*16 + max(2, bvk_ncells)*8)
-    batch_size = min(n_compact_pairs+1, int(mem_free*0.7)//(pair_bytes*2))
+    pair_bytes = 8*naux_cart + 16*((nqpts+1)*naux_cart + naux_max)
+    batch_size = min(n_compact_pairs+1, int(mem_free*0.4)//pair_bytes)
     log.debug('Avail GPU mem = %s GB. batch_size = %d', mem_free*1e-9, batch_size)
     if batch_size < 1:
         raise RuntimeError('Insufficient GPU memory')
@@ -788,7 +794,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
         auxG = None
 
         avail_mem = int(mem_free*.7)
-        avail_mem -= max_pair_size*naux_cart*(bvk_ncells*8+nqpts*16)
+        avail_mem -= max_pair_size*naux_cart*(8+nqpts*16)
         avail_mem -= max_contracted_pairs*(naux_cart+naux_max)*16
         Gblksize = min(ngrids, int(avail_mem //
                        (16*(max_pair_size+max_contracted_pairs+2*naux_max))))

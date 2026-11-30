@@ -243,30 +243,29 @@ class SRInt3c2eOpt:
         self.img_offsets = None
         self.dd_ft_opt = None
 
-    def build(self, separate_dd=False):
+    def build(self, separate_dd=False, contraction_group_size=None):
         """Build pair and image lists, optionally separating diffuse pairs.
 
-        With separate_dd=True, the SR evaluator contains only compact pairs;
-        dd_ft_opt holds the complementary Fourier-transform pair list.
+        separate_dd:
+            With separate_dd=True, the SR evaluator contains only compact pairs;
+            dd_ft_opt holds the complementary Fourier-transform pair list.
+
+        contraction_group_size : int, optional
+            Maximum number of Cartesian orbital AOs per contraction group.
+            Primitive contributions belonging to one contracted shell remain
+            together. If omitted, estimate the group size from available GPU
+            memory, the auxiliary basis size, and the BvK cell count.
         """
         assert not self.cell.space_group_symmetry
         auxcell = self.auxcell = SortedCell.from_cell(self.auxcell)
-        cell = SortedCell.from_cell(self.cell, decontract=True, diffuse_cutoff=0.25)
+        cell = self.cell = SortedCell.from_cell(
+            self.cell, group_size=contraction_group_size, decontract=True,
+            diffuse_cutoff=0.25)
         assert cell.uniq_l_ctr[:,0].max() <= LMAX
         assert auxcell.uniq_l_ctr[:,0].max() <= L_AUX_MAX
 
         bvkmesh = self.bvkmesh
         bvk_ncells = np.prod(bvkmesh)
-
-        group_size = int((get_avail_mem()*.15 / (8*auxcell.nao*bvk_ncells))**.5)
-        ls = cell.uniq_l_ctr[:,0]
-        nf = (ls + 1) * (ls + 2) // 2
-        group_nao = np.bincount(cell.contraction_group_ids,
-                                weights=cell.l_ctr_counts * nf)
-        if group_nao.max() > group_size:
-            cell = SortedCell.from_cell(
-                cell.cell, group_size=group_size, decontract=True, diffuse_cutoff=.25)
-        self.cell = cell
 
         omega = self.omega
         cell.omega = -omega
