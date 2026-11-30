@@ -922,27 +922,37 @@ def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1, on_gpu=F
     blocks. Unpacking must add the exchanged tensor, not copy a triangle.
     With on_gpu=True, create device metadata and return a GPU recontractor
     for contiguous float64 or complex128 arrays on the current device.
+    GPU output [contracted_pair, aux] is overwritten for a complete batch.
+    CPU output [aux, contracted_pair] accumulates contributions and supports slices.
     '''
     recontraction_params, pair_addresses = _pair_recontraction_info(
         cell, bas_ij_batches, cart, bvk_ncells)
 
     def recontract(batch_id, cderi, j3c, pair_start=0):
-        return _recontract_cderi(cderi, j3c, recontraction_params[batch_id], pair_start)
+        inp_idx, offsets, coef = recontraction_params[batch_id]
+        return _recontract_cderi_cpu(
+            cderi, j3c, inp_idx, offsets, coef, pair_start)
 
     if not on_gpu:
         return recontract, pair_addresses
 
-    recontraction_params = [tuple(cp.asarray(x) for x in params)
-                            for params in recontraction_params]
+    recontraction_params = [
+        tuple(cp.asarray(x) for x in params)
+        for params in recontraction_params]
 
-    def recontract_gpu(batch_id, cderi, j3c, pair_start=0):
+    def recontract_gpu(batch_id, cderi, j3c):
+        inp_idx, offsets, coef = recontraction_params[batch_id]
         return _recontract_cderi_gpu(
-            cderi, j3c, recontraction_params[batch_id], pair_start)
+            cderi, j3c, inp_idx, offsets, coef)
 
     return recontract_gpu, pair_addresses
 
 def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
-    """Build the primitive-to-contracted pair scatter in cache order."""
+    """Build per-output gather metadata and contracted addresses in cache order.
+
+    Each batch returns (inp_idx, offsets, coef). offsets indexes all contracted
+    output pairs; inp_idx indexes primitive AO pairs within that batch.
+    """
     recontract_bas = cp.asnumpy(cell.recontract_bas)
     recontract_coef = cp.asnumpy(cell.recontract_coef)
     recontraction_idx = cp.asnumpy(cell.recontraction_idx)
@@ -973,20 +983,19 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     nctr_max = recontract_bas[:,NCTR_OF].max()
     ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
     size = ao_pair_counts.max(initial=0) * nctr_max**2
-    out_idx = np.empty(size, dtype=np.int32)
+    inp_idx = np.empty(size, dtype=np.int32)
     coef = np.empty(size, dtype=np.float64)
-    out_offsets = np.empty(ao_pair_counts.max(initial=0)+1, dtype=np.int32)
-    out_offsets[0] = 0
+    offsets = np.empty(len(pair_addresses)+1, dtype=np.int32)
+    offsets[0] = 0
 
     recontraction_params = []
 
     cderi_npairs = ctypes.c_int(0)
     for batch_id, (bas_ij_idx, _) in enumerate(bas_ij_batches):
         bas_ij_idx = cp.asnumpy(bas_ij_idx)
-        inp_count = ao_pair_counts[batch_id]
 
         out_count = libpbc.PBCpair_recontraction_info(
-            out_idx.ctypes, out_offsets.ctypes, coef.ctypes,
+            inp_idx.ctypes, offsets.ctypes, coef.ctypes,
             pair_addresses.ctypes, output_lut.ctypes,
             ctypes.byref(cderi_npairs),
             bas_ij_idx.ctypes, ctypes.c_int(len(bas_ij_idx)),
@@ -997,55 +1006,81 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
             ctypes.c_int(nao), ctypes.c_int(cart))
 
         recontraction_params.append(
-            (out_idx[:out_count].copy(), out_offsets[:inp_count+1].copy(),
+            (inp_idx[:out_count].copy(), offsets[:cderi_npairs.value+1].copy(),
              coef[:out_count].copy()))
 
     pair_addresses = pair_addresses[:cderi_npairs.value].copy()
 
+    # Later batches (including DD) can introduce new output columns. Earlier
+    # batches have no contributions there, represented by repeated offsets.
+    recontraction_params = [
+        (idx, np.pad(off, (0, len(pair_addresses)+1-len(off)),
+                     constant_values=off[-1]), weights)
+        for idx, off, weights in recontraction_params]
     return recontraction_params, pair_addresses
 
-def _recontract_cderi(cderi, j3c, params, pair_start=0):
-    """Accumulate a contiguous host [primitive_pair, aux] slice into CDERI."""
+def _recontract_cderi_cpu(cderi, j3c, inp_idx, offsets, coef, pair_start=0):
+    """Gather host [primitive_pair, aux] into CDERI [aux, contracted_pair].
+
+    inp_idx, offsets and coef use the same gather format as the GPU path.
+    pair_start locates the input slice within its full primitive-pair batch.
+    """
     assert j3c.dtype == cderi.dtype
     npair, naux = j3c.shape
-    out_idx, out_offsets, coef = params
-    # Keep absolute offsets into out_idx/coef; only the input rows are sliced.
-    out_offsets = out_offsets[pair_start:pair_start+npair+1]
-    assert len(out_offsets) == npair + 1
+    assert len(offsets) == cderi.shape[1] + 1
+    assert cderi.shape[0] == naux
     if j3c.dtype == np.float64:
         kern = libpbc.PBCrecontract_cderi
     else:
         kern = libpbc.PBCzrecontract_cderi
     kern(cderi.ctypes, j3c.ctypes,
-         out_idx.ctypes, out_offsets.ctypes, coef.ctypes,
+         inp_idx.ctypes, offsets.ctypes, coef.ctypes,
          ctypes.c_int(naux), ctypes.c_int(cderi.shape[1]),
-         ctypes.c_int(npair))
+         ctypes.c_int(npair), ctypes.c_int(pair_start))
     return cderi
 
 
-def _recontract_cderi_gpu(cderi, j3c, params, pair_start=0):
-    """Accumulate contiguous device [primitive_pair, aux] into CDERI.
+def _recontract_cderi_gpu(cderi, j3c, inp_idx, offsets, coef):
+    """Recontract a complete primitive-pair batch on the GPU.
 
-    Arrays and scatter metadata must be on the same device. The output is
-    accumulated in place on the current stream, including sliced batches.
+    Args:
+        cderi: C-contiguous output array of shape (contracted_pair, aux).
+        j3c: C-contiguous input array of shape (primitive_pair, aux), with
+            the same float64 or complex128 dtype as cderi.
+        inp_idx: Primitive-pair row indices into j3c.
+        offsets: Gather offsets of length cderi.shape[0] + 1. For output
+            pair p, offsets[p]:offsets[p+1] selects its entries in inp_idx
+            and coef.
+        coef: Real recontraction coefficients for the gather entries.
+
+    Returns:
+        cderi, overwritten by the recontraction on the current CUDA stream.
+
+    Note:
+        All arrays must reside on the same device. Gather metadata is prepared
+        by _pair_recontraction_info and can be reused.
+
+        Batches must preserve contraction-group boundaries: all primitive
+        contributions to a contracted pair must belong to a single batch.
+        Output-pair ranges must not overlap between batches, since this
+        function overwrites the output rather than accumulating into it.
     """
     assert isinstance(cderi, cp.ndarray) and isinstance(j3c, cp.ndarray)
     assert j3c.dtype == cderi.dtype and j3c.dtype in (np.float64, np.complex128)
     assert j3c.flags.c_contiguous and cderi.flags.c_contiguous
-    npair, naux = j3c.shape
-    assert cderi.shape[0] == naux
-    out_idx, out_offsets, coef = params
-    out_offsets = out_offsets[pair_start:pair_start+npair+1]
-    assert len(out_offsets) == npair + 1
-    err = libpbc.PBCrecontract_cderi_gpu(
+    naux = j3c.shape[1]
+    assert cderi.shape[1] == naux
+    assert len(offsets) == cderi.shape[0] + 1
+    # Real coefficients act independently on interleaved real/imaginary doubles.
+    naux_doubles = naux * (j3c.dtype.itemsize // 8)
+    err = libvhf_rys.recontract_ao_pair_gather(
         ctypes.c_void_p(cderi.data.ptr), ctypes.c_void_p(j3c.data.ptr),
-        ctypes.c_void_p(out_idx.data.ptr), ctypes.c_void_p(out_offsets.data.ptr),
-        ctypes.c_void_p(coef.data.ptr), ctypes.c_int(naux),
-        ctypes.c_int(cderi.shape[1]), ctypes.c_int(npair),
-        ctypes.c_int(j3c.dtype.itemsize // 8),
+        ctypes.c_void_p(inp_idx.data.ptr), ctypes.c_void_p(coef.data.ptr),
+        ctypes.c_void_p(offsets.data.ptr), ctypes.c_int(naux_doubles),
+        ctypes.c_int(cderi.shape[0]),
         ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
     if err != 0:
-        raise RuntimeError('PBCrecontract_cderi_gpu failed')
+        raise RuntimeError('recontract_ao_pair_gather kernel failed')
     return cderi
 
 def _count_ao_pairs(cell, bas_ij_batches, cart, ncells=1):

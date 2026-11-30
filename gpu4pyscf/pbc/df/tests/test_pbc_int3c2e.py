@@ -590,18 +590,52 @@ def test_pair_recontractor_gpu():
         np.testing.assert_array_equal(addresses, gpu_addresses)
         counts = int3c2e._count_ao_pairs(opt.cell, batches, cart, 2)
         for dtype in (np.float64, np.complex128):
-            ref = np.ones((7, len(addresses)), dtype=dtype)
-            out = cp.asarray(ref)
             with cp.cuda.Stream(non_blocking=True) as stream:
                 for batch_id, count in enumerate(counts):
                     inp = rng.random((count, 7)).astype(dtype)
                     if dtype == np.complex128:
                         inp += 1j*rng.random(inp.shape)
+                    ref = np.zeros((7, len(addresses)), dtype=dtype)
+                    out = cp.full((len(addresses), 7), np.nan, dtype=dtype)
                     cpu(batch_id, ref, inp)
-                    # Slices keep absolute recontraction offsets.
-                    mid = count // 2
-                    for p0, p1 in ((0, mid), (mid, count)):
-                        gpu(batch_id, out, cp.asarray(inp[p0:p1]), pair_start=p0)
-                gpu(0, out, cp.empty((0, 7), dtype=dtype))
-                stream.synchronize()
-            np.testing.assert_allclose(out.get(), ref, atol=1e-12, rtol=1e-12)
+                    gpu(batch_id, out, cp.asarray(inp))
+                    stream.synchronize()
+                    np.testing.assert_allclose(out.get().T, ref, atol=1e-12, rtol=1e-12)
+
+
+def test_recontraction_gather_empty_pairs():
+    # Primitive pair 1 and output pairs 1/3 have no contributions. Both other
+    # output pairs receive contributions from more than one primitive pair.
+    inp_idx = np.array([0, 2, 0, 2], dtype=np.int32)
+    gather_offsets = np.array([0, 2, 2, 4, 4], dtype=np.int32)
+    coef = np.array([.5, .3, -.2, .7])
+    for empty in (False, True):
+        indices = inp_idx[:0] if empty else inp_idx
+        offsets = np.zeros_like(gather_offsets) if empty else gather_offsets
+        weights = coef[:0] if empty else coef
+        gather = (indices, offsets, weights)
+        gather = tuple(cp.asarray(x) for x in gather)
+        for dtype in (np.float64, np.complex128):
+            inp = np.arange(21, dtype=np.float64).reshape(3, 7).astype(dtype)
+            if dtype == np.complex128:
+                inp *= 1+.4j
+            ref = np.ones((7, 4), dtype=dtype)
+            out = cp.asarray(ref.T.copy())
+            expected = ref.copy()
+            if not empty:
+                expected[:,0] += .5*inp[0] + .3*inp[2]
+                expected[:,2] += -.2*inp[0] + .7*inp[2]
+            # Each slice must add only its own primitive contributions without
+            # overwriting earlier slices or untouched output columns.
+            for p0, p1 in ((0, 1), (1, 2), (2, 3)):
+                int3c2e._recontract_cderi_cpu(
+                    ref, inp[p0:p1], indices, offsets, weights, pair_start=p0)
+            # GPU recontraction overwrites even untouched pairs and reused buffers.
+            for scale in (1., 2.):
+                int3c2e._recontract_cderi_gpu(out, cp.asarray(inp*scale), *gather)
+                np.testing.assert_allclose(out.get().T, (expected-1)*scale,
+                                           atol=1e-12, rtol=1e-12)
+            np.testing.assert_allclose(ref, expected, atol=1e-12, rtol=1e-12)
+            if empty:
+                int3c2e._recontract_cderi_gpu(out, cp.empty((0, 7), dtype=dtype), *gather)
+                np.testing.assert_array_equal(out.get(), 0.)

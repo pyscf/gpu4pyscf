@@ -50,8 +50,8 @@ GOUT_WIDTH = 54
 THREADS = 256
 POOL_SIZE = 25600
 
-libvhf_rys.pair_recontraction_info.restype = ctypes.c_int
-libvhf_rys.recontract_ao_pair.restype = ctypes.c_int
+libvhf_rys.pair_recontraction_gather_info.restype = ctypes.c_int
+libvhf_rys.recontract_ao_pair_gather.restype = ctypes.c_int
 
 def aux_e2(mol, auxmol, omega=None, lr_factor=None, sr_factor=None):
     r'''
@@ -762,11 +762,11 @@ def _create_pair_recontractor(mol, int3c2e_context):
         # *2 to ensure sufficient buffer size.
         size = np.dot(nf[i], nf[j]) * 2
         inp_idx = np.empty(size, dtype=np.int32)
-        out_idx = np.empty(size, dtype=np.int32)
+        offsets = np.empty(size+1, dtype=np.int32)
         coef = np.empty(size, dtype=np.float64)
         count = ctypes.c_int(0)
-        cderi_npairs = libvhf_rys.pair_recontraction_info(
-            inp_idx.ctypes, out_idx.ctypes, coef.ctypes, ctypes.byref(count),
+        cderi_npairs = libvhf_rys.pair_recontraction_gather_info(
+            inp_idx.ctypes, offsets.ctypes, coef.ctypes, ctypes.byref(count),
             pair_addresses[offset:].ctypes,
             bas_ij_idx.ctypes, ctypes.c_int(len(bas_ij_idx)),
             orig_shell_for_sorted_bas.ctypes, prim_id_within_shell.ctypes,
@@ -777,7 +777,7 @@ def _create_pair_recontractor(mol, int3c2e_context):
         ao_pair_counts.append(count)
         contracted_ao_pair_counts.append(cderi_npairs)
         recontraction_params.append(
-            (inp_idx[:count].copy(), out_idx[:count].copy(), coef[:count].copy()))
+            (inp_idx[:count].copy(), offsets[:cderi_npairs+1].copy(), coef[:count].copy()))
         offset += cderi_npairs
     pair_addresses = pair_addresses[:offset]
 
@@ -787,22 +787,21 @@ def _create_pair_recontractor(mol, int3c2e_context):
         out = ndarray((out_count, naux), buffer=out)
         if out_count == 0:
             return out
-        out[:] = 0.
-        inp_idx, out_idx, coef = recontraction_params[batch_id]
+        # Gather owns each output row and overwrites it once; no zero-fill.
+        inp_idx, offsets, coef = recontraction_params[batch_id]
         inp_idx = asarray(inp_idx)
-        out_idx = asarray(out_idx)
+        offsets = asarray(offsets)
         coef = asarray(coef)
-        count = len(inp_idx)
-        err = libvhf_rys.recontract_ao_pair(
+        err = libvhf_rys.recontract_ao_pair_gather(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
             ctypes.cast(j3c.data.ptr, ctypes.c_void_p),
-            ctypes.cast(out_idx.data.ptr, ctypes.c_void_p),
             ctypes.cast(inp_idx.data.ptr, ctypes.c_void_p),
             ctypes.cast(coef.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(naux), ctypes.c_int(count),
+            ctypes.cast(offsets.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(naux), ctypes.c_int(out_count),
             ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err != 0:
-            raise RuntimeError('recontract_ao_pair kernel failed')
+            raise RuntimeError('recontract_ao_pair_gather kernel failed')
         return out
     return recontract, ao_pair_counts, contracted_ao_pair_counts, pair_addresses
 
