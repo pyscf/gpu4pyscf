@@ -80,7 +80,7 @@ def get_active_rotation_index(f, equal_occupation_threshold):
     return idx_is, idx_js
 
 class ActiveOccupationRotationSpace:
-    def __init__(self, nmo, rotation_idx_is, rotation_idx_js, occupation_idx):
+    def __init__(self, nmo, rotation_idx_is, rotation_idx_js, occupation_idx, mu0):
         assert isinstance(nmo, int)
         self.nmo = nmo
         assert isinstance(rotation_idx_is, cp.ndarray) and rotation_idx_is.dtype == np.int64
@@ -94,17 +94,20 @@ class ActiveOccupationRotationSpace:
         self.occupation_idx = occupation_idx
 
         n_active_f = int(occupation_idx.size)
-        assert n_active_f > 0
-        occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
-        assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
+        if mu0 is None:
+            assert n_active_f > 0
+            occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
+            assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
+        else:
+            occupation_sum_constraint_projector = None
         self.occupation_sum_constraint_projector = occupation_sum_constraint_projector
 
     @classmethod
-    def from_f(cls, f, equal_occupation_threshold, zero_occupation_threshold, another_f=None):
+    def from_f(cls, f, equal_occupation_threshold, zero_occupation_threshold, mu0, another_f=None):
         nmo = f.shape[-1]
         rotation_idx_is, rotation_idx_js = get_active_rotation_index(f, equal_occupation_threshold)
         occupation_idx = get_active_occupation_index(f, zero_occupation_threshold, another_f)[0]
-        return cls(nmo, rotation_idx_is, rotation_idx_js, occupation_idx)
+        return cls(nmo, rotation_idx_is, rotation_idx_js, occupation_idx, mu0)
 
     def __eq__(self, other):
         if not isinstance(other, ActiveOccupationRotationSpace):
@@ -114,6 +117,7 @@ class ActiveOccupationRotationSpace:
             and bool(cp.array_equal(self.rotation_idx_is, other.rotation_idx_is))
             and bool(cp.array_equal(self.rotation_idx_js, other.rotation_idx_js))
             and bool(cp.array_equal(self.occupation_idx, other.occupation_idx))
+            and ((self.occupation_sum_constraint_projector is None)  == (other.occupation_sum_constraint_projector is None))
         )
 
     @property
@@ -197,7 +201,11 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
     mo_energy, U = cp.linalg.eigh(fock_mo)
     mo_energy = mo_energy.real
 
-    mu, f = _smearing_optimize(f_occ, mo_energy, nelectron, mf.sigma)
+    if mf.mu0 is None:
+        mu, f = _smearing_optimize(f_occ, mo_energy, nelectron, mf.sigma)
+    else:
+        mu = float(mf.mu0)
+        f = f_occ(mu, mo_energy, mf.sigma)
 
     return mo_energy, U, f, mu
 
@@ -211,7 +219,7 @@ def reset_active_rotation_occupation_space_from_distribution(mf, fock_mo, ref_f)
     f_from_distribution_order_corrected[occupation_order] = cp.asarray(f_from_distribution)
     f_from_distribution = f_from_distribution_order_corrected
     del f_from_distribution_order_corrected, occupation_order
-    active_rotation_occupation_space = ActiveOccupationRotationSpace.from_f(ref_f, mf.equal_occupation_threshold, mf.zero_occupation_threshold, f_from_distribution)
+    active_rotation_occupation_space = ActiveOccupationRotationSpace.from_f(ref_f, mf.equal_occupation_threshold, mf.zero_occupation_threshold, mf.mu0, f_from_distribution)
 
     return active_rotation_occupation_space
 
@@ -254,6 +262,8 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
     else:
         raise NotImplementedError
     g_f = fock_diag[active_rotation_occupation_space.occupation_idx] + mf.sigma * dSdf
+    if mf.mu0 is not None:
+        g_f -= mf.mu0
 
     g = active_rotation_occupation_space.pack(g_kappa, g_f)
 
@@ -398,7 +408,9 @@ def freeze_outofbound_occupation_direction(mf, mo_occ, dx, accumulated_dx, curre
             current_active_rotation_occupation_space.nmo,
             current_active_rotation_occupation_space.rotation_idx_is,
             current_active_rotation_occupation_space.rotation_idx_js,
-            current_active_rotation_occupation_space.occupation_idx[space_to_keep])
+            current_active_rotation_occupation_space.occupation_idx[space_to_keep],
+            mf.mu0
+        )
 
 def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
     log = logger.new_logger(mf, verbose)
@@ -610,6 +622,10 @@ def get_free_energy(mf, e_tot, mo_occ):
     mf.entropy = float(entropy)
     mf.e_free = e_tot - mf.sigma * mf.entropy
     mf.e_zero = e_tot - mf.sigma * mf.entropy * 0.5
+
+    # Preserve PySCF's Helmholtz bookkeeping; optimize the grand potential at fixed mu.
+    if mf.mu0 is not None:
+        return mf.e_free - float(mf.mu0) * float(cp.sum(mo_occ))
     return mf.e_free
 
 def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
@@ -617,6 +633,7 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
            callback=None, verbose=logger.NOTE):
     log = logger.new_logger(mf, verbose)
     cput0 = log.init_timer()
+    energy_label = 'Free energy' if mf.mu0 is None else 'Grand potential'
     mol = mf._scf.mol
     assert mol is mf.mol
 
@@ -658,8 +675,8 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
     g_kappa, g_f = mf._active_rotation_occupation_space.unpack(gradient)
     norm_gorb = cp.linalg.norm(g_kappa)
     norm_gocc = cp.linalg.norm(g_f)
-    log.info('Initial guess E= %.15g  Free energy= %.15g  |g_orb|= %g  |g_occ|= %g',
-             e_tot, e_free, norm_gorb, norm_gocc)
+    log.info('Initial guess E= %.15g  %s= %.15g  |g_orb|= %g  |g_occ|= %g',
+             e_tot, energy_label, e_free, norm_gorb, norm_gocc)
 
     if dump_chk and mf.chkfile:
         chkfile.save_mol(mol, mf.chkfile)
@@ -703,8 +720,8 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
         e_tot = mf._scf.energy_tot(dm, h1e, vhf)
         e_free = get_free_energy(mf, e_tot, mo_occ)
 
-        log.info('macro= %d  E= %.15g  Free energy= %.15g  delta_free_energy= %g  |g_orb|= %g  |g_occ|= %g  %d KF %d JK',
-                 imacro, e_tot, e_free, e_free-last_e_free, norm_gorb, norm_gocc, kfcount+1, jkcount)
+        log.info('macro= %d  E= %.15g  %s= %.15g  delta_free_energy= %g  |g_orb|= %g  |g_occ|= %g  %d KF %d JK',
+                 imacro, e_tot, energy_label, e_free, e_free-last_e_free, norm_gorb, norm_gocc, kfcount+1, jkcount)
         cput1 = log.timer('cycle= %d'%(imacro+1), *cput1)
 
         restart_ah = False
@@ -750,8 +767,8 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
     mo_energy, U, f, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
     mo_coeff = mo_coeff @ U
     mo_occ = f * occupation_two(mf)
-    log.info('macro X = %d  E=%.15g  Free energy=%.15g  |g_orb|= %g  |g_occ|= %g  total %d KF %d JK',
-             imacro+1, e_tot, e_free, norm_gorb, norm_gocc, kftot+1, jktot+1)
+    log.info('macro X = %d  E=%.15g  %s=%.15g  |g_orb|= %g  |g_occ|= %g  total %d KF %d JK',
+             imacro+1, e_tot, energy_label, e_free, norm_gorb, norm_gocc, kftot+1, jktot+1)
 
     return scf_conv, e_tot, mo_energy, mo_coeff, mo_occ
 
