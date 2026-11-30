@@ -537,6 +537,30 @@ def takebak(out, a, indices, axis=-1):
         out[...,indices] = cupy.asarray(a)
     return out
 
+def transpose_copy(a, out):
+    """Copy a.T into out using a tiled GPU transpose on the current stream.
+
+    a must be a C-contiguous float64 device matrix. out must be a float64
+    device matrix of shape a.shape[::-1] with contiguous columns and a positive
+    row stride. It may be a column slice or a view of mapped host memory.
+    Input and output must not overlap. No intermediate device array is allocated.
+    """
+    assert a.ndim == out.ndim == 2
+    assert a.dtype == out.dtype == np.float64
+    assert a.flags.c_contiguous and out.shape == a.shape[::-1]
+    if a.size == 0:
+        return out
+    assert out.strides[1] == 8 and out.strides[0] >= out.shape[1]*8
+    err = libcupy_helper.transpose_copy(
+        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(a.data.ptr),
+        ctypes.c_size_t(out.strides[0] // 8),
+        ctypes.c_size_t(a.shape[0]), ctypes.c_size_t(a.shape[1]),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('transpose_copy kernel failed')
+    return out
+
+
 def transpose_sum(a, stream=None, inplace=True, hermi=1):
     '''
     perform
