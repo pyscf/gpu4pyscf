@@ -491,7 +491,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     # Keep primitive pairs Cartesian; recontraction also transforms orbital AOs.
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
-    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=True)
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
     bas_ij_batches = context[1]
 
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
@@ -502,7 +502,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
             bas_ij_cache=int3c2e_opt.dd_ft_opt.bas_ij_cache)
         metadata_batches.extend(dd_batches)
     recontract_params, pair_addresses, pair_offsets = int3c2e._pair_recontraction_info(
-        cell, metadata_batches, cart, bvk_ncells, input_cart=True)
+        cell, metadata_batches, cart, bvk_ncells)
     pair_offsets = pair_offsets[:len(bas_ij_batches)+1]
     pair_slices = list(zip(pair_offsets[:-1], pair_offsets[1:]))
     max_contracted_pairs = int(np.diff(pair_offsets).max(initial=0))
@@ -543,7 +543,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         local_context = context
         if device_id != context_device:
             local_context = int3c2e_opt.int3c2e_evaluator(
-                ao_pair_batch_size=batch_size, cart=True)
+                ao_pair_batch_size=batch_size)
         eval_j3c, bas_ij_batches, _ = local_context
 
         shl_pair_batches = len(ao_pair_counts)
@@ -705,7 +705,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
     # Keep primitive pairs Cartesian; recontraction also transforms orbital AOs.
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
-    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=True)
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
     bas_ij_batches = context[1]
 
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
@@ -716,7 +716,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
             bas_ij_cache=int3c2e_opt.dd_ft_opt.bas_ij_cache)
         metadata_batches.extend(dd_batches)
     recontract_params, pair_addresses, pair_offsets = int3c2e._pair_recontraction_info(
-        cell, metadata_batches, cart, bvk_ncells, input_cart=True)
+        cell, metadata_batches, cart, bvk_ncells)
     pair_offsets = pair_offsets[:len(bas_ij_batches)+1]
     pair_slices = list(zip(pair_offsets[:-1], pair_offsets[1:]))
     max_contracted_pairs = int(np.diff(pair_offsets).max(initial=0))
@@ -757,7 +757,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
         local_context = context
         if device_id != context_device:
             local_context = int3c2e_opt.int3c2e_evaluator(
-                ao_pair_batch_size=batch_size, cart=True)
+                ao_pair_batch_size=batch_size)
         eval_j3c, bas_ij_batches, _ = local_context
         shl_pair_batches = len(bas_ij_batches)
 

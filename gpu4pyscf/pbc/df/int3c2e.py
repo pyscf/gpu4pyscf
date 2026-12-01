@@ -91,7 +91,7 @@ def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     auxcell = int3c2e_opt.auxcell
     bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
-    eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator(cart=cell.cell.cart)
+    eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator()
     recontract_params, pair_address, _ = _pair_recontraction_info(
         cell, batches, cell.cell.cart, bvk_ncells)
     inp_idx, offsets, coef, output_ids = recontract_params[0]
@@ -513,12 +513,11 @@ class SRInt3c2eOpt:
             batches.append((bas_ij_idx[p0:p1], shl_pair_offsets[b0:b1+1]-int(p0)))
         return batches
 
-    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
-                          cart=None):
+    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None):
         '''Return the SR evaluator, primitive shell-pair batches and aux offsets.
 
         evaluate_j3c(shl_pair_batch_id, aux_batch_id, out=None) returns a
-        GPU [primitive pair, image, aux] buffer for the selected batches.
+        GPU [Cartesian primitive pair, image, aux] buffer for the selected batches.
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
         aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
         Pair recontraction is set up separately with _pair_recontraction_info.
@@ -554,16 +553,10 @@ class SRInt3c2eOpt:
             ao_pair_batch_size, pair_per_block)
         shl_pair_batch_offsets = _counts_to_offsets(
             np.asarray([len(pairs) for pairs, _ in bas_ij_batches], dtype=np.int64))
-        ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
-
-        if cart is None:
-            cart = cell.cell.cart
+        ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, True, bvk_ncells)
 
         l = cp.asarray(cell._bas[:,ANG_OF], dtype=np.int32)
-        if cart:
-            nf = (l + 1) * (l + 2) // 2
-        else:
-            nf = l * 2 + 1
+        nf = (l + 1) * (l + 2) // 2
 
         logger.debug1(self.cell, 'sp_batches = %d, ksh_batches = %d',
                       len(bas_ij_batches), len(aux_groups))
@@ -575,7 +568,6 @@ class SRInt3c2eOpt:
         pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
-        c2s_pool = cp.empty((workers, THREADS*GOUT_WIDTH))
         int3c2e_envs = self.int3c2e_envs
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
@@ -609,7 +601,6 @@ class SRInt3c2eOpt:
                 ctypes.byref(int3c2e_envs),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
-                ctypes.cast(c2s_pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(head.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -623,7 +614,6 @@ class SRInt3c2eOpt:
                 ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(0), ctypes.c_int(aux_ao_offset),
                 ctypes.c_int(auxcell.nbas), ctypes.c_int(naux),
-                ctypes.c_int(not cart),
                 ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
                 ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
                 ctypes.c_float(log_cutoff),
@@ -924,12 +914,11 @@ def _counts_to_offsets(counts):
     out[0] = 0
     return out
 
-def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1,
-                             input_cart=None):
+def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     """Build per-output gather metadata and contracted addresses in cache order.
 
-    input_cart=True with cart=False fuses Cartesian-to-spherical conversion
-    with primitive contraction. Otherwise input and output use the same basis.
+    Input pairs are Cartesian. For cart=False, fuse Cartesian-to-spherical
+    conversion with primitive contraction.
 
     Returns:
         recontraction_params: List of (inp_idx, offsets, coef, output_ids)
@@ -944,17 +933,15 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1,
         pair_offsets: Records the output-pair offsets for each batch. DD batches
             can also contribute to previously registered output pairs.
     """
-    if input_cart is None:
-        input_cart = cart
-    assert input_cart or not cart
     lmax = int(cell._bas[:,ANG_OF].max())
-    # Match fill_int3c2e.cu: s and p components are already normalized.
-    transforms = [cart2sph(l, normalized='sp') if input_cart and not cart
-                  else np.eye((l+1)*(l+2)//2 if cart else 2*l+1)
-                  for l in range(lmax+1)]
+    if cart:
+        transforms = [np.eye((l+1)*(l+2)//2).ravel() for l in range(lmax+1)]
+    else:
+        # Primitive s and p components are already normalized.
+        transforms = [cart2sph(l, normalized='sp').ravel() for l in range(lmax+1)]
     c2s_offsets = _counts_to_offsets(
         np.array([x.size for x in transforms], dtype=np.int32))
-    c2s = np.concatenate([x.ravel() for x in transforms])
+    c2s_data = np.concatenate(transforms)
     angular_nnz = np.array([np.count_nonzero(x) for x in transforms],
                            dtype=np.int32)
     recontract_bas = cp.asnumpy(cell.recontract_bas)
@@ -1013,8 +1000,8 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1,
             recontract_bas.ctypes, recontract_coef.ctypes,
             ao_loc.ctypes,
             ctypes.c_int(cell.nbas), ctypes.c_int(bvk_ncells),
-            ctypes.c_int(nao), ctypes.c_int(cart), ctypes.c_int(input_cart),
-            c2s.ctypes, c2s_offsets.ctypes, angular_nnz.ctypes)
+            ctypes.c_int(nao), ctypes.c_int(cart),
+            c2s_data.ctypes, c2s_offsets.ctypes, angular_nnz.ctypes)
 
         pair_offsets.append(cderi_npairs.value)
         # The native metadata uses the shared address table. Keep only pairs

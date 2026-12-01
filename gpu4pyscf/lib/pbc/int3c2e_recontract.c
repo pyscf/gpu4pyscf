@@ -36,7 +36,7 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                                    int *mapping_orig_shell, int *prim_id_within_shell,
                                    int *recontract_bas, double *recontract_coef,
                                    int *ao_loc, int nbas, int ncells, int nao,
-                                   int cart, int input_cart,
+                                   int cart,
                                    const double *c2s, const int *c2s_offsets)
 {
     int cderi_npairs = *cderi_size;
@@ -61,8 +61,8 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
             di = (li + 1) * (li + 2) / 2;
             dj = (lj + 1) * (lj + 2) / 2;
         }
-        int ni = input_cart ? (li+1)*(li+2)/2 : di;
-        int nj = input_cart ? (lj+1)*(lj+2)/2 : dj;
+        int ni = (li+1)*(li+2)/2;
+        int nj = (lj+1)*(lj+2)/2;
         const double *si = c2s + c2s_offsets[li];
         const double *sj = c2s + c2s_offsets[lj];
         int iprim = recontract_bas[orig_ish*BAS_SLOTS+NPRIM_OF];
@@ -118,7 +118,7 @@ int PBCpair_recontraction_info(int *inp_idx, int *offsets, double *coef,
                                int *mapping_orig_shell, int *prim_id_within_shell,
                                int *recontract_bas, double *recontract_coef,
                                int *ao_loc, int nbas, int ncells, int nao,
-                               int cart, int input_cart,
+                               int cart,
                                const double *c2s, const int *c2s_offsets,
                                const int *angular_nnz)
 {
@@ -144,7 +144,7 @@ int PBCpair_recontraction_info(int *inp_idx, int *offsets, double *coef,
         scatter_inp, scatter_out, scatter_coef, orig_ao_pair_id, output_lut,
         cderi_size, bas_ij_idx, npairs, mapping_orig_shell, prim_id_within_shell,
         recontract_bas, recontract_coef, ao_loc, nbas, ncells, nao,
-        cart, input_cart, c2s, c2s_offsets);
+        cart, c2s, c2s_offsets);
     int nout = *cderi_size;
     int *cursor = calloc(nout, sizeof(int));
     for (int k = 0; k < count; ++k) ++cursor[scatter_out[k]];
