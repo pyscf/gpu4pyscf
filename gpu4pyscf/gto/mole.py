@@ -1278,7 +1278,7 @@ def _optimize_contraction(shell, _env, diffuse_cutoff):
         shells[nsegment:,NPRIM_OF] = 1
         shells[nsegment:,PTR_EXP] = pexp + nprim_compact + np.arange(ndiffuse)
         shells[nsegment:,PTR_COEFF] = pcoeff + nprim_compact + np.arange(ndiffuse)
-        return shells, np.ones(len(shell))
+        return shells, np.ones(len(shells))
 
     c = _env[pcoeff:pcoeff+nprim*nctr].reshape(nctr,nprim)
     c_exclude_diffuse = c.copy()
