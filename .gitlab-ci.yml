@@ -147,16 +147,18 @@ sycl-test:
 
 # Publish the result of PR pipelines where contributors can read it without a
 # GitLab account (a gist, plus a commit status on the PR when a token is set).
+#
+# No `needs:` here on purpose. GitLab skips a job whose `needs:` includes a
+# skipped job -- even with `optional: true` -- and that also overrides
+# `when: on_failure` (gitlab-org/gitlab#388866). With `needs: [sycl-build,
+# sycl-test]`, a failed build skips sycl-test, which in turn skipped
+# report-failure, leaving the "SYCL CI running (build + tests)" commit status
+# from pr-poller pending forever. Without `needs`, these jobs run at the end of
+# the report stage whenever the pipeline failed or succeeded, and the default
+# artifact download still gives report_pr.py the ci-logs/ of both jobs.
 .report:
   stage: report
   extends: [.shell-runner, .pr-only-rules]
-  needs:
-    - job: sycl-build
-      optional: true
-      artifacts: true
-    - job: sycl-test
-      optional: true
-      artifacts: true
 
 report-success:
   extends: .report

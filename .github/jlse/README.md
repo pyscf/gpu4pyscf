@@ -192,7 +192,14 @@ e.g. `SYCL CI failed: 3 failed tests`. Full logs stay in the GitLab job artifact
 One GitHub check per PR head: the poller posts a `pending` `SYCL CI` status when a
 pipeline starts (`poll_prs.py`), and the `report-*` jobs post the final
 success/failure under the same context and `PR_SHA`, so GitHub groups them into a
-single check entry (no separate build/test checks). The PR comment (marker-based,
+single check entry (no separate build/test checks). The `report-*` jobs must not
+use `needs:`: GitLab skips any job whose `needs:` contains a skipped job (even with
+`optional: true`), and that also overrides `when: on_failure`
+(gitlab-org/gitlab#388866). With `needs: [sycl-build, sycl-test]`, a failed build
+skipped `sycl-test`, so `report-failure` never ran and the `pending` status from
+the poller stayed on the PR forever. These jobs rely on the report stage and the
+default artifact download instead.
+ The PR comment (marker-based,
 updated in place) additionally lists per-job links (`sycl-build`, `sycl-test`). The
 check name stays generic ("SYCL CI"); the actual GPU device is printed at the top of
 every job log (dpctl / `sycl-ls --verbose`).
