@@ -388,6 +388,27 @@ class KnownValues(unittest.TestCase):
         cp.testing.assert_allclose(result[0], reference, atol=1e-12, rtol=0)
 
 
+    def test_ft_pair_contracted_output(self):
+        from gpu4pyscf.gto.mole import SortedGTO
+        cell = pgto.M(
+            atom='He .2 .3 .4', a=np.eye(3)*6, unit='Bohr', cart=False,
+            basis=[[0, [2., .6, -.2], [.5, .4, .8]],
+                   [2, [1.8, .7, .2], [.6, .3, -.4]]],
+            precision=1e-10, verbose=0)
+        sorted_cell = SortedGTO.from_cell(cell, decontract=True)
+        Gv = cell.get_Gv([3, 3, 3])
+        for kmesh in ([1, 1, 1], [2, 1, 1]):
+            kpts = cell.make_kpts(kmesh)
+            opt = ft_ao_gpu.FTOpt(sorted_cell, kmesh)
+            kernel = opt.gen_ft_kernel(kpts=kpts)
+            out = cp.empty(len(kpts)*cell.nao**2*len(Gv), dtype=np.complex128)
+            for q, _, kj_idx, _ in kk_adapted_iter(cell, kpts):
+                value = kernel(Gv, q, kj_idx=kj_idx, out=out)
+                reference = ft_ao_cpu.ft_aopair_kpts(cell, Gv, q=q, kptjs=kpts)
+                self.assertEqual(value.data.ptr, out.data.ptr)
+                np.testing.assert_allclose(value.get(), reference, atol=1e-9, rtol=1e-9)
+
+
 if __name__ == '__main__':
     print('Full Tests for ft_ao')
     unittest.main()

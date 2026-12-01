@@ -27,7 +27,7 @@ import numpy as np
 import cupy as cp
 import scipy.linalg
 from pyscf import lib
-from pyscf.gto.mole import ANG_OF, NPRIM_OF, NCTR_OF, ATOM_OF, PTR_COORD
+from pyscf.gto.mole import ANG_OF, NCTR_OF, ATOM_OF, PTR_COORD
 from pyscf.scf import _vhf
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools import k2gamma
@@ -53,7 +53,6 @@ libpbc.build_ft_aopair.restype = ctypes.c_int
 LMAX = 4
 GOUT_WIDTH = 30
 THREADS = 256
-POOL_SIZE = 65536
 
 def ft_aopair(cell, Gv, kpti_kptj=None, q=None):
     if kpti_kptj is None:
@@ -377,15 +376,15 @@ class FTOpt:
         diag = cp.hstack(diag, dtype=np.int32)
         return ao_pair_addresses, diag
 
-    def ft_evaluator(self, batch_size=None, compressing=True, cart=None,
-                     original_ao_order=True, bas_ij_batches=None):
+    def ft_evaluator(self, batch_size=None, compressing=True, bas_ij_batches=None):
         r'''
         Generate the analytical fourier transform kernel for AO products
 
         \sum_T exp(-i k_j * T) \int exp(-i(G+q)r) i(r) j(r-T) dr^3
 
-        By default, the output tensor is saved in the shape [nGv, nao, nao] for
-        single k-point case and [nkpts, nGv, nao, nao] for multiple k-points
+        Output uses sorted Cartesian AOs: [pair, nGv] when compressed, or
+        [nao, image, nao, nGv] otherwise. AO contraction and spherical
+        conversion are handled by the caller.
 
         batch_size limits AO pairs, keeping each contraction-group pair intact.
         It must accommodate the largest group pair. With no limit, all pairs
@@ -407,18 +406,9 @@ class FTOpt:
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
             self.bas_ij_cache, nsp_per_block)
 
-        if cart is None:
-            cart = cell.cell.cart
-        ao_pair_loc = get_ao_pair_loc(cell.uniq_l_ctr[:,0], self.bas_ij_cache, cart)
-        ao_loc = cell.ao_loc_nr(cart=cart)
+        ao_pair_loc = get_ao_pair_loc(cell.uniq_l_ctr[:,0], self.bas_ij_cache, True)
+        ao_loc = cell.ao_loc_nr(cart=True)
         nao = ao_loc[-1]
-
-        if not compressing and original_ao_order:
-            dims = ao_loc[1:] - ao_loc[:-1]
-            dims, tmp = np.empty_like(dims), dims
-            dims[cell.sorted_idx] = tmp
-            ao_loc = cp.asarray(np.append(0, np.cumsum(dims.ravel())))
-            ao_loc = cp.append(ao_loc[cell.sorted_idx], nao)
         ao_loc = cp.asarray(ao_loc, dtype=np.int32)
 
         if bas_ij_batches is not None:
@@ -438,9 +428,7 @@ class FTOpt:
             ao_pair_offsets = ao_pair_loc[shl_pair_offsets[pair_splits]].get()
             assert np.diff(ao_pair_offsets).max(initial=0) <= batch_size
 
-        workers = gpu_specs['multiProcessorCount']
-        pool = cp.empty(workers*POOL_SIZE+1, dtype=np.float64)
-        head = pool[-1:]
+        head = cp.empty(1, dtype=np.int32)
         aft_envs = self.aft_envs
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
@@ -460,8 +448,6 @@ class FTOpt:
                 ao_pair_offset = ao_pair_offsets[batch_id]
                 nao_pair = ao_pair_offsets[batch_id+1] - ao_pair_offset
                 out = ndarray((nao_pair, nGv), dtype=np.complex128, buffer=out)
-                if not cart:
-                    out.fill(0)
             else:
                 pair_blocks = len(shl_pair_offsets) - 1
                 _shl_pair_offsets = shl_pair_offsets
@@ -471,7 +457,6 @@ class FTOpt:
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
                 ctypes.byref(aft_envs),
-                ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(head.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(pair_blocks),
@@ -486,7 +471,6 @@ class FTOpt:
                 ctypes.c_int(nGv),
                 ctypes.cast(ao_loc.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(compressing),
-                ctypes.c_int(not cart),
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err != 0:
                 raise RuntimeError('build_ft_aopair kernel failed')
@@ -507,18 +491,15 @@ class FTOpt:
         Create a separate kernel to use different k-points.
 
         FT tensor is first computed in the basis of sorted_cell.
-        transform_ao=True transforms AOs to their original order.
+        transform_ao=True contracts and transforms Cartesian AOs to the
+        original AO basis after the image and symmetry operations.
         '''
         from gpu4pyscf.pbc.df.int3c2e import fill_triu_bvk
-        cart = None
-        if not transform_ao:
-            cart = True
-        eval_ft = self.ft_evaluator(compressing=False, cart=cart,
-                                    original_ao_order=transform_ao)[0]
+        eval_ft = self.ft_evaluator(compressing=False)[0]
         kpts_cached = kpts
 
         pair_address = self.pair_and_diag_indices(
-            cart, original_ao_order=transform_ao)[0]
+            cart=True, original_ao_order=False)[0]
         pair_address = cp.asarray(pair_address, dtype=np.int32)
         bvk_ncells = len(self.bvkmesh_Ls)
         if bvk_ncells == 1:
@@ -539,16 +520,7 @@ class FTOpt:
                 conj_mapping = get_conj_mapping(cell, kpts)
             conj_mapping = cp.asarray(conj_mapping, dtype=np.int32)
 
-        if transform_ao:
-            # Current ft_aopair_kernel does not support general contraction
-            # transforming the decontracted basis set to original set can cause
-            # race condition
-            assert all(cell.recontract_bas[:,NPRIM_OF] == 1), \
-                    'ft_aopair_kernel does not support general contraction'
-            # The original basis set
-            nao = cell.cell.nao_nr(cart=cart)
-        else:
-            nao = cell.nao_nr(cart=cart)
+        nao = cell.nao_nr(cart=True)
         # tril_idx in the reference cell associated to the pair_address.
         # Note indices within this array does not guarantee i>=j. It only indicates
         # the unique pairs for each unit cell.
@@ -581,6 +553,10 @@ class FTOpt:
             kmesh = kmesh_cached
             with_gamma_point = with_gamma_point_cached
 
+            output_buffer = out
+            if transform_ao:
+                # Caller buffers are sized for the original contracted AO basis.
+                out = buf = None
             if kpts_is_gamma_point and bvk_ncells == 1:
                 assert ki_kj_identical
                 out_buf = out, buf
@@ -607,10 +583,7 @@ class FTOpt:
                         ctypes.c_int(len(tril_idx)), ctypes.c_int(1),
                         ctypes.c_int(nao), ctypes.c_int(nGv*2),
                         ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-                out = out.transpose(1,3,0,2)
-                if is_single_kpt:
-                    out = out[0]
-                return out
+                out = out.transpose(1,0,2,3)
             else:
                 logger.debug1(cell, 'transform BvK-cell to k-points')
                 kpts = asarray(kpts, order='C')
@@ -643,10 +616,13 @@ class FTOpt:
                         ctypes.c_int(len(tril_idx)), ctypes.c_int(nkpts),
                         ctypes.c_int(nao), ctypes.c_int(nGv*2),
                         ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-                out = out.transpose(0,3,1,2)
-                if is_single_kpt:
-                    out = out[0]
-                return out
+            if transform_ao:
+                out = cell.apply_CT_dot(out, axis=1)
+                out = cell.apply_CT_dot(out, axis=2, out=output_buffer)
+            out = out.transpose(0,3,1,2)
+            if is_single_kpt:
+                out = out[0]
+            return out
         return ft_kernel
 
     def contract_dm(self, dm, Gv, kpts=None):
@@ -654,7 +630,7 @@ class FTOpt:
         # dm must be transformed into the sorted Cartesian GTOs
         assert dm.shape[-1] == self.cell.nao
         eval_ft = self.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
         pair_addresses, diag_idx = self.pair_and_diag_indices(
             cart=True, original_ao_order=False)
         dm_tril = dm.ravel()[pair_addresses]

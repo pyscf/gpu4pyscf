@@ -336,8 +336,7 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract_params,
     cache_auxG = aux_cache_size < mem_free
     reserved = aux_cache_size if cache_auxG else 0
     eval_ft, pair_offsets = dd_ft_opt.ft_evaluator(
-        bas_ij_batches=dd_batches, cart=True,
-        original_ao_order=False)
+        bas_ij_batches=dd_batches)
     max_pair_size = int(np.diff(pair_offsets).max(initial=0))
     if max_pair_size == 0:
         return
@@ -488,7 +487,6 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     if batch_size < 1:
         raise RuntimeError('Insufficient GPU memory')
 
-    # Keep primitive pairs Cartesian; recontraction also transforms orbital AOs.
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
     context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
@@ -551,7 +549,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
 
         ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
         eval_ft, _ = ft_opt.ft_evaluator(
-            cart=True, original_ao_order=False, bas_ij_batches=bas_ij_batches)
+            bas_ij_batches=bas_ij_batches)
 
         log.debug1('cache auxG')
         auxG = aux_coeff.T.dot(ft_ao.ft_ao(auxcell, Gv).T)
@@ -767,7 +765,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
 
         ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
         eval_ft, _ = ft_opt.ft_evaluator(
-            cart=True, original_ao_order=False, bas_ij_batches=bas_ij_batches)
+            bas_ij_batches=bas_ij_batches)
 
         log.debug1('cache transformed auxG')
         aux_coeffs = [cp.asarray(x, dtype=np.complex128) for x in cd_j2c_cache]
