@@ -34,16 +34,25 @@ run. Override the env file with `SYCL_CI_ENV_FILE`.
 
 ## Multi-tile testing
 
-A chiatta node has 8 Max 1550 cards = 16 GPU tiles (`ONEAPI_DEVICE_SELECTOR=level_zero:gpu`
-+ `ZE_FLAT_DEVICE_HIERARCHY=FLAT` expose all 16 as devices). The build runs on one tile;
-`ci_sycl.sh test` shards the test files round-robin over `SYCL_TILES` tiles (default: all
-visible) and runs one pytest process per tile with `ZE_AFFINITY_MASK=<tile>`, so every
-process stays on the supported single-device code path. Each tile process is bound to its
-card's NUMA node with `numactl --cpunodebind` (taskset fallback), which also keeps the
-oneTBB/MKL thread arenas node-sized. **Never more than one test process on a tile at any
-time:** each tile runs a single sequential pytest (no pytest-xdist `-n`), because several
-processes sharing a tile caused GPU page faults and wrong results. `SYCL_TILE_OMP` (default 4)
-sets the OpenMP threads per tile process. Per-tile logs land in
+A full chiatta node has 8 Max 1550 cards = 16 GPU tiles (`ONEAPI_DEVICE_SELECTOR=level_zero:gpu`
++ `ZE_FLAT_DEVICE_HIERARCHY=FLAT` expose all 16 as devices; a node with a missing card
+exposes 14). Nothing is keyed to a hostname or a fixed tile count: the test job uses however
+many tiles are visible (`SYCL_TILES` overrides), so chiatta01 and chiatta02, repaired or not,
+run the same code. The build runs on one tile; `ci_sycl.sh test` shards the test files
+round-robin over all of them and runs one pytest process per tile with
+`ZE_AFFINITY_MASK=<tile>`, so every process stays on the supported single-device code path.
+Each tile process is bound to its card's NUMA node with `numactl --cpunodebind --membind`
+(taskset fallback), which also keeps the oneTBB/MKL thread arenas node-sized. The node is
+looked up from the card's PCI BDF in sysfs, never assumed to be `tile/2`: the topology is
+not uniform (chiatta01: 8 cards on nodes 0,1,2,4,5,6 -- nodes 3 and 7 do not exist and two
+cards share node 2/6; chiatta02: 7 cards on nodes 0 and 1 only). A hard-coded node makes
+`numactl` exit 1 before pytest starts, so that shard silently never runs. When the tile
+count is not two per card the mapping is unknown and pinning is skipped. OpenMP threads per
+tile = node CPUs / tiles on that node, capped by `SYCL_TILE_OMP` (default 1 — tiles already
+run concurrently, so extra host threads just oversubscribe the card's node).
+**Never more than one test process on a tile at any time:** each tile runs a single
+sequential pytest (no pytest-xdist `-n`), because several processes sharing a tile caused
+GPU page faults and wrong results. Per-tile logs land in
 `ci-logs/test/60_pytest_tile<N>.log`; the job fails if any tile fails. Test selection is
 identical to the upstream single-GPU CUDA CI (`-m 'not slow and not benchmark and not
 special' -k 'not _high_cost'`); only the parallelism differs (tiles, not xdist).
@@ -152,8 +161,11 @@ from the GitHub accounts noted below.
 Optional: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_ALLOWED_ASSOCIATIONS` (default
 OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR), `PR_MAX_TRIGGERS` (default 2), `PR_SKIP_DRAFTS`
 (default off: draft PRs are built too, like the CUDA CI), `SYCL_TESTS`,
-`SYCL_TILES`, `SYCL_TILE_OMP`, `SYCL_ARCHITECTURES`,
-`SYCL_MODULES`, `SYCL_MODULE_PATH`, `SYCL_CI_ENV_FILE`, `CI_ROOT`.
+`SYCL_TILES`, `SYCL_TILE_OMP`, `SYCL_TILE_TIMEOUT`, `SYCL_ARCHITECTURES`,
+`SYCL_MODULES`, `SYCL_MODULE_PATH`, `SYCL_CI_ENV_FILE`, `CI_ROOT`,
+`CI_BUILD_JOBS` (build parallelism; `setup.py` hardcodes `-j 8`, CI overrides it
+with `-j ${CI_BUILD_JOBS:-32}`), `CMAKE_BUILD_ARGS` / `CMAKE_CONFIGURE_ARGS`
+(used verbatim when set).
 
 
 ## Security

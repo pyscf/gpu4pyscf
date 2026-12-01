@@ -66,6 +66,37 @@ check_disk() {
   fi
 }
 
+# BDFs of the Intel GPUs in the order level-zero enumerates them (PCI order).
+# xpu-smi lists exactly the cards level-zero can use, which is what matters here:
+# an unusable card (dead, driver wedged) is still in lspci, and counting it would
+# shift every tile -> node mapping. lspci is the fallback when xpu-smi is absent.
+gpu_bdfs() {
+  local bdf
+  if command -v xpu-smi >/dev/null 2>&1; then
+    bdf=$(xpu-smi discovery 2>/dev/null |
+      sed -n 's/.*PCI BDF Address: *\([0-9a-fA-F:.]*\).*/\1/p')
+    if [ -n "$bdf" ]; then printf '%s\n' "$bdf"; return 0; fi
+  fi
+  lspci -Dn 2>/dev/null | awk '/8086:0bd5/ {print $1}' | sort
+}
+
+# Count the CPUs in a sysfs cpulist such as "0-31,64-95" (prints 0 when empty).
+count_cpulist() {
+  local list="$1" part a b total=0
+  local -a parts=()
+  [ -n "$list" ] || { echo 0; return; }
+  IFS=, read -r -a parts <<< "$list"
+  for part in "${parts[@]}"; do
+    if [[ $part == *-* ]]; then
+      a="${part%-*}"; b="${part#*-}"
+      [ "$b" -ge "$a" ] 2>/dev/null && total=$((total + b - a + 1))
+    else
+      total=$((total + 1))
+    fi
+  done
+  echo "$total"
+}
+
 fetch_micromamba() {
   local MM="$1" url
   "$MM" --version >/dev/null 2>&1 && return 0
@@ -317,6 +348,12 @@ do_build() {
   fi
   export CMAKE_CONFIGURE_ARGS="-DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx \
     -DCMAKE_Fortran_COMPILER=ifx -DCMAKE_BUILD_TYPE=Release $launchers"
+  # setup.py hardcodes `cmake --build ... -j 8`; on a 64-core chiatta node that
+  # leaves most of the node idle. A second -j later on the command line wins
+  # (checked with cmake 4.5), and setup.py appends CMAKE_BUILD_ARGS after its
+  # own, so override it here. Cap the default to leave headroom for the 128
+  # hardware threads and for icpx memory use; CI_BUILD_JOBS=N overrides.
+  export CMAKE_BUILD_ARGS="${CMAKE_BUILD_ARGS:--j ${CI_BUILD_JOBS:-32}}"
   python setup.py build 2>&1 | tee "$LOG_DIR/40_build.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || fail build "gpu4pyscf build failed (see 40_build.log)"
   ccache -s || true
@@ -391,11 +428,16 @@ do_test() {
   fi
 
   # Multi-tile: shard the test files round-robin over the tiles and run one
-  # pytest process per tile. Tile t lives on card t/2; on chiatta each of the
-  # 8 cards owns one NUMA node (node n = cpus n*8..n*8+7 and 64+n*8..71+n*8),
-  # so bind each tile process to its card's node with numactl (taskset
-  # fallback). This also keeps oneTBB/MKL thread arenas sized to the node
-  # instead of the whole 128-core machine.
+  # pytest process per tile. One process per tile means one test at a time per
+  # tile (there is no -n/xdist), while tests run concurrently across tiles.
+  #
+  # CPU/memory pinning: tile t is the t%2 half of card t/2, and each card's NUMA
+  # node comes from that card's PCI BDF (sysfs), NOT from t/2. The topology is
+  # not uniform: chiatta01 has 8 cards on 6 nodes (0,1,2,4,5,6 -- nodes 3 and 7
+  # do not exist, and two cards share nodes 2 and 6), chiatta02 has 7 cards on
+  # only nodes 0 and 1. Binding to a missing node makes numactl exit 1 before
+  # pytest starts, so a shard silently never runs; that is why the node is
+  # looked up per card and left unbound when it cannot be resolved.
   echo "running tests on $tiles GPU tiles (ZE_FLAT_DEVICE_HIERARCHY=FLAT)" | tee "$LOG_DIR/60_pytest.log"
   local shard_dir="$LOG_DIR/shards"
   rm -rf "$shard_dir"; mkdir -p "$shard_dir"
@@ -409,29 +451,72 @@ do_test() {
     echo "no test files found under: $* -- failing instead of passing vacuously" | tee -a "$LOG_DIR/60_pytest.log"
     fail tests "no test files found under: $*"
   fi
-  local tile_omp="${SYCL_TILE_OMP:-4}"
+  # One OpenMP thread per tile process by default: tiles already run concurrently
+  # across the node, and threads from neighbouring tile processes oversubscribe
+  # the same cores (they are pinned to the card's NUMA node). SYCL_TILE_OMP=N
+  # raises it when a single test needs host threads.
+  local tile_omp="${SYCL_TILE_OMP:-1}"
   local tile_timeout="${SYCL_TILE_TIMEOUT:-6300}"   # < 2h job timeout: logs survive a hang
+
+  # Tile -> card -> NUMA node. The number of tiles is whatever is visible at
+  # runtime (16 on a full node, 14 while a card is missing -- never assume 01 vs
+  # 02 or a fixed count). level-zero enumerates in PCI order, so card t/2 is the
+  # (t/2)-th GPU BDF; take its node from sysfs. If the tile count is not 2 per
+  # usable card, the mapping is unknown: do not pin at all rather than pin a
+  # shard to the wrong node (the tests still run, just unpinned).
+  local bdfs=() bdf c n
+  while read -r bdf; do [ -n "$bdf" ] && bdfs+=("$bdf"); done < <(gpu_bdfs)
+  local have_bind=0
+  if [ "${#bdfs[@]}" -gt 0 ] && [ $((2 * ${#bdfs[@]})) -eq "$tiles" ]; then
+    have_bind=1
+  else
+    echo "WARNING: $tiles tiles but ${#bdfs[@]} usable Intel GPU cards;" \
+      "cannot map tile -> NUMA node, running without CPU/memory pinning" |
+      tee -a "$LOG_DIR/60_pytest.log"
+  fi
+
+  local tile_node=() node_tiles=() ncpu
+  for t in $(seq 0 $((tiles - 1))); do
+    tile_node[$t]=-1
+    [ "$have_bind" -eq 1 ] || continue
+    bdf="${bdfs[$((t / 2))]}"
+    n=$(cat "/sys/bus/pci/devices/$bdf/numa_node" 2>/dev/null)
+    [ -n "$n" ] && [ -d "/sys/devices/system/node/node$n" ] || continue
+    tile_node[$t]=$n
+    node_tiles[$n]=$(( ${node_tiles[$n]:-0} + 1 ))
+  done
+
   local pids=() launched=() t i trc status=0 shard
   for t in $(seq 0 $((tiles - 1))); do
     shard="$shard_dir/shard_$(printf '%02d' "$t")"
     [ -s "$shard" ] || continue
-    local node=$(( t / 2 ))
-    local bind=""
-    if command -v numactl >/dev/null 2>&1; then
-      bind="numactl --cpunodebind=$node --membind=$node"
-    else
-      local c1 c2
-      c1=$(seq -s, $((node * 8)) $((node * 8 + 7)))
-      c2=$(seq -s, $((64 + node * 8)) $((64 + node * 8 + 7)))
-      bind="taskset -c $c1,$c2"
+    bdf=""; c=$(( t / 2 ))
+    [ "$c" -lt "${#bdfs[@]}" ] && bdf="${bdfs[$c]}"
+    local node="${tile_node[$t]:--1}" bind="" omp="$tile_omp" cpus=""
+    if [ "$node" -ge 0 ]; then
+      cpus=$(cat "/sys/devices/system/node/node$node/cpulist" 2>/dev/null)
+      # Split the node's CPUs over the tiles bound to it (chiatta01 puts two
+      # cards on one node, chiatta02 puts four), never above SYCL_TILE_OMP.
+      ncpu=$(count_cpulist "$cpus")
+      if [ "$ncpu" -gt 0 ]; then
+        omp=$(( ncpu / node_tiles[$node] ))
+        [ "$omp" -lt 1 ] && omp=1
+        [ "$omp" -gt "$tile_omp" ] && omp="$tile_omp"
+      fi
+      if command -v numactl >/dev/null 2>&1; then
+        bind="numactl --cpunodebind=$node --membind=$node"
+      elif [ -n "$cpus" ]; then
+        bind="taskset -c $cpus"
+      fi
     fi
     (
       export ZE_AFFINITY_MASK="$t"
       {
         # Identify the actual device (tile) running this shard at the top of its log.
-        echo "tile=$t host=$(hostname)"
+        echo "tile=$t host=$(hostname) card=${bdf:-?} numa_node=$node omp=$omp bind=${bind:-none}"
+        [ "$node" -ge 0 ] || echo "WARNING: no NUMA node for this tile; not pinning CPU/memory"
         python -c "import dpctl; print('device:', dpctl.get_devices(device_type='gpu'))" 2>/dev/null || true
-        $bind env OMP_NUM_THREADS="$tile_omp" timeout -k 120 "$tile_timeout" \
+        $bind env OMP_NUM_THREADS="$omp" timeout -k 120 "$tile_timeout" \
           pytest -m 'not slow and not benchmark and not special' -k 'not _high_cost' \
           --durations=50 $(cat "$shard")
       } > "$LOG_DIR/60_pytest_tile$t.log" 2>&1
