@@ -28,7 +28,8 @@ extern "C" {
 #define NOT_INITIALIZED -1
 
 /* Map primitive contributions to contracted (i, image, j) addresses.
- * Preserve orientation and half-weight diagonal primitive shell blocks.
+ * Gamma can gather both orientations into the lower contracted triangle.
+ * Keep primitive-diagonal half weights for additive symmetry completion.
  */
 static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                                    int *orig_ao_pair_id, int *output_lut,
@@ -80,6 +81,9 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                     if (cc == 0) continue;
                     int j = j0 + jc * dj + j_in_shell;
                     int ij = (i * ncells + jL) * nao + j;
+                    // At Gamma point (ncells==1), fold off-diagonal contributions
+                    // before gather.
+                    if (ncells == 1 && i < j) ij = j * nao + i;
                     if (output_lut[ij] == NOT_INITIALIZED) {
                         orig_ao_pair_id[cderi_npairs] = ij;
                         output_lut[ij] = cderi_npairs++;
