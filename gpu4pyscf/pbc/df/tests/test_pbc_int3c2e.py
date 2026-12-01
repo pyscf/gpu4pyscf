@@ -607,6 +607,36 @@ def test_pair_recontraction_gpu():
                     np.testing.assert_allclose(out.get().T, ref, atol=1e-12, rtol=1e-12)
 
 
+def test_fused_cart2sph_recontraction():
+    # Check fused conversion and general contraction against CPU integrals.
+    cell = pyscf.M(
+        atom='He 0 0 0', a=np.eye(3)*5, precision=1e-10,
+        basis=[[l, [2., .6, -.2], [.7, .4, .8]] for l in range(5)])
+    auxcell = cell.copy()
+    auxcell.basis = [[0, [1., 1.]]]
+    auxcell.build()
+    opt = int3c2e.SRInt3c2eOpt(cell, auxcell, .3, [1, 1, 1]).build()
+    evaluate, batches, _ = opt.int3c2e_evaluator(cart=True)
+    params, addresses, _ = int3c2e._pair_recontraction_info(
+        opt.cell, batches, False, input_cart=True)
+    values = cp.zeros((len(addresses), auxcell.nao))
+    for batch_id, (inp_idx, offsets, coef, rows) in enumerate(params):
+        integrals = evaluate(batch_id)[:, 0].dot(opt.auxcell.ctr_coeff)
+        out = cp.empty((len(rows), auxcell.nao))
+        int3c2e._recontract_cderi_gpu(
+            out, integrals, cp.asarray(inp_idx), cp.asarray(offsets), cp.asarray(coef))
+        values[rows] += out
+    i, j = divmod(addresses, cell.nao)
+    fused = cp.zeros((cell.nao, cell.nao, auxcell.nao))
+    fused[i, j] = values
+    fused[j, i] += values
+    builder = rsdf_builder._RSGDFBuilder(cell, auxcell).build(omega=.3)
+    reference = builder.gen_int3c_kernel(
+        'int3c2e', aosym='s1', return_complex=True)().reshape(fused.shape)
+    np.testing.assert_allclose(fused.get(), reference, atol=1e-9, rtol=1e-9)
+
+
+
 def test_recontraction_gather_empty_pairs():
     # Primitive pair 1 and output pairs 1/3 have no contributions. Both other
     # output pairs receive contributions from more than one primitive pair.

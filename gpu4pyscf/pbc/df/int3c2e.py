@@ -22,7 +22,7 @@ import numpy as np
 import cupy as cp
 from pyscf.gto import (
     ATOM_OF, ANG_OF, NPRIM_OF, NCTR_OF, PTR_COEFF, PTR_EXP, PTR_COORD,
-    conc_env)
+    conc_env, cart2sph)
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from gpu4pyscf.lib import logger
@@ -924,8 +924,12 @@ def _counts_to_offsets(counts):
     out[0] = 0
     return out
 
-def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
+def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1,
+                             input_cart=None):
     """Build per-output gather metadata and contracted addresses in cache order.
+
+    input_cart=True with cart=False fuses Cartesian-to-spherical conversion
+    with primitive contraction. Otherwise input and output use the same basis.
 
     Returns:
         recontraction_params: List of (inp_idx, offsets, coef, output_ids)
@@ -940,6 +944,19 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
         pair_offsets: Records the output-pair offsets for each batch. DD batches
             can also contribute to previously registered output pairs.
     """
+    if input_cart is None:
+        input_cart = cart
+    assert input_cart or not cart
+    lmax = int(cell._bas[:,ANG_OF].max())
+    # Match fill_int3c2e.cu: s and p components are already normalized.
+    transforms = [cart2sph(l, normalized='sp') if input_cart and not cart
+                  else np.eye((l+1)*(l+2)//2 if cart else 2*l+1)
+                  for l in range(lmax+1)]
+    c2s_offsets = _counts_to_offsets(
+        np.array([x.size for x in transforms], dtype=np.int32))
+    c2s = np.concatenate([x.ravel() for x in transforms])
+    angular_nnz = np.array([np.count_nonzero(x) for x in transforms],
+                           dtype=np.int32)
     recontract_bas = cp.asnumpy(cell.recontract_bas)
     recontract_coef = cp.asnumpy(cell.recontract_coef)
     recontraction_idx = cp.asnumpy(cell.recontraction_idx)
@@ -968,8 +985,13 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     pair_addresses = np.empty(nao**2*bvk_ncells, dtype=np.int32)
 
     nctr_max = recontract_bas[:,NCTR_OF].max()
-    ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
-    size = ao_pair_counts.max(initial=0) * nctr_max**2
+    primitive_nnz = cp.asarray(angular_nnz[cell._bas[:,ANG_OF]], dtype=np.int64)
+    size = []
+    for bas_ij_idx, _ in bas_ij_batches:
+        i = bas_ij_idx // (cell.nbas*bvk_ncells)
+        j = bas_ij_idx % cell.nbas
+        size.append(int((primitive_nnz[i]*primitive_nnz[j]).sum()))
+    size = max(size) * int(nctr_max)**2
     inp_idx = np.empty(size, dtype=np.int32)
     coef = np.empty(size, dtype=np.float64)
     offsets = np.empty(len(pair_addresses)+1, dtype=np.int32)
@@ -991,7 +1013,8 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
             recontract_bas.ctypes, recontract_coef.ctypes,
             ao_loc.ctypes,
             ctypes.c_int(cell.nbas), ctypes.c_int(bvk_ncells),
-            ctypes.c_int(nao), ctypes.c_int(cart))
+            ctypes.c_int(nao), ctypes.c_int(cart), ctypes.c_int(input_cart),
+            c2s.ctypes, c2s_offsets.ctypes, angular_nnz.ctypes)
 
         pair_offsets.append(cderi_npairs.value)
         # The native metadata uses the shared address table. Keep only pairs
@@ -1042,7 +1065,7 @@ def _count_ao_pairs(cell, bas_ij_batches, cart, ncells=1):
     bvk_nbas = cell.nbas * ncells
     sizes = []
     for bas_ij_idx, _ in bas_ij_batches:
-        i, j = divmod(bas_ij_idx, bvk_nbas)
-        j = j % cell.nbas
-        sizes.append(nf[i].dot(nf[j]))
+        i = bas_ij_idx // bvk_nbas
+        j = bas_ij_idx % cell.nbas
+        sizes.append(int((nf[i]*nf[j]).sum()))
     return cp.array(sizes, dtype=np.int32).get()

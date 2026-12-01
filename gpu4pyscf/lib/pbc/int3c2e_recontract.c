@@ -35,7 +35,9 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                                    int *cderi_size, uint32_t *bas_ij_idx, int npairs,
                                    int *mapping_orig_shell, int *prim_id_within_shell,
                                    int *recontract_bas, double *recontract_coef,
-                                   int *ao_loc, int nbas, int ncells, int nao, int cart)
+                                   int *ao_loc, int nbas, int ncells, int nao,
+                                   int cart, int input_cart,
+                                   const double *c2s, const int *c2s_offsets)
 {
     int cderi_npairs = *cderi_size;
     int bvk_nbas = nbas * ncells;
@@ -59,6 +61,10 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
             di = (li + 1) * (li + 2) / 2;
             dj = (lj + 1) * (lj + 2) / 2;
         }
+        int ni = input_cart ? (li+1)*(li+2)/2 : di;
+        int nj = input_cart ? (lj+1)*(lj+2)/2 : dj;
+        const double *si = c2s + c2s_offsets[li];
+        const double *sj = c2s + c2s_offsets[lj];
         int iprim = recontract_bas[orig_ish*BAS_SLOTS+NPRIM_OF];
         int jprim = recontract_bas[orig_jsh*BAS_SLOTS+NPRIM_OF];
         int ictr = recontract_bas[orig_ish*BAS_SLOTS+NCTR_OF];
@@ -71,22 +77,30 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
         // Diagonal primitive blocks contain all AO components and image
         // partners, so half-weight them before additive symmetry completion.
         double weight = ish == jsh ? .5 : 1.;
-        for (int j_in_shell = 0; j_in_shell < dj; ++j_in_shell) {
-        for (int i_in_shell = 0; i_in_shell < di; ++i_in_shell, ++inp_offset) {
-            for (int ic = 0; ic < ictr; ++ic) {
-                int i = i0 + ic * di + i_in_shell;
-                for (int jc = 0; jc < jctr; ++jc) {
-                    double cc = weight * ci[ic*iprim+ip] * cj[jc*jprim+jp];
-                    if (cc == 0) continue;
-                    int j = j0 + jc * dj + j_in_shell;
-                    int ij = (i * ncells + jL) * nao + j;
-                    if (output_lut[ij] == NOT_INITIALIZED) {
-                        orig_ao_pair_id[cderi_npairs] = ij;
-                        output_lut[ij] = cderi_npairs++;
+        for (int j_in_shell = 0; j_in_shell < nj; ++j_in_shell) {
+        for (int i_in_shell = 0; i_in_shell < ni; ++i_in_shell, ++inp_offset) {
+            for (int m = 0; m < di; ++m) {
+                double wi = si[i_in_shell*di+m];
+                if (wi == 0) continue;
+                for (int n = 0; n < dj; ++n) {
+                    double wj = sj[j_in_shell*dj+n];
+                    if (wj == 0) continue;
+                    for (int ic = 0; ic < ictr; ++ic) {
+                        int i = i0 + ic * di + m;
+                        for (int jc = 0; jc < jctr; ++jc) {
+                            double cc = weight * wi * wj * ci[ic*iprim+ip] * cj[jc*jprim+jp];
+                            if (cc == 0) continue;
+                            int j = j0 + jc * dj + n;
+                            int ij = (i * ncells + jL) * nao + j;
+                            if (output_lut[ij] == NOT_INITIALIZED) {
+                                orig_ao_pair_id[cderi_npairs] = ij;
+                                output_lut[ij] = cderi_npairs++;
+                            }
+                            inp_idx[count] = inp_offset;
+                            out_idx[count] = output_lut[ij];
+                            coef[count++] = cc;
+                        }
                     }
-                    inp_idx[count] = inp_offset;
-                    out_idx[count] = output_lut[ij];
-                    coef[count++] = cc;
                 }
             }
         } }
@@ -103,7 +117,10 @@ int PBCpair_recontraction_info(int *inp_idx, int *offsets, double *coef,
                                int *cderi_size, uint32_t *bas_ij_idx, int npairs,
                                int *mapping_orig_shell, int *prim_id_within_shell,
                                int *recontract_bas, double *recontract_coef,
-                               int *ao_loc, int nbas, int ncells, int nao, int cart)
+                               int *ao_loc, int nbas, int ncells, int nao,
+                               int cart, int input_cart,
+                               const double *c2s, const int *c2s_offsets,
+                               const int *angular_nnz)
 {
     size_t capacity = 0;
     for (int pair = 0; pair < npairs; ++pair) {
@@ -112,9 +129,8 @@ int PBCpair_recontraction_info(int *inp_idx, int *offsets, double *coef,
         int jsh = mapping_orig_shell[ij % nbas];
         int li = recontract_bas[ish*BAS_SLOTS+ANG_OF];
         int lj = recontract_bas[jsh*BAS_SLOTS+ANG_OF];
-        int di = cart ? (li+1)*(li+2)/2 : li*2+1;
-        int dj = cart ? (lj+1)*(lj+2)/2 : lj*2+1;
-        capacity += (size_t)di * dj * recontract_bas[ish*BAS_SLOTS+NCTR_OF]
+        capacity += (size_t)angular_nnz[li] * angular_nnz[lj]
+                                   * recontract_bas[ish*BAS_SLOTS+NCTR_OF]
                                    * recontract_bas[jsh*BAS_SLOTS+NCTR_OF];
     }
     if (capacity == 0) {
@@ -127,7 +143,8 @@ int PBCpair_recontraction_info(int *inp_idx, int *offsets, double *coef,
     int count = pair_recontraction_info(
         scatter_inp, scatter_out, scatter_coef, orig_ao_pair_id, output_lut,
         cderi_size, bas_ij_idx, npairs, mapping_orig_shell, prim_id_within_shell,
-        recontract_bas, recontract_coef, ao_loc, nbas, ncells, nao, cart);
+        recontract_bas, recontract_coef, ao_loc, nbas, ncells, nao,
+        cart, input_cart, c2s, c2s_offsets);
     int nout = *cderi_size;
     int *cursor = calloc(nout, sizeof(int));
     for (int k = 0; k < count; ++k) ++cursor[scatter_out[k]];
