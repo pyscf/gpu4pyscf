@@ -27,9 +27,10 @@ extern "C" {
 
 #define NOT_INITIALIZED -1
 
-/* Map primitive contributions to contracted (i, image, j) addresses.
- * Gamma can gather both orientations into the lower contracted triangle.
- * Keep primitive-diagonal half weights for additive symmetry completion.
+/* Map parent-labelled primitive pairs to contracted (i, image, j) addresses.
+ * Each selected parent-shell block is complete, including the full primitive
+ * square within a parent shell. Keep its contracted AO triangle for every
+ * image, with half AO diagonals for additive momentum symmetry completion.
  */
 static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                                    int *orig_ao_pair_id, int *output_lut,
@@ -68,22 +69,17 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
         double *cj = recontract_coef + recontract_bas[orig_jsh*BAS_SLOTS+PTR_COEFF];
         int i0 = ao_loc[orig_ish];
         int j0 = ao_loc[orig_jsh];
-        // The evaluator keeps ish >= jsh in the primitive unit-cell basis.
-        // Diagonal primitive blocks contain all AO components and image
-        // partners, so half-weight them before additive symmetry completion.
-        double weight = ish == jsh ? .5 : 1.;
         for (int j_in_shell = 0; j_in_shell < dj; ++j_in_shell) {
         for (int i_in_shell = 0; i_in_shell < di; ++i_in_shell, ++inp_offset) {
             for (int ic = 0; ic < ictr; ++ic) {
                 int i = i0 + ic * di + i_in_shell;
                 for (int jc = 0; jc < jctr; ++jc) {
+                    int j = j0 + jc * dj + j_in_shell;
+                    if (orig_ish == orig_jsh && i < j) continue;
+                    double weight = i == j ? .5 : 1.;
                     double cc = weight * ci[ic*iprim+ip] * cj[jc*jprim+jp];
                     if (cc == 0) continue;
-                    int j = j0 + jc * dj + j_in_shell;
                     int ij = (i * ncells + jL) * nao + j;
-                    // At Gamma point (ncells==1), fold off-diagonal contributions
-                    // before gather.
-                    if (ncells == 1 && i < j) ij = j * nao + i;
                     if (output_lut[ij] == NOT_INITIALIZED) {
                         orig_ao_pair_id[cderi_npairs] = ij;
                         output_lut[ij] = cderi_npairs++;

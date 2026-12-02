@@ -321,6 +321,9 @@ class SRInt3c2eOpt:
 
         nbas = cell.nbas
         img_counts = cp.zeros((nbas*bvk_ncells*nbas), dtype=np.uint32)
+        parent_shell = cp.asarray(_assign_parent_shell(cell))
+        contraction_group = cp.asarray(np.repeat(
+            cell.contraction_group_ids, cell.l_ctr_counts), dtype=np.int32)
         symmetric = 1
         stream = cp.cuda.get_current_stream()
         libpbc.bvk_ovlp_img_counts(
@@ -329,6 +332,8 @@ class SRInt3c2eOpt:
             ctypes.cast(self.diffuse_exps.data.ptr, ctypes.c_void_p),
             ctypes.cast(log_c.data.ptr, ctypes.c_void_p),
             ctypes.c_float(log_cutoff), ctypes.c_int(symmetric),
+            ctypes.c_void_p(parent_shell.data.ptr),
+            ctypes.c_void_p(contraction_group.data.ptr),
             ctypes.c_void_p(stream.ptr))
 
         mask = img_counts > 0
@@ -371,10 +376,19 @@ class SRInt3c2eOpt:
         mask = mask.reshape(nbas, bvk_ncells, nbas)
 
         self.bas_ij_cache = bas_ij_cache = {}
-        groups = len(cell.uniq_l_ctr)
+        group_ids = cell.contraction_group_ids
+        groups = len(group_ids)
         l_ctr_offsets = _counts_to_offsets(cell.l_ctr_counts)
         img = cp.arange(bvk_ncells, dtype=np.uint32) * nbas
-        ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
+        # Group order ensures li >= lj.
+        # Here i and j index shell patterns, not contraction groups.
+        # Loops for groups cannot use i>=j to generate ij_tasks.
+        # For example, one parent's compact and diffuse shells may occupy
+        # patterns 0 and 1 in the same contraction group. Its full primitive
+        # square needs (0,0), (0,1), (1,0), and (1,1).
+        # Comparing group_ids[i]>=group_ids[j] retains all four.
+        ij_tasks = [(i, j) for i in range(groups) for j in range(groups)
+                    if group_ids[i] >= group_ids[j]]
         for i, j in ij_tasks:
             ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
             jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
@@ -924,6 +938,14 @@ def _counts_to_offsets(counts):
     out[0] = 0
     return out
 
+def _assign_parent_shell(cell):
+    """Parent contracted-shell index of each sorted generated shell."""
+    nprims = cp.asnumpy(cell.recontract_bas)[:,NPRIM_OF]
+    indices = np.empty(cell.nbas, dtype=np.int32)
+    indices[cp.asnumpy(cell.recontraction_idx)] = np.repeat(
+        np.arange(len(nprims), dtype=np.int32), nprims)
+    return indices
+
 def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     """Build per-output gather metadata and contracted addresses in cache order.
 
@@ -946,9 +968,7 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
 
     nprims = recontract_bas[:,NPRIM_OF]
     prim_offsets = _counts_to_offsets(nprims)
-    recon_shell_idx = np.empty(cell.nbas, dtype=np.int32)
-    recon_shell_idx[recontraction_idx] = np.repeat(
-        np.arange(len(recontract_bas)), nprims)
+    recon_shell_idx = _assign_parent_shell(cell)
     prim_id_within_shell = np.empty(cell.nbas, dtype=np.int32)
     prim_id_within_shell[recontraction_idx] = (
         np.arange(cell.nbas) - np.repeat(prim_offsets[:-1], nprims))

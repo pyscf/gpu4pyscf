@@ -976,7 +976,8 @@ while (1) {
 __global__ static
 void ovlp_img_counts_kernel(int *img_counts, PBCIntEnvVars envs,
                             float *exps, float *log_coef, float log_cutoff,
-                        int permutation_symmetry)
+                            int permutation_symmetry, const int *parent_shell,
+                            const int *contraction_group)
 {
     setup_context();
     int bas_ij = global_x;
@@ -988,8 +989,24 @@ void ovlp_img_counts_kernel(int *img_counts, PBCIntEnvVars envs,
     }
     int ish_cell0 = ish;
     int jsh_cell0 = jsh % envs.nbas;
-    if (permutation_symmetry && ish_cell0 < jsh_cell0) {
-        return;
+    if (permutation_symmetry) {
+        if (parent_shell != NULL) {
+            // Select complete group blocks with li >= lj, then one parent
+            // orientation within a group. Equal parents keep the full square.
+            // Parent IDs need not follow group order: group 0 may contain
+            // parents [0,2] and group 1 parents [1,3]. Python keeps group
+            // pair (1,0), including parent pair (1,2). An unconditional
+            // parent-ID comparison would reject it, while its reverse
+            // lies in the omitted group pair (0,1). Compare parent IDs
+            // only within equal groups to avoid losing both orientations.
+            int i_group = contraction_group[ish_cell0];
+            int j_group = contraction_group[jsh_cell0];
+            if (i_group < j_group) return;
+            if (i_group == j_group &&
+                parent_shell[ish_cell0] < parent_shell[jsh_cell0]) return;
+        } else if (ish_cell0 < jsh_cell0) {
+            return;
+        }
     }
     int nimgs = envs.nimgs;
     int *atm = envs.atm;
@@ -1145,7 +1162,8 @@ int PBCsr_int3c2e_latsum23(double *out, double omega, PBCIntEnvVars *envs, uint3
 
 int bvk_ovlp_img_counts(int *img_counts, PBCIntEnvVars *envs,
                         float *exps, float *log_coef, float log_cutoff,
-                        int permutation_symmetry, cudaStream_t stream)
+                        int permutation_symmetry, const int *parent_shell,
+                        const int *contraction_group, cudaStream_t stream)
 {
     constexpr int threads = 512;
     int bvk_nbas = envs->nbas * envs->bvk_ncells;
@@ -1153,7 +1171,8 @@ int bvk_ovlp_img_counts(int *img_counts, PBCIntEnvVars *envs,
     auto blocks = make_grid(nbatches);
     auto thread_block = make_block(threads);
     LAUNCH_KERNEL( ovlp_img_counts_kernel, blocks, thread_block, 0, stream,
-            img_counts, *envs, exps, log_coef, log_cutoff, permutation_symmetry);
+            img_counts, *envs, exps, log_coef, log_cutoff, permutation_symmetry,
+            parent_shell, contraction_group);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in bvk_ovlp_img_counts: %s\n", cudaGetErrorString(err));

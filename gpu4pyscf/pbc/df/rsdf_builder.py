@@ -506,7 +506,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     pair_slices = list(zip(pair_offsets[:-1], pair_offsets[1:]))
     max_contracted_pairs = int(np.diff(pair_offsets).max(initial=0))
 
-    # Primitive diagonal blocks were half-weighted before contraction.
+    # Contracted AO diagonals are half-weighted during recontraction.
     # No additional contracted-diagonal correction is needed by J contractions.
     diag = np.empty(0, dtype=np.int32)
     cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), diag
@@ -719,7 +719,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
     pair_slices = list(zip(pair_offsets[:-1], pair_offsets[1:]))
     max_contracted_pairs = int(np.diff(pair_offsets).max(initial=0))
 
-    # Primitive diagonal blocks were half-weighted before contraction.
+    # Contracted AO diagonals are half-weighted during recontraction.
     # No additional contracted-diagonal correction is needed by J contractions.
     diag = np.empty(0, dtype=np.int32)
     cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), cp.asarray(diag, dtype=np.int32)
@@ -1019,9 +1019,9 @@ def _unpack_cderi_v2(cderi_compressed, pair_address, kj_idx, conj_mapping,
     kpts for orbital i in (ij|aux). This version does the same thing as
     unpack_cderi in a more efficient way.
 
-    Input contains ordered partial tensors with half-weighted primitive
-    diagonal blocks. Complete symmetry by addition after the Fourier transform,
-    since both contracted AO orientations may contain independent contributions.
+    Input may contain ordered partial tensors, or complete AO pairs in one
+    orientation with half-weighted AO diagonals. Complete symmetry by addition
+    after the Fourier transform, including the exchanged momentum orientation.
 
     Args:
         cderi_compressed :

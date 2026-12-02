@@ -244,6 +244,8 @@ class FTOpt:
             ctypes.cast(log_c.data.ptr, ctypes.c_void_p),
             ctypes.c_float(log_cutoff),
             ctypes.c_int(int(self.permutation_symmetry)),
+            ctypes.c_void_p(),
+            ctypes.c_void_p(),
             ctypes.c_void_p(stream.ptr))
 
         mask = img_counts.reshape(nbas, bvk_ncells, nbas) > 0
