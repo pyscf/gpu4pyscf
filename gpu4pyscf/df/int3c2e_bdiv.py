@@ -170,8 +170,8 @@ class Int3c2eOpt:
                           omega=None, lr_factor=None, sr_factor=None):
         """Create an evaluator with contraction-group pair boundaries.
 
-        ao_pair_batch_size must accommodate the largest contraction-group pair.
-        Without a limit, all pairs are evaluated in one batch.
+        ao_pair_batch_size is a target; a complete contraction-group pair may
+        exceed it. Without a limit, all pairs are evaluated in one batch.
         """
         if self._int3c2e_envs is None:
             self.build()
@@ -211,7 +211,6 @@ class Int3c2eOpt:
                 ao_pair_offsets = ao_pair_loc[shl_pair_offsets].get()
                 pair_splits = np.searchsorted(shl_pair_offsets.get(), batch_offsets)
                 ao_pair_offsets = ao_pair_offsets[pair_splits]
-                assert max(ao_pair_offsets[1:]-ao_pair_offsets[:-1]) <= ao_pair_batch_size
 
             l_ctr_aux_offsets = np.append(0, np.cumsum(auxmol.l_ctr_counts))
             uniq_l_ctr_aux = auxmol.uniq_l_ctr

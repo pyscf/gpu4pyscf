@@ -35,8 +35,7 @@ from gpu4pyscf.gto.mole import (
     PBCIntEnvVars, _scale_sp_ctr_coeff)
 from gpu4pyscf.df.int3c2e_bdiv import (
     get_ao_pair_loc, contraction_group_pair_offsets, argsort_aux,
-    _split_l_ctr_pattern, libvhf_rys, _recontract_cderi_gpu,
-    int3c2e_scheme as mol_int3c2e_scheme)
+    _split_l_ctr_pattern, int3c2e_scheme as mol_int3c2e_scheme)
 from gpu4pyscf.pbc.df.ft_ao import (
     libpbc, most_diffuse_pgto, FTOpt, ft_ao_scheme)
 from gpu4pyscf.pbc.df.int2c2e import _estimate_sr_2c2e_rcut
