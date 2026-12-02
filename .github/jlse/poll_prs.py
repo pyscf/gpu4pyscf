@@ -55,25 +55,29 @@ def github_post(path, payload, token):
         return json.load(r)
 
 
-def post_pending_status(sha, pipeline_url):
+def post_pending_status(pr, sha):
     """Mark the PR head as 'pending' so GitHub shows the check running.
 
     Same context ("SYCL CI") as the final status in report_pr.py, so GitHub
     groups them into ONE check entry per PR head. Needs GITHUB_STATUS_TOKEN
     (write access on the upstream repo -- a maintainer); skipped otherwise.
+
+    The Details link points at the PR's public checks page, never at the
+    Private-only GitLab pipeline (which would ask viewers to log in).
     """
     tok = os.environ.get("GITHUB_STATUS_TOKEN")
     if not tok:
         print("GITHUB_STATUS_TOKEN not set (ref %s protected=%s): no pending status"
               % (os.environ.get("CI_COMMIT_REF_NAME"), os.environ.get("CI_COMMIT_REF_PROTECTED")))
         return
+    target = "https://github.com/%s/pull/%s/checks" % (REPO, pr)
     try:
         github_post("/repos/%s/statuses/%s" % (REPO, sha), {
             "state": "pending",
             "context": "SYCL CI",
             "description": "SYCL CI running (build + tests)",
-            "target_url": pipeline_url}, tok)
-        print("posted pending status on %s@%s" % (REPO, sha[:10]))
+            "target_url": target}, tok)
+        print("posted pending status on %s@%s -> %s" % (REPO, sha[:10], target))
     except Exception as e:
         body = e.read()[:300] if hasattr(e, "read") else ""
         print("WARNING: pending status failed on %s@%s: %s %s (token needs push access on %s)"
@@ -92,7 +96,7 @@ def trigger(pr, sha):
     url = "%s/projects/%s/trigger/pipeline" % (api, os.environ["CI_PROJECT_ID"])
     with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=30) as r:
         web_url = json.load(r).get("web_url", "?")
-    post_pending_status(sha, web_url)
+    post_pending_status(pr, sha)
     return web_url
 
 

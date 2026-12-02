@@ -18,11 +18,12 @@
 #         process per tile (ZE_AFFINITY_MASK=<tile>, numactl-bound to the tile's
 #         NUMA node).
 #
-# CI/CD variables (Settings > CI/CD > Variables): SYCL_TESTS, SYCL_ARCHITECTURES, CI_ROOT,
-# ZE_DRIVER_DIR; SYCL_TILES (default: all visible GPU tiles; never more than one test process
-# per tile), SYCL_TILE_OMP; USE_MODULES (default 1: toolchain from system modules), SYCL_MODULES,
+# CI/CD variables (Settings > CI/CD > Variables): SYCL_TESTS, SYCL_ARCHITECTURES, CI_ROOT;
+# SYCL_TILES (default: all visible GPU tiles; never more than one test process
+# per tile), SYCL_TILE_OMP; SYCL_MODULES,
 # SYCL_MODULE_PATH, SYCL_CI_ENV_FILE; PR_REPO, PR_ALLOWED_ASSOCIATIONS, PR_MAX_TRIGGERS,
-# GITLAB_TRIGGER_TOKEN, GITHUB_GIST_TOKEN, GITHUB_STATUS_TOKEN, GITHUB_READ_TOKEN.
+# GITLAB_TRIGGER_TOKEN, GITHUB_GIST_TOKEN, GITHUB_STATUS_TOKEN,
+# GITHUB_COMMENT_TOKEN, GITHUB_READ_TOKEN.
 # See .github/jlse/ci_sycl.sh, poll_prs.py and report_pr.py.
 
 include:
@@ -146,17 +147,20 @@ sycl-test:
       - ci-logs/
 
 # Publish the result of PR pipelines where contributors can read it without a
-# GitLab account (a gist, plus a commit status on the PR when a token is set).
+# GitLab account: the full logs go to a PUBLIC gist, plus a commit status on the
+# PR when a token is set. No link here ever points at GitLab (it needs a login).
+#
+# No `needs:` here on purpose. GitLab skips a job whose `needs:` includes a
+# skipped job -- even with `optional: true` -- and that also overrides
+# `when: on_failure` (gitlab-org/gitlab#388866). With `needs: [sycl-build,
+# sycl-test]`, a failed build skips sycl-test, which in turn skipped
+# report-failure, leaving the "SYCL CI running (build + tests)" commit status
+# from pr-poller pending forever. Without `needs`, these jobs run at the end of
+# the report stage whenever the pipeline failed or succeeded, and the default
+# artifact download still gives report_pr.py the ci-logs/ of both jobs.
 .report:
   stage: report
   extends: [.shell-runner, .pr-only-rules]
-  needs:
-    - job: sycl-build
-      optional: true
-      artifacts: true
-    - job: sycl-test
-      optional: true
-      artifacts: true
 
 report-success:
   extends: .report
