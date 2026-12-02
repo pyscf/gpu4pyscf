@@ -168,12 +168,12 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
     eval_compact = None
     if n_compact_pairs > 0:
         eval_compact = ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
     if separated_dd:
         wcoulG_FR0, wcoulG_FR1 = get_wcoulG(cell, Gv, -omega)
 
         eval_dd = dd_ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
 
     def eval_ft(Gv, out=None):
         # Preserve compact/DD column ordering using each partition's own

@@ -425,7 +425,7 @@ C    D
     batch_size = int(ref.shape[0] *.23)
     eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)[:2]
     counts = int3c2e._count_ao_pairs(
-        opt.cell, batches, cell.cart, np.prod(opt.bvkmesh))
+        opt.cell, batches, True, np.prod(opt.bvkmesh))
     ao_pair_offsets = np.append(0, np.cumsum(counts))
     dat = cp.empty_like(ref)
     for i, (p0, p1) in enumerate(zip(ao_pair_offsets[:-1],
@@ -448,7 +448,7 @@ C    D
 
     eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)[:2]
     counts = int3c2e._count_ao_pairs(
-        opt.cell, batches, cell.cart, np.prod(opt.bvkmesh))
+        opt.cell, batches, True, np.prod(opt.bvkmesh))
     ao_pair_offsets = np.append(0, np.cumsum(counts))
     dat = cp.empty_like(ref)
     for i, (p0, p1) in enumerate(zip(ao_pair_offsets[:-1],
@@ -584,11 +584,11 @@ def test_pair_recontraction_gpu():
     for cart in (False, True):
         # This basis has one contraction group, which cannot fit in 128 pairs.
         with np.testing.assert_raises(AssertionError):
-            opt.int3c2e_evaluator(ao_pair_batch_size=128, cart=cart)
-        batches = opt.int3c2e_evaluator(cart=cart)[1]
+            opt.int3c2e_evaluator(ao_pair_batch_size=128)
+        batches = opt.int3c2e_evaluator()[1]
         params, _, _ = int3c2e._pair_recontraction_info(
             opt.cell, batches, cart, 2)
-        counts = int3c2e._count_ao_pairs(opt.cell, batches, cart, 2)
+        counts = int3c2e._count_ao_pairs(opt.cell, batches, True, 2)
         for dtype in (np.float64, np.complex128):
             with cp.cuda.Stream(non_blocking=True) as stream:
                 for batch_id, count in enumerate(counts):
@@ -605,6 +605,36 @@ def test_pair_recontraction_gpu():
                         cp.asarray(offsets), cp.asarray(coef))
                     stream.synchronize()
                     np.testing.assert_allclose(out.get().T, ref, atol=1e-12, rtol=1e-12)
+
+
+def test_fused_cart2sph_recontraction():
+    # Check fused conversion and general contraction against CPU integrals.
+    cell = pyscf.M(
+        atom='He 0 0 0', a=np.eye(3)*5, precision=1e-10,
+        basis=[[l, [2., .6, -.2], [.7, .4, .8]] for l in range(5)])
+    auxcell = cell.copy()
+    auxcell.basis = [[0, [1., 1.]]]
+    auxcell.build()
+    opt = int3c2e.SRInt3c2eOpt(cell, auxcell, .3, [1, 1, 1]).build()
+    evaluate, batches, _ = opt.int3c2e_evaluator()
+    params, addresses, _ = int3c2e._pair_recontraction_info(
+        opt.cell, batches, False)
+    values = cp.zeros((len(addresses), auxcell.nao))
+    for batch_id, (inp_idx, offsets, coef, rows) in enumerate(params):
+        integrals = evaluate(batch_id)[:, 0].dot(opt.auxcell.ctr_coeff)
+        out = cp.empty((len(rows), auxcell.nao))
+        int3c2e._recontract_cderi_gpu(
+            out, integrals, cp.asarray(inp_idx), cp.asarray(offsets), cp.asarray(coef))
+        values[rows] += out
+    i, j = divmod(addresses, cell.nao)
+    fused = cp.zeros((cell.nao, cell.nao, auxcell.nao))
+    fused[i, j] = values
+    fused[j, i] += values
+    builder = rsdf_builder._RSGDFBuilder(cell, auxcell).build(omega=.3)
+    reference = builder.gen_int3c_kernel(
+        'int3c2e', aosym='s1', return_complex=True)().reshape(fused.shape)
+    np.testing.assert_allclose(fused.get(), reference, atol=1e-9, rtol=1e-9)
+
 
 
 def test_recontraction_gather_empty_pairs():

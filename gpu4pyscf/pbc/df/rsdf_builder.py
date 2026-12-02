@@ -336,8 +336,7 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract_params,
     cache_auxG = aux_cache_size < mem_free
     reserved = aux_cache_size if cache_auxG else 0
     eval_ft, pair_offsets = dd_ft_opt.ft_evaluator(
-        bas_ij_batches=dd_batches, cart=cell.cell.cart,
-        original_ao_order=False)
+        bas_ij_batches=dd_batches)
     max_pair_size = int(np.diff(pair_offsets).max(initial=0))
     if max_pair_size == 0:
         return
@@ -490,7 +489,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
 
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
-    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=cart)
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
     bas_ij_batches = context[1]
 
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
@@ -513,7 +512,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
     nao_pairs = len(pair_addresses)
     log.debug('nao_pairs = %d, n_compact_pairs = %d', nao_pairs, n_compact_pairs)
 
-    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
+    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, True, bvk_ncells)
     max_pair_size = int(max(ao_pair_counts, default=0))
     cderi_size = naux*nao_pairs*8
     cderi_on_gpu = (multi_gpu.num_devices == 1 and
@@ -542,7 +541,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
         local_context = context
         if device_id != context_device:
             local_context = int3c2e_opt.int3c2e_evaluator(
-                ao_pair_batch_size=batch_size, cart=cart)
+                ao_pair_batch_size=batch_size)
         eval_j3c, bas_ij_batches, _ = local_context
 
         shl_pair_batches = len(ao_pair_counts)
@@ -550,7 +549,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
 
         ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
         eval_ft, _ = ft_opt.ft_evaluator(
-            cart=cart, original_ao_order=False, bas_ij_batches=bas_ij_batches)
+            bas_ij_batches=bas_ij_batches)
 
         log.debug1('cache auxG')
         auxG = aux_coeff.T.dot(ft_ao.ft_ao(auxcell, Gv).T)
@@ -701,9 +700,10 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
     if batch_size < 1:
         raise RuntimeError('Insufficient GPU memory')
 
+    # Keep primitive pairs Cartesian; recontraction also transforms orbital AOs.
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
-    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=cart)
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
     bas_ij_batches = context[1]
 
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
@@ -724,7 +724,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
     diag = np.empty(0, dtype=np.int32)
     cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), cp.asarray(diag, dtype=np.int32)
     nao_pairs = len(pair_addresses)
-    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
+    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, True, bvk_ncells)
     max_pair_size = int(ao_pair_counts.max(initial=0))
     log.debug('nao_pairs = %d, n_compact_pairs = %d, max_pair_size = %d',
               nao_pairs, n_compact_pairs, max_pair_size)
@@ -755,7 +755,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
         local_context = context
         if device_id != context_device:
             local_context = int3c2e_opt.int3c2e_evaluator(
-                ao_pair_batch_size=batch_size, cart=cart)
+                ao_pair_batch_size=batch_size)
         eval_j3c, bas_ij_batches, _ = local_context
         shl_pair_batches = len(bas_ij_batches)
 
@@ -765,7 +765,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
 
         ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
         eval_ft, _ = ft_opt.ft_evaluator(
-            cart=cell.cell.cart, original_ao_order=False, bas_ij_batches=bas_ij_batches)
+            bas_ij_batches=bas_ij_batches)
 
         log.debug1('cache transformed auxG')
         aux_coeffs = [cp.asarray(x, dtype=np.complex128) for x in cd_j2c_cache]

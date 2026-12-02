@@ -229,14 +229,14 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     eval_compact = None
     if n_compact_pairs > 0:
         eval_compact = ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
     if separated_dd:
         wcoulG_FR0 = cp.empty_like(wcoulG_LR0)
         wcoulG_FR1 = cp.empty_like(wcoulG_LR1)
         for k, kpt in enumerate(uniq_kpts):
             wcoulG_FR0[k], wcoulG_FR1[k] = get_wcoulG(cell, Gv + kpt, -omega)
         eval_dd = dd_ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
 
     def eval_ft(Gv, out=None):
         result = ndarray((nao_pair, len(Gv)), dtype=np.complex128, buffer=out)
