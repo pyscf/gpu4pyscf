@@ -713,6 +713,12 @@ class SortedGTO:
         # Each recontract_bas row starts at PTR_PBAS_IDX in this array.
         self.recontraction_idx = inv_sorted
 
+        # Maps each sorted generated shell to its row in recontract_bas.
+        self.shell_to_recontract_bas = np.empty(self.nbas, dtype=np.int32)
+        self.shell_to_recontract_bas[inv_sorted] = np.repeat(
+            np.arange(len(self.recontract_bas), dtype=np.int32),
+            self.recontract_bas[:,NPRIM_OF])
+
         if mol.verbose >= logger.DEBUG1:
             logger.debug1(mol, 'Number of shells for each [l, nprim] group')
             for l_ctr, n in zip(uniq_l_ctr, l_ctr_counts):
