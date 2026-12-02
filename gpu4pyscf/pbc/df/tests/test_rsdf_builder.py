@@ -37,11 +37,11 @@ def test_transpose_add():
         base.fill(3)
         out = base[:,3:73]
         for first in (0, 7):
-            rsdf_builder.transpose_add(cp.asarray(a[first:]), out,
-                                     cp.asarray(indices[first:]))
+            rsdf_builder._transpose_add(cp.asarray(a[first:]), out,
+                                      cp.asarray(indices[first:]))
             expected[:,3+indices[first:]] += a[first:].T
-        rsdf_builder.transpose_add(cp.empty((0, 67), dtype=np.float64), out,
-                                 cp.empty(0, dtype=np.int32))
+        rsdf_builder._transpose_add(cp.empty((0, 67), dtype=np.float64), out,
+                                  cp.empty(0, dtype=np.int32))
         stream.synchronize()
     np.testing.assert_array_equal(base.get(), expected)
 
@@ -54,11 +54,11 @@ def test_transpose_add():
         base.fill(3)
         out = base[:,3:73]
         for first in (0, 7):
-            rsdf_builder.transpose_add(cp.asarray(a[first:]), out,
-                                     cp.asarray(indices[first:]))
+            rsdf_builder._transpose_add(cp.asarray(a[first:]), out,
+                                      cp.asarray(indices[first:]))
             expected[:,3+indices[first:]] += a[first:].T
-        rsdf_builder.transpose_add(cp.empty((0, 67), dtype=np.complex128), out,
-                                 cp.empty(0, dtype=np.int32))
+        rsdf_builder._transpose_add(cp.empty((0, 67), dtype=np.complex128), out,
+                                  cp.empty(0, dtype=np.int32))
         stream.synchronize()
     np.testing.assert_array_equal(host, expected)
 
