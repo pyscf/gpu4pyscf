@@ -33,6 +33,13 @@ BUILD_DIR="$CI_ROOT/builds/${CI_PIPELINE_ID:-local}"
 ENV_PREFIX="$CI_ROOT/envs/${CI_PIPELINE_ID:-local}"
 mkdir -p "$CI_ROOT" "$LOG_DIR"
 
+# The build and test jobs execute untrusted PR code (setup.py, pytest). The
+# reporting tokens are project variables, so they are in this job's environment;
+# drop them now, because only the report jobs need them. Scrubbing the published
+# logs is best-effort and cannot catch a token a PR re-encodes (base64, split).
+unset GITHUB_GIST_TOKEN GITHUB_STATUS_TOKEN GITHUB_COMMENT_TOKEN \
+  GITHUB_READ_TOKEN GITLAB_TRIGGER_TOKEN
+
 # Record why this job failed so report_pr.py can show it on the PR: the job trace
 # is not an artifact (and gitlab.jlse is private), ci-logs/ is.
 fail() {
@@ -74,7 +81,7 @@ gpu_bdfs() {
   local bdf
   if command -v xpu-smi >/dev/null 2>&1; then
     bdf=$(xpu-smi discovery 2>/dev/null |
-      sed -n 's/.*PCI BDF Address: *\([0-9a-fA-F:.]*\).*/\1/p')
+      sed -n 's/.*PCI BDF Address: *\([0-9a-fA-F:.]*\).*/\1/p' | tr 'A-F' 'a-f')
     if [ -n "$bdf" ]; then printf '%s\n' "$bdf"; return 0; fi
   fi
   lspci -Dn 2>/dev/null | awk '/8086:0bd5/ {print $1}' | sort

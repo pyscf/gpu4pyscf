@@ -3,22 +3,30 @@
 
 usage: report_pr.py success|failure     (run at the end of a PR pipeline)
 
+gitlab.jlse.anl.gov is Private-only, so a GitLab pipeline URL is useless to PR
+viewers. This script therefore never publishes a GitLab URL as the public log
+link: the 'SYCL CI' check Details link always points at GitHub (the public gist
+when GITHUB_GIST_TOKEN is set, otherwise the PR's checks page). The gist is
+PUBLIC and contains the FULL logs (split into <=1 MB parts, because GitHub
+truncates larger gist files), with 00_SUMMARY.md first. Known secret values and
+token-looking strings are scrubbed before upload.
+
 Always prints a summary to the job log. Each output channel is independent and
 only activates when its token is set, so setting ONLY GITHUB_STATUS_TOKEN gives
 CUDA-style status-only reporting (one commit status on the PR head, nothing
 else posted to GitHub). Optionally, with credentials set as
 masked GitLab CI/CD variables:
-  GITHUB_GIST_TOKEN    token with the gist scope; logs are uploaded to a gist
-                       owned by that account (readable by anyone with the link)
+  GITHUB_GIST_TOKEN    token with the gist scope; full logs are uploaded to a
+                       PUBLIC gist owned by that account (no login needed)
   GITHUB_STATUS_TOKEN  token allowed to write commit statuses on $PR_REPO
                        (needs write access to the upstream repo -- a maintainer);
                        posts the 'SYCL CI' status on the PR commit
-                       with the gist (or this pipeline) as the details link.
+                       with the public gist as the details link.
   GITHUB_COMMENT_TOKEN token with public_repo scope; because $PR_REPO is a
                        PUBLIC repo, any GitHub account can mint this -- no write
                        access to the upstream repo needed. Posts ONE PR comment
                        (a marker comment updated on every pipeline run, not a new
-                       comment each time) with the result, the log/pipeline link,
+                       comment each time) with the result, the public log link,
                        and per-job links (sycl-build, sycl-test).
 """
 import glob
@@ -27,24 +35,45 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
-TAIL_LINES = 400
-MAX_FILE = 60000
 COMMENT_MARKER = "<!-- gpu4pyscf-sycl-ci-report -->"
 
+# GitHub truncates API reads of a gist file at 1 MB, so chunk larger logs.
+GIST_FILE_MAX = 1_000_000 - 4096
+GIST_MAX_FILES = 300
+try:
+    GIST_MAX_BYTES = int(os.environ.get("SYCL_GIST_MAX_BYTES", "20000000"))
+except ValueError:                    # a typo must not kill the status update
+    GIST_MAX_BYTES = 20000000
 
-def request(method, url, payload, token):
+# Env vars whose values must never reach a public gist (the CI scripts and the
+# pytest run see every project CI/CD variable).
+SECRET_ENV_RE = re.compile(
+    r"(TOKEN|SECRET|PASSW|PASSWORD|PRIVATE|API.?KEY|CREDENTIAL|COOKIE)", re.I)
+SECRET_PATTERNS = [
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "[redacted-github-token]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[redacted-github-token]"),
+    (re.compile(r"glpat-[A-Za-z0-9_-]{20,}"), "[redacted-gitlab-token]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[redacted-aws-key]"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{20,}"), r"\1[redacted]"),
+    (re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+@"), "[redacted]@"),
+]
+
+
+
+def request(method, url, payload, token, timeout=30):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data, method=method)
     req.add_header("Authorization", "Bearer " + token)
     req.add_header("Accept", "application/vnd.github+json")
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
 
-def post(url, payload, token):
-    return request("POST", url, payload, token)
+def post(url, payload, token, timeout=30):
+    return request("POST", url, payload, token, timeout)
 
 
 def job_links():
@@ -71,18 +100,75 @@ def job_links():
     return "\n".join(lines)
 
 
-PYTEST_FILE_MAX = 300000   # pytest logs: keep the whole FAILURES section
 FAILED_RE = re.compile(r"^(FAILED|ERROR) \S+")
 COUNTS_RE = re.compile(r"=+ (.*\b(passed|failed|error|errors|skipped)\b.*) in [0-9.]+s")
 
 
-def _pytest_excerpt(lines):
-    """FAILURES/ERRORS section through the end (tracebacks + short summary),
-    or the last TAIL_LINES lines when the run had no failures."""
-    for i, ln in enumerate(lines):
-        if re.match(r"^=+ (FAILURES|ERRORS) =+\s*$", ln):
-            return "".join(lines[i:])[-PYTEST_FILE_MAX:]
-    return "".join(lines[-TAIL_LINES:])[-MAX_FILE:]
+def _secret_values():
+    """Exact values of secret-looking CI variables currently in the environment."""
+    values = set()
+    for key, value in os.environ.items():
+        if len(value) >= 8 and SECRET_ENV_RE.search(key):
+            values.add(value)
+    return sorted(values, key=len, reverse=True)     # longest first
+
+
+def scrub(text, secrets=None):
+    """Redact known secret values and token-looking strings before publishing."""
+    secrets = _secret_values() if secrets is None else secrets
+    for value in secrets:
+        text = text.replace(value, "[redacted]")
+        quoted = urllib.parse.quote(value, safe="")
+        if quoted != value:
+            text = text.replace(quoted, "[redacted]")
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _split_content(name, content):
+    """Split one log into gist files of <= GIST_FILE_MAX bytes, at line breaks."""
+    if len(content) <= GIST_FILE_MAX:
+        return [(name, content)]
+    parts, start = [], 0
+    while start < len(content):
+        end = min(start + GIST_FILE_MAX, len(content))
+        if end < len(content):
+            newline = content.rfind("\n", start, end)
+            if newline > start + GIST_FILE_MAX // 2:
+                end = newline + 1
+        parts.append(content[start:end])
+        start = end
+    stem, dot, ext = name.rpartition(".")
+    if dot:
+        names = ["%s.part%02d.%s" % (stem, i + 1, ext) for i in range(len(parts))]
+    else:
+        names = ["%s.part%02d" % (name, i + 1) for i in range(len(parts))]
+    return list(zip(names, parts))
+
+
+def gist_payload(files):
+    """Order 00_SUMMARY.md first, chunk logs, and enforce the gist size caps."""
+    out, total, truncated = {}, 0, False
+    order = sorted(files, key=lambda n: (n != "00_SUMMARY.md", n))
+    for name in order:
+        for chunk_name, chunk in _split_content(name, files[name]["content"]):
+            size = len(chunk.encode())
+            reserve = 1 if not truncated else 0
+            if (len(out) + reserve >= GIST_MAX_FILES or
+                    total + size > GIST_MAX_BYTES):
+                truncated = True
+                break
+            out[chunk_name] = {"content": chunk}
+            total += size
+        if truncated:
+            break
+    if truncated:
+        out["99_TRUNCATED.md"] = {"content": (
+            "SYCL CI logs were truncated to fit gist limits (%d MB / %d files). "
+            "Ask a JLSE maintainer for the full GitLab artifacts.\n"
+            % (GIST_MAX_BYTES // 1_000_000, GIST_MAX_FILES))}
+    return out, total, truncated
 
 
 CRASH_RE = re.compile(
@@ -135,13 +221,13 @@ def _test_errors(lines, max_tests=40, max_e=8):
 
 
 def collect_logs(result, repo, pr, sha):
-    """Gist files: 00_SUMMARY.md first (where/how it failed), then each log.
+    """Gist files: 00_SUMMARY.md first (where/how it failed), then every log.
 
-    GitLab here is Private-only, so this gist is the ONLY place PR viewers can
-    read the logs: the summary says which stage failed and why (from
-    ci_sycl.sh's 00_failure.log), lists crashes/timeouts, each failing test's
-    error lines, and build/env errors with context; pytest logs keep their full
-    FAILURES section, other logs their last TAIL_LINES lines.
+    GitLab here is Private-only, so this public gist is the place PR viewers read
+    the logs. It carries the FULL logs (chunked by gist_payload when a file is
+    over 1 MB); the summary says which stage failed and why (from ci_sycl.sh's
+    00_failure.log), lists crashes/timeouts, each failing test's error lines, and
+    build/env errors with context. Everything is scrubbed before upload.
     """
     files, failed, counts, device = {}, [], [], ""
     stages, crashes, test_errs, build_ctx, env_ctx, py_tb = [], [], [], [], [], []
@@ -150,6 +236,7 @@ def collect_logs(result, repo, pr, sha):
             lines = f.readlines()
         name = os.path.basename(path)
         job = os.path.basename(os.path.dirname(path))       # build | test
+        content = "".join(lines)                            # complete log
         if name == "00_failure.log":
             st = rs = ""
             for ln in lines:
@@ -158,16 +245,13 @@ def collect_logs(result, repo, pr, sha):
                 elif ln.startswith("reason:"):
                     rs = ln.split(":", 1)[1].strip()
                     stages.append((job, st, rs))
-            content = "".join(lines)
         elif name.startswith("60_pytest"):
-            content = _pytest_excerpt(lines)
             failed += [ln.rstrip() for ln in lines if FAILED_RE.match(ln)]
             counts += ["%s: %s" % (name, m.group(1)) for m in
                        (COUNTS_RE.search(ln) for ln in lines[-50:]) if m]
             crashes += ["%s: %s" % (name, ln.strip()) for ln in lines if CRASH_RE.search(ln)]
             test_errs += [(name,) + t for t in _test_errors(lines)]
         else:
-            content = "".join(lines[-TAIL_LINES:])[-MAX_FILE:]
             if name.startswith("40_build"):
                 build_ctx = _context(lines, BUILD_ERR_RE)
             elif name.startswith("05_env_create"):
@@ -191,8 +275,8 @@ def collect_logs(result, repo, pr, sha):
         counts = [c for c in counts if not c.startswith("60_pytest.log:")]
     md = ["# SYCL CI: %s" % result, "",
           "- PR: %s#%s at `%s`" % (repo, pr, (sha or "")[:10]),
-          "- pipeline: %s (requires a gitlab.jlse login; this gist is the public copy)"
-          % os.environ.get("CI_PIPELINE_URL", "?"), ""]
+          "- full logs: every file in this public gist (chunked at 1 MB; "
+          "`99_TRUNCATED.md` if the total cap is hit)", ""]
     if stages:
         md += ["## Where it failed"] + ["- **%s job, %s stage**: %s" % s_ for s_ in stages] + [""]
     if device:
@@ -218,8 +302,14 @@ def collect_logs(result, repo, pr, sha):
     if result != "success" and not (stages or failed or crashes or build_ctx or env_ctx or py_tb):
         md += ["## No failure details recorded",
                "The job died before writing its logs (runner/scheduler problem?). "
-               "Check the GitLab pipeline."]
+               "Check the GitLab pipeline (JLSE login required)."]
     files["00_SUMMARY.md"] = {"content": "\n".join(md) + "\n"}
+
+    # Public upload: never ship a token or a credential URL.
+    secrets = _secret_values()
+    for name in files:
+        files[name]["content"] = scrub(files[name]["content"], secrets)
+
     first_stage = stages[0][1] if stages else ""
     return files, (len(set(failed)), counts, first_stage)
 
@@ -248,18 +338,30 @@ def main():
     files, summary_counts = collect_logs(result, repo, pr, sha)
     print("log files: %s" % ", ".join(files) if files else "no log files found")
 
-    details = os.environ.get("CI_PIPELINE_URL", "")
+    pipeline_url = os.environ.get("CI_PIPELINE_URL", "")
+    # Never publish a GitLab URL: it needs a JLSE login. The fallback is public
+    # too (the PR's checks page) so the check Details never dead-ends at login.
+    details = ("https://github.com/%s/pull/%s/checks" % (repo, pr)
+               if repo and pr else "")
     gist_token = os.environ.get("GITHUB_GIST_TOKEN")
+    gist_url = ""
     if gist_token and files:
         # Independent channel: a gist failure must not block status/comment.
         try:
+            payload, nbytes, truncated = gist_payload(files)
             g = post("https://api.github.com/gists", {
-                "description": "SYCL CI %s PR #%s %s" % (repo, pr, (sha or "")[:10]),
-                "public": False, "files": files}, gist_token)
-            details = g["html_url"]
-            print("logs: " + details)
+                "description": "SYCL CI %s PR #%s %s (public logs)"
+                               % (repo, pr, (sha or "")[:10]),
+                "public": True, "files": payload}, gist_token, timeout=120)
+            gist_url = g["html_url"]
+            details = gist_url
+            print("public logs: %s (%d files, %.1f MB%s)" % (
+                gist_url, len(payload), nbytes / 1e6,
+                ", truncated" if truncated else ""))
         except Exception as e:
-            print("gist upload failed (status/comment still posted): %s" % e)
+            print("gist upload failed (status/comment still posted, "
+                  "Details falls back to the PR checks page): %s" % e)
+    print("JLSE pipeline (JLSE login required): %s" % (pipeline_url or "?"))
 
     status_token = os.environ.get("GITHUB_STATUS_TOKEN")
     print("tokens present: status=%s gist=%s comment=%s (ref %s, protected=%s)" % (
@@ -273,7 +375,7 @@ def main():
                 "context": "SYCL CI",
                 "description": status_description(result, summary_counts),
                 "target_url": details}, status_token)
-            print("posted commit status on %s@%s" % (repo, sha[:10]))
+            print("posted commit status on %s@%s -> %s" % (repo, sha[:10], details))
         except urllib.error.HTTPError as e:
             status_failed = True
             print("ERROR: commit status POST failed: HTTP %s %s -- token needs push access on %s"
@@ -286,10 +388,16 @@ def main():
     comment_token = os.environ.get("GITHUB_COMMENT_TOKEN")
     if comment_token and repo and pr:
         jobs = job_links()
-        body = ("%s\n**SYCL CI: %s** — PR #%s%s\n\nLogs: %s%s"
+        if gist_url:
+            logs_line = "Logs: %s" % gist_url
+        else:
+            logs_line = ("Logs: not published publicly (set `GITHUB_GIST_TOKEN`); "
+                         "see the `SYCL CI` check on this PR.")
+        body = ("%s\n**SYCL CI: %s** — PR #%s%s\n\n%s%s%s"
                 % (COMMENT_MARKER, result, pr, (" at `%s`" % sha[:10]) if sha else "",
-                   details or "(no public link; see the GitLab pipeline)",
-                   ("\n\nJobs:\n" + jobs) if jobs else ""))
+                   logs_line,
+                   ("\n\nJobs (JLSE login required):\n" + jobs) if jobs else "",
+                   ("\n\nJLSE pipeline: %s" % pipeline_url) if pipeline_url else ""))
         try:
             comments = request("GET",
                 "https://api.github.com/repos/%s/issues/%s/comments?per_page=100" % (repo, pr),

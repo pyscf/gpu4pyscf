@@ -10,7 +10,7 @@ This is the SYCL CI. It replaces the former GitHub-hosted CPU/OpenCL workflow
 | `ci_sycl.sh` | `build` (fresh conda env per pipeline, PVC AOT build, tile 0) and `test <paths>` sharded over all tiles |
 | `env.yml` | conda env: **only** python + nightly dpnp/dpctl + pip test deps; the toolchain comes from the node's system modules |
 | `poll_prs.py` | scheduled job: finds new/updated upstream PRs and starts a pipeline for each |
-| `report_pr.py` | end of a PR pipeline: publishes logs (gist) and a commit status on the PR |
+| `report_pr.py` | end of a PR pipeline: publishes the full logs to a public gist and a commit status on the PR |
 
 ## Toolchain: system modules
 
@@ -67,19 +67,22 @@ GitLab can't be called from GitHub, so GitLab polls GitHub instead:
 2. The PR pipeline builds GitHub's merge ref of the PR (the PR head if it conflicts).
    The CI scripts always come from this repo, never from the PR.
 3. `report-*` jobs print the result and, if tokens are set (masked CI/CD variables):
-   - `GITHUB_GIST_TOKEN` (gist scope): logs go to a gist anyone with the link can read.
+   - `GITHUB_GIST_TOKEN` (gist scope): the **full** logs go to a **public** gist
+     (`"public": true`), viewable by anyone with the link, no GitHub login.
    - `GITHUB_STATUS_TOKEN` (commit statuses on the upstream repo): posts
-     `SYCL CI` on the PR commit linking to the gist. This needs a
-     token from someone with **write access** to the upstream repo (a pyscf
-     maintainer) — fork-only contributors cannot mint it.
+     `SYCL CI` on the PR commit with the public gist as the **Details** link. This
+     needs a token from someone with **write access** to the upstream repo (a
+     pyscf maintainer) — fork-only contributors cannot mint it.
    - `GITHUB_COMMENT_TOKEN` (`public_repo` scope — any GitHub account, since the
      upstream repo is public): `report_pr.py` posts ONE PR comment per PR (a
      marker comment, updated in place on every pipeline run — never a new comment
-     per run) with the result, the log/pipeline link, and per-job links
+     per run) with the result, the public log link, and per-job links
      (`sycl-build`, `sycl-test`) from the GitLab pipeline API. Use this when no
      maintainer status token is available; the result is then visible in the PR
      thread instead of as a commit status.
-   Without them the logs stay in the GitLab job artifacts only.
+   Without a gist token the `Details` link falls back to the PR's public checks
+   page — never to GitLab, which would ask viewers to log in. GitLab job artifacts
+   remain the only copy of the logs in that case (2 weeks).
 
 ## Full public logs (CI-only mirror) — needs instance to allow Public visibility
 
@@ -90,12 +93,12 @@ IF the instance allowed it, setting the project visibility to **public** (and
 (confirm the host is reachable from the public internet; artifacts still expire
 after 2 weeks). With only `GITHUB_STATUS_TOKEN` set, `report_pr.py` would then
 link the `SYCL CI` commit status straight to the public pipeline
-page -- full logs on the GitHub PR, no gist token needed. **gitlab.jlse.anl.gov
-currently restricts visibility to Private**, so this option is unavailable there
-unless an instance admin lifts the restriction; the minimum setup above (gist +
-PR comment) is the working path. Trade-off if enabled: logs of every triggered PR
-build (including untrusted authors' once they pass `PR_ALLOWED_ASSOCIATIONS`)
-become public and may contain internal hostnames/paths.
+page -- no gist token needed. **gitlab.jlse.anl.gov currently restricts
+visibility to Private**, so this option is unavailable there unless an instance
+admin lifts the restriction; the public-gist path above is the working one.
+Trade-off if enabled: logs of every triggered PR build (including untrusted
+authors' once they pass `PR_ALLOWED_ASSOCIATIONS`) become public and may contain
+internal hostnames/paths.
 
 Variables: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_MAX_TRIGGERS` (default 2 per
 poll), `PR_ALLOWED_ASSOCIATIONS`, `GITLAB_TRIGGER_TOKEN` (default: the job token).
@@ -111,24 +114,25 @@ SYCL check on a PR is the `SYCL CI` commit status posted back by the pipeline.
 
 gitlab.jlse.anl.gov currently restricts project visibility to **Private** (instance
 admin setting), so pipeline pages and artifacts are NOT anonymously accessible and
-the project cannot be made public. The minimum setup therefore uses a link-shareable
-gist + a PR comment — both tokens mintable by any GitHub account (the upstream repo
+the project cannot be made public. The minimum setup therefore uses a PUBLIC gist
++ a PR comment — both tokens mintable by any GitHub account (the upstream repo
 is public), no pyscf maintainer needed:
 
 1. **Masked CI/CD variable `GITHUB_GIST_TOKEN`**: classic `gist` scope or
-   fine-grained Gists:write. Log tails (400 lines / 60 KB per file) go to a secret
-   gist — anyone with the link can read it.
+   fine-grained Gists:write. The **full** logs go to a **public** gist (GitHub
+   splits reads at 1 MB, so larger files are uploaded in `.partNN` chunks) and
+   anyone with the link can read them without a GitHub login.
 2. **Masked CI/CD variable `GITHUB_COMMENT_TOKEN`**: fine-grained Issues:write on
    `pyscf/gpu4pyscf`, or classic `public_repo`. Commenting on a public repo needs
    no upstream write access. `report_pr.py` posts a PR comment with the result and
-   the gist link.
+   the public gist link.
 3. **A CI/CD schedule with `POLL_PRS=true`** (every 5-10 min) so fork PRs get
    pipelines (fork PRs receive no GitHub secrets, so the GitHub-side trigger
    workflow cannot fire for them).
 
 Optional extra: `GITHUB_STATUS_TOKEN` (`repo`-scope / Commit-statuses:write from an
 account with **write** on `pyscf/gpu4pyscf`, i.e. a maintainer) adds the
-`SYCL CI` commit status on the PR head linking to the gist.
+`SYCL CI` commit status on the PR head linking to the public gist.
 
 ## CUDA-style status-only reporting (no comments, no gists)
 
@@ -136,11 +140,11 @@ To report pass/fail exactly like the CUDA CI does — a single check on the PR, 
 extra output — set **only** `GITHUB_STATUS_TOKEN` and leave `GITHUB_GIST_TOKEN` /
 `GITHUB_COMMENT_TOKEN` unset. `report_pr.py` is fully conditional: with only the
 status token it posts just the `SYCL CI` commit status on the PR head SHA
-(`target_url` = the GitLab pipeline URL) and prints everything else only to the
-GitLab job log. No gist is created, no PR comment is posted. Caveats: commit
-statuses require push access on `pyscf/gpu4pyscf` (maintainer token), and on this
-Private-only instance the status link lands on the GitLab sign-in page — the pass/
-fail check itself still shows on the PR. Without a maintainer token, the PR comment
+(`target_url` = the PR's public checks page, not the Private-only GitLab pipeline)
+and prints everything else only to the GitLab job log. No gist is created, no PR
+comment is posted. Caveats: commit statuses require push access on
+`pyscf/gpu4pyscf` (maintainer token), and the Details link then shows the checks
+page rather than the logs. Without a maintainer token, the PR comment
 (`GITHUB_COMMENT_TOKEN`, `public_repo`) is the only no-maintainer reporting path.
 
 ## CI/CD variables to set on the GitLab project (project owner/maintainer)
@@ -151,7 +155,7 @@ from the GitHub accounts noted below.
 
 | Variable | Scope needed | Provided by | Verify with |
 |---|---|---|---|
-| `GITHUB_GIST_TOKEN` | `gist` (classic PAT) or Gists: write (fine-grained) | any GitHub account | `curl -H "Authorization: Bearer $T" https://api.github.com/gists -d '{"public":false,"files":{"t":{"content":"x"}}}'` |
+| `GITHUB_GIST_TOKEN` | `gist` (classic PAT) or Gists: write (fine-grained) | any GitHub account | `curl -H "Authorization: Bearer $T" https://api.github.com/gists -d '{"public":true,"files":{"t":{"content":"x"}}}'` |
 | `GITHUB_STATUS_TOKEN` | commit-status write on `pyscf/gpu4pyscf` (`repo` classic, or fine-grained Commit statuses: write on that repo) | an account with **write** access to `pyscf/gpu4pyscf` — a pyscf maintainer; NOT mintable by fork-only contributors | `curl -H "Authorization: Bearer $T" https://api.github.com/repos/pyscf/gpu4pyscf -q .permissions` → `push: true` |
 | `GITHUB_COMMENT_TOKEN` | `public_repo` (classic) or Issues: write (fine-grained) on the public repo | **any GitHub account** — commenting on a public repo needs no upstream write access. This is the fallback when no maintainer token is available: `report_pr.py` posts a PR comment with the result + log link | `curl -H "Authorization: Bearer $T" -X POST https://api.github.com/repos/pyscf/gpu4pyscf/issues/1/comments -d '{"body":"test"}' (then delete it) |
 | `GITHUB_READ_TOKEN` (optional) | public repo read | any account | raises the poller's anonymous API rate limit |
@@ -163,6 +167,7 @@ OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR), `PR_MAX_TRIGGERS` (default 2), `PR_SKIP_
 (default off: draft PRs are built too, like the CUDA CI), `SYCL_TESTS`,
 `SYCL_TILES`, `SYCL_TILE_OMP`, `SYCL_TILE_TIMEOUT`, `SYCL_ARCHITECTURES`,
 `SYCL_MODULES`, `SYCL_MODULE_PATH`, `SYCL_CI_ENV_FILE`, `CI_ROOT`,
+`SYCL_GIST_MAX_BYTES` (public gist total cap, default 20000000),
 `CI_BUILD_JOBS` (build parallelism; `setup.py` hardcodes `-j 8`, CI overrides it
 with `-j ${CI_BUILD_JOBS:-32}`), `CMAKE_BUILD_ARGS` / `CMAKE_CONFIGURE_ARGS`
 (used verbatim when set).
@@ -180,41 +185,52 @@ build/test jobs that execute untrusted PR code.** So:
 
 - Prefer low-blast-radius tokens as project variables: `GITHUB_GIST_TOKEN` (gist
   scope) and `GITHUB_COMMENT_TOKEN` (`public_repo`) can only write gists/comments
-  — a leaked one cannot touch repo code or statuses. Never put a write-capable
-  token (`GITHUB_STATUS_TOKEN`, `repo` scope) in project variables while untrusted
-  PR pipelines run; if you need the commit status, have a maintainer install a
-  narrowly-scoped **GitHub App** (Commit statuses: write on `pyscf/gpu4pyscf`)
-  instead of a personal PAT, and keep it out of PR-reachable env.
+  — a leaked one cannot touch repo code or statuses. Never put a
+  write-capable token (`GITHUB_STATUS_TOKEN`, `repo` scope) in project variables
+  while untrusted PR pipelines run; if you need the commit status, have a
+  maintainer install a narrowly-scoped **GitHub App** (Commit statuses: write on
+  `pyscf/gpu4pyscf`) instead of a personal PAT, and keep it out of PR-reachable env.
 - The CI scripts always come from the trusted checkout (`ci_sycl.sh` header), never
   from the PR worktree; PR code only runs inside pytest against the published build.
-- Log tails go to an unlisted gist (`public: false`) — anyone with the URL can read
-  it, so keep tokens out of the logs (masked variables are redacted in job logs).
+- Logs go to a **public, indexed gist** (`public: true`), so `report_pr.py` scrubs
+  them first: the values of every `*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*KEY*` CI
+  variable, GitHub/GitLab/AWS token patterns, `Bearer` tokens and URL userinfo are
+  replaced with `[redacted]` before upload. This is best-effort: keep secrets out
+  of the logs in the first place, and do not echo project variables in test code.
+- `ci_sycl.sh` unsets `GITHUB_GIST_TOKEN`, `GITHUB_STATUS_TOKEN`,
+  `GITHUB_COMMENT_TOKEN`, `GITHUB_READ_TOKEN` and `GITLAB_TRIGGER_TOKEN` before it
+  runs any PR code, so the build/test jobs cannot leak them. Only the report job
+  needs them.
 
 ## Reporting behavior
 
 **Log visibility for PR viewers:** gitlab.jlse is Private-only, so GitLab pipeline/job
-links need a login. The public copy is the gist that the `SYCL CI` status's **Details**
-link opens: `00_SUMMARY.md` first -- **where it failed** (job + stage + reason, written by
-`ci_sycl.sh`'s `fail` into `ci-logs/<job>/00_failure.log`), device, per-tile test totals,
-crashes/timeouts, every failing test with **how it failed** (raising location + `E` lines),
-build errors with context, env-solve and import/sanity errors -- then each log. pytest logs keep their **full FAILURES section** (all tracebacks plus
-the short summary); other logs keep their last 400 lines. The status description itself says
-e.g. `SYCL CI failed: 3 failed tests`. Full logs stay in the GitLab job artifacts (2 weeks).
+links need a login and are never used as the check link. The public copy is the
+**public gist** that the `SYCL CI` status's **Details** link opens: `00_SUMMARY.md`
+first -- **where it failed** (job + stage + reason, written by `ci_sycl.sh`'s `fail`
+into `ci-logs/<job>/00_failure.log`), device, per-tile test totals, crashes/timeouts,
+every failing test with **how it failed** (raising location + `E` lines), build errors
+with context, env-solve and import/sanity errors -- then **every log in full** (files
+over 1 MB are split into `.partNN` chunks, because GitHub truncates gist reads at
+1 MB; `99_TRUNCATED.md` appears only if the total exceeds `SYCL_GIST_MAX_BYTES`,
+default 20 MB). The status description itself says e.g.
+`SYCL CI failed: 3 failed tests`. GitLab job artifacts keep a second copy (2 weeks).
 
 One GitHub check per PR head: the poller posts a `pending` `SYCL CI` status when a
 pipeline starts (`poll_prs.py`), and the `report-*` jobs post the final
 success/failure under the same context and `PR_SHA`, so GitHub groups them into a
-single check entry (no separate build/test checks). The `report-*` jobs must not
-use `needs:`: GitLab skips any job whose `needs:` contains a skipped job (even with
-`optional: true`), and that also overrides `when: on_failure`
-(gitlab-org/gitlab#388866). With `needs: [sycl-build, sycl-test]`, a failed build
-skipped `sycl-test`, so `report-failure` never ran and the `pending` status from
-the poller stayed on the PR forever. These jobs rely on the report stage and the
-default artifact download instead.
- The PR comment (marker-based,
-updated in place) additionally lists per-job links (`sycl-build`, `sycl-test`). The
-check name stays generic ("SYCL CI"); the actual GPU device is printed at the top of
-every job log (dpctl / `sycl-ls --verbose`).
+single check entry (no separate build/test checks). The pending Details link points
+at the PR's public checks page; the final one points at the public gist. The
+`report-*` jobs must not use `needs:`: GitLab skips any job whose `needs:` contains
+a skipped job (even with `optional: true`), and that also overrides
+`when: on_failure` (gitlab-org/gitlab#388866). With `needs: [sycl-build,
+sycl-test]`, a failed build skipped `sycl-test`, so `report-failure` never ran and
+the `pending` status from the poller stayed on the PR forever. These jobs rely on
+the report stage and the default artifact download instead.
+ The PR comment (marker-based, updated in place) additionally lists per-job links
+(`sycl-build`, `sycl-test`) and labels them as requiring a JLSE login; the
+public gist is the primary link. The check name stays generic ("SYCL CI"); the
+actual GPU device is printed at the top of every job log (dpctl / `sycl-ls --verbose`).
 
 ## Not tested end to end
 
