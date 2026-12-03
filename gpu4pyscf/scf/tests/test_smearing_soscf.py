@@ -299,7 +299,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        # assert ref_cycles <= test_cycles + 5
+        assert ref_cycles <= test_cycles + 15
 
     def test_smearing_soscf_uhf_fermi_nvt_mixspin(self):
         T = 0.1
@@ -337,7 +337,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        # assert ref_cycles <= test_cycles + 5
+        assert ref_cycles <= test_cycles + 15
 
     def test_smearing_soscf_uhf_gaussian_nvt_mixspin(self):
         T = 0.1

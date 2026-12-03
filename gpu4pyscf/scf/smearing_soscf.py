@@ -505,7 +505,8 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
             # that
             # P @ new_eta = Hdiag^-1 @ (P @ eta - (1^T @ Hdiag^-1 @ P @ eta) / (1^T @ Hdiag^-1 @ 1) * 1)
             # Where the P and P^T are applied in pack and unpack functions
-            eta -= (cp.sum(eta) / cp.sum(inv_shifted_hdiag_f)) * inv_shifted_hdiag_f
+            if eta.size > 0:
+                eta -= (cp.sum(eta) / cp.sum(inv_shifted_hdiag_f)) * inv_shifted_hdiag_f
         return active_rotation_occupation_space.pack(kappa, eta)
 
     return g, h_op, hdiag_op
@@ -761,6 +762,7 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
             # With real Davidson coefficients, N complex rotations span up to 2N
             # real directions. Using N would stop at an incomplete subspace.
             problem_size *= 2
+        assert problem_size > 0
 
         ah_conv_tol = min(norm_gorb**2, mf.ah_conv_tol)
         # increase the AH accuracy when approach convergence
@@ -900,7 +902,7 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
             jkcount += ihop + 1
             log.debug('    tot inner=%d  %d JK  |g|= %4.3g  |u-1|= %4.3g',
                       imic, jkcount, norm_gorb, cp.linalg.norm(dr))
-        h_op = h_diag = None
+        h_op = precond = None
         t3m = log.timer('aug_hess in %d inner iters' % imic, *t3m)
 
 def get_free_energy(mf, e_tot, mo_occ):
