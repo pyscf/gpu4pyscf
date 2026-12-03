@@ -411,31 +411,256 @@ class KnownValues(unittest.TestCase):
 
     def test_smearing_soscf_rhf_fermi_nvt_lowT(self):
         T = 0.0001
-        raise
+        def get_mf():
+            mf = RHF(mol).density_fit(auxbasis = "def2-universal-jkfit")
+            mf = mf.smearing(sigma=T, method='fermi', mu0=None)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 2
 
     def test_smearing_soscf_rhf_fermi_muvt_lowT(self):
         T = 0.0001
-        raise
+        mu = -0.3
+        def get_mf():
+            mf = RKS(mol, xc = "wB97MV").density_fit(auxbasis = "def2-universal-jkfit")
+            mf.grids.atom_grid = (99,590)
+            mf.nlcgrids.atom_grid = (50,194)
+            mf = mf.smearing(sigma=T, method='fermi', mu0=mu)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_nvt_fixspin_lowT(self):
         T = 0.0001
-        raise
+        def get_mf():
+            mf = UHF(mol).density_fit(auxbasis = "def2-universal-jkfit")
+            mf = mf.PCM()
+            mf.eps = 80.0
+            mf = mf.smearing(sigma=T, method='gaussian', mu0=None, fix_spin=True)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 2
 
     def test_smearing_soscf_uhf_gaussian_muvt_fixspin_lowT(self):
         T = 0.0001
-        raise
+        mu = -0.4
+        def get_mf():
+            mf = UHF(mol).density_fit(auxbasis = "def2-universal-jkfit")
+            mf = mf.smearing(sigma=T, method='gaussian', mu0=mu, fix_spin=True)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 2
 
     def test_smearing_soscf_uhf_gaussian_muvt_fixspin_muab_lowT(self):
         T = 0.0001
-        raise
+        mu = (-0.3, -0.2)
+        def get_mf():
+            mf = UHF(mol_u).density_fit(auxbasis = "def2-universal-jkfit")
+            mf = mf.smearing(sigma=T, method='gaussian', mu0=mu, fix_spin=True)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_nvt_mixspin_lowT(self):
         T = 0.0001
-        raise
+        def get_mf():
+            mf = UHF(mol).density_fit(auxbasis = "def2-universal-jkfit")
+            mf = mf.smearing(sigma=T, method='gaussian', mu0=None, fix_spin=False)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 2
 
     def test_smearing_soscf_uhf_gaussian_muvt_mixspin_lowT(self):
         T = 0.0001
-        raise
+        mu = -0.4
+        def get_mf():
+            mf = UHF(mol).density_fit(auxbasis = "def2-universal-jkfit")
+            mf = mf.smearing(sigma=T, method='gaussian', mu0=mu, fix_spin=False)
+            mf.conv_tol = 1e-10
+            return mf
+
+        mf = get_mf()
+        ref_E = mf.kernel()
+        assert mf.converged
+        ref_S = mf.entropy
+        ref_A = mf.e_free
+        ref_occ = mf.mo_occ
+        ref_cycles = mf.cycles
+
+        mf = get_mf()
+        mf = newton(mf)
+        test_E = mf.kernel()
+        assert mf.converged
+
+        assert mf._active_rotation_occupation_space.n_active_f == 0
+
+        mf = mf.undo_newton()
+        test_S = mf.entropy
+        test_A = mf.e_free
+        test_occ = mf.mo_occ
+        test_cycles = mf.cycles
+
+        assert abs(test_A - ref_A) < 1e-10
+        assert abs(test_E - ref_E) < 1e-8
+        assert abs(test_S - ref_S) * T < 1e-8
+        assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
+        assert ref_cycles <= test_cycles + 2
 
 if __name__ == "__main__":
     print("Full Tests for SOSCF with smearing")

@@ -43,6 +43,8 @@ def helmert_matrix(n):
     return H
 
 def get_occupation_sum_constraint_projector(n):
+    if n == 0:
+        return cp.empty((0, 0), dtype=np.float64)
     return helmert_matrix(n)[:, :-1]
 
 def get_active_occupation_index(f, zero_occupation_threshold, another_f = None):
@@ -118,19 +120,16 @@ class ActiveOccupationRotationSpace:
                     occupation_sum_constraint_projector = [None] * 2
                     for s in range(2):
                         n_active_f = int(occupation_idx[s].size)
-                        assert n_active_f > 0
                         occupation_sum_constraint_projector[s] = get_occupation_sum_constraint_projector(n_active_f)
-                        assert occupation_sum_constraint_projector[s].shape == (n_active_f, n_active_f - 1)
+                        assert occupation_sum_constraint_projector[s].shape == (n_active_f, max(n_active_f - 1, 0))
                 else:
                     n_active_f = int(occupation_idx[0].size) + int(occupation_idx[1].size)
-                    assert n_active_f > 0
                     occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
-                    assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
+                    assert occupation_sum_constraint_projector.shape == (n_active_f, max(n_active_f - 1, 0))
             else:
                 n_active_f = int(occupation_idx.size)
-                assert n_active_f > 0
                 occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
-                assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
+                assert occupation_sum_constraint_projector.shape == (n_active_f, max(n_active_f - 1, 0))
         else:
             occupation_sum_constraint_projector = None
         self.occupation_sum_constraint_projector = occupation_sum_constraint_projector
@@ -227,11 +226,11 @@ class ActiveOccupationRotationSpace:
             if self.unrestricted:
                 na, nb = self.n_full_f
                 if self.fix_spin:
-                    return na + nb - 2
+                    return max(na - 1, 0) + max(nb - 1, 0)
                 else:
-                    return na + nb - 1
+                    return max(na + nb - 1, 0)
             else:
-                return self.n_full_f - 1
+                return max(self.n_full_f - 1, 0)
 
     def apply_occupation_sum_constraint(self, f):
         if self.mu0 is not None:
@@ -260,11 +259,13 @@ class ActiveOccupationRotationSpace:
             if self.unrestricted:
                 n_full_f_a, n_full_f_b = self.n_full_f
                 if self.fix_spin:
-                    assert f.shape == (n_full_f_a - 1 + n_full_f_b - 1,)
-                    f = [f[:n_full_f_a - 1], f[n_full_f_a - 1:]]
+                    n_active_f_a = max(n_full_f_a - 1, 0)
+                    n_active_f_b = max(n_full_f_b - 1, 0)
+                    assert f.shape == (n_active_f_a + n_active_f_b,)
+                    f = [f[:n_active_f_a], f[n_active_f_a:]]
                     return self.occupation_sum_constraint_projector[0] @ f[0], self.occupation_sum_constraint_projector[1] @ f[1]
                 else:
-                    assert f.shape == (n_full_f_a + n_full_f_b - 1,)
+                    assert f.shape == (max(n_full_f_a + n_full_f_b - 1, 0),)
                     f = self.occupation_sum_constraint_projector @ f
                     return f[:n_full_f_a], f[n_full_f_a:]
             else:
@@ -627,11 +628,13 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
         if mf.mu0 is None:
             if mf.fix_spin:
                 for s in range(2):
-                    eta[s] -= (cp.sum(eta[s]) / cp.sum(inv_shifted_hdiag_f[s])) * inv_shifted_hdiag_f[s]
+                    if eta[s].size > 0:
+                        eta[s] -= (cp.sum(eta[s]) / cp.sum(inv_shifted_hdiag_f[s])) * inv_shifted_hdiag_f[s]
             else:
-                correction_factor = (cp.sum(eta[0]) + cp.sum(eta[1])) / (cp.sum(inv_shifted_hdiag_f[0]) + cp.sum(inv_shifted_hdiag_f[1]))
-                for s in range(2):
-                    eta[s] -= correction_factor * inv_shifted_hdiag_f[s]
+                if eta[0].size + eta[1].size > 0:
+                    correction_factor = (cp.sum(eta[0]) + cp.sum(eta[1])) / (cp.sum(inv_shifted_hdiag_f[0]) + cp.sum(inv_shifted_hdiag_f[1]))
+                    for s in range(2):
+                        eta[s] -= correction_factor * inv_shifted_hdiag_f[s]
 
         return active_rotation_occupation_space.pack(kappa, eta)
 
@@ -684,7 +687,7 @@ def freeze_outofbound_occupation_direction(mf, mo_occ, dx, accumulated_dx, curre
     if current_active_rotation_occupation_space.unrestricted:
         assert f.ndim == 2 and f.shape[0] == 2
         new_occupation_idx = [None] * 2
-        space_unchanged = False
+        space_unchanged = True
         for s in range(2):
             space_to_keep = ~space_to_freeze[s, current_active_rotation_occupation_space.occupation_idx[s]]
             new_occupation_idx[s] = current_active_rotation_occupation_space.occupation_idx[s][space_to_keep]
@@ -1095,6 +1098,7 @@ class _CIAH_SOSCF_FON(_CIAH_SOSCF):
     _keys = {
         'equal_occupation_threshold',
         'zero_occupation_threshold',
+        'freeze_occupation_step_ratio',
         'max_occupation_step',
         'occupation_fraction_to_boundary',
         *_CIAH_SOSCF._keys,

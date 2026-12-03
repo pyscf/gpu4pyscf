@@ -360,6 +360,7 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
     coords = cupy.ascontiguousarray(coords[rho_nonzero_mask])
     weights = weights[rho_nonzero_mask]
     ngrids = coords.shape[0]
+    assert ngrids > 0
 
     nabla_rho_i = rho_drho[1:4, rho_nonzero_mask]
     gamma_i = batched_vec_norm2(nabla_rho_i.T)
