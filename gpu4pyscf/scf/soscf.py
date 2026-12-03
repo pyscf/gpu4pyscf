@@ -536,6 +536,7 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
             mf.dump_chk(locals())
     log.info('macro X = %d  E=%.15g  |g|= %g  total %d KF %d JK',
              imacro+1, e_tot, norm_gorb, kftot+1, jktot+1)
+    mf.cycles = imacro + 1
 
     if cp.any(mo_occ==0):
         homo = mo_energy[mo_occ>0].max()

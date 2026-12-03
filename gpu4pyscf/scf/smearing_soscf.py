@@ -1080,6 +1080,7 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
     mo_occ = f * occupation_two(mf)
     log.info('macro X = %d  E=%.15g  %s=%.15g  |g_orb|= %g  |g_occ|= %g  total %d KF %d JK',
              imacro+1, e_tot, energy_label, e_free, norm_gorb, norm_gocc, kftot+1, jktot+1)
+    mf.cycles = imacro + 1
 
     return scf_conv, e_tot, mo_energy, mo_coeff, mo_occ
 
