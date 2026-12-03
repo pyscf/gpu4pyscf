@@ -213,14 +213,11 @@ while (shl_pair0 < shl_pair1) {
                         double yjLyi = yjyi + img_coords[jL*3+1];
                         double zjLzi = zjzi + img_coords[jL*3+2];
                         double fac_ij = 0;
-                        if (ish_cell0 >= jsh_cell0 && task_id < num_sub_tasks) {
+                        if (task_id < num_sub_tasks) {
                             double rr_ij = xjLxi * xjLxi + yjLyi * yjLyi + zjLzi * zjLzi;
                             double theta_ij = ai * aj_aij;
                             double Kab = theta_ij * rr_ij;
                             double cicj = PI_FAC * env[ci+ip] * env[cj+jp];
-                            if (ish_cell0 == jsh_cell0) {
-                                cicj *= .5;
-                            }
                             fac_ij = exp(-Kab) * cicj;
                         }
                         double xij = xjLxi * aj_aij + xi;
@@ -391,11 +388,6 @@ while (1) {
         nst_per_block = THREADS / gout_stride;
     }
     __syncthreads();
-    int ish_cell0 = ish;
-    int jsh_cell0 = jsh % envs.nbas;
-    if (ish_cell0 < jsh_cell0) {
-        continue;
-    }
     int gout_id = thread_id / nst_per_block;
     int st_id = thread_id - gout_id * nst_per_block;
 

@@ -29,6 +29,32 @@ from gpu4pyscf.lib.cupy_helper import contract
 from gpu4pyscf.pbc.lib.kpts_helper import conj_images_in_bvk_cell
 
 
+def test_scale_diagonal_layouts():
+    ao_loc = np.array([0, 1, 4, 6])
+    for shell_ids in (None, np.array([0, 1, 0])):
+        labels = np.arange(3) if shell_ids is None else shell_ids
+        for naux in (None, 5):
+            shape = (2, 3, 6, 6) if naux is None else (2, 3, 6, 6, naux)
+            for dtype in (np.float64, np.complex128):
+                a = np.arange(np.prod(shape), dtype=np.float64).reshape(shape) + 1
+                if dtype == np.complex128:
+                    a = a + 1j * (a + 2)
+                ref = a.copy()
+                for i in range(3):
+                    for j in range(3):
+                        if labels[i] == labels[j]:
+                            ij = (slice(ao_loc[i], ao_loc[i+1]),
+                                  slice(ao_loc[j], ao_loc[j+1]))
+                            index = (Ellipsis,) + ij
+                            if naux is not None:
+                                index += (slice(None),)
+                            ref[index] *= .5
+                out = cp.asarray(a)
+                int3c2e._scale_diagonal(
+                    out, ao_loc, shell_ids, aux_axis=None if naux is None else -1)
+                np.testing.assert_array_equal(out.get(), ref)
+
+
 def test_int3c2e_gamma_point():
     cell = pyscf.M(
         atom='''C1   1.3    .2       .3
@@ -290,11 +316,22 @@ C    D
     dm = np.random.rand(nao, nao) - .5
     dm = cp.asarray(dm.dot(dm.T))
     opt = int3c2e.SRInt3c2eOpt(cell, auxcell, omega).build()
-    jaux = opt.contract_dm(opt.cell.apply_C_mat_CT(dm))
+    dm_cart = opt.cell.apply_C_mat_CT(dm)
+    dm_cart_ref = dm_cart.copy()
+    jaux = opt.contract_dm(dm_cart)
 
     j3c = sr_aux_e2(cell, auxcell, omega)
     ref = cp.einsum('pqr,qp->r', j3c, dm)
     assert abs(jaux - ref).max() < 1e-9
+    assert abs(opt.contract_dm(dm_cart, hermi=1) - ref).max() < 1e-9
+    cp.testing.assert_array_equal(dm_cart, dm_cart_ref)
+    generated = int3c2e.SRInt3c2eOpt(
+        opt.cell, opt.auxcell, omega, pair_symmetry_level='sorted_shell').build()
+    assert opt.pair_symmetry_level == 'recontracted_shell'
+    assert sum(map(len, generated.bas_ij_cache.values())) < sum(map(len, opt.bas_ij_cache.values()))
+    with np.testing.assert_raises(AssertionError):
+        generated.contract_dm(dm_cart, hermi=1)
+    assert ft_ao.FTOpt.from_intopt(generated).pair_symmetry_level == 'sorted_shell'
 
     np.random.seed(9)
     auxvec = cp.asarray(np.random.rand(auxcell.nao))
@@ -302,6 +339,8 @@ C    D
     ref = cp.einsum('pqr,r->pq', j3c, auxvec)
     assert vj.shape == ref.shape
     assert abs(vj - ref).max() < 1e-10
+    with np.testing.assert_raises(AssertionError):
+        generated.contract_auxvec(generated.auxcell.apply_C_dot(auxvec))
 
     vj_batch = opt.contract_auxvec(opt.auxcell.apply_C_dot(auxvec), np.zeros((1, 3)))
     vj_single = opt.contract_auxvec(opt.auxcell.apply_C_dot(auxvec), np.zeros(3))

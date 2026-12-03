@@ -30,7 +30,7 @@ extern "C" {
 /* Map parent-labelled primitive pairs to contracted (i, image, j) addresses.
  * Each selected parent-shell block is complete, including the full primitive
  * square within a parent shell. Keep its contracted AO triangle for every
- * image, with half AO diagonals for additive momentum symmetry completion.
+ * image.
  */
 static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                                    int *orig_ao_pair_id, int *output_lut,
@@ -88,9 +88,10 @@ static int pair_recontraction_info(int *inp_idx, int *out_idx, double *coef,
                         for (int jc = 0; jc < jctr; ++jc) {
                             int j = j0 + jc * dj + n;
                             if (orig_ish == orig_jsh && i < j) continue;
-                            double weight = i == j ? .5 : 1.;
-                            double cc = weight * wi * wj * ci[ic*iprim+ip] * cj[jc*jprim+jp];
+                            double cc = wi * wj * ci[ic*iprim+ip] * cj[jc*jprim+jp];
                             if (cc == 0) continue;
+                            // *.5 for AO diagonals due to transpose_sum in unpacker
+                            if (i == j) cc *= .5;
                             int ij = (i * ncells + jL) * nao + j;
                             if (output_lut[ij] == NOT_INITIALIZED) {
                                 orig_ao_pair_id[cderi_npairs] = ij;

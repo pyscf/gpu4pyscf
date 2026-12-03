@@ -170,14 +170,7 @@ while (1) {
             int bvk_nbas = envs.nbas * ncells;
             int ish = bas_ij / bvk_nbas;
             int jsh = bas_ij - bvk_nbas * ish;
-            int ish_cell0 = ish;
-            int jsh_cell0 = jsh % envs.nbas;
             double fac = PI_FAC;
-            if (ish_cell0 == jsh_cell0) {
-                fac *= .5;
-            } else if (ish_cell0 < jsh_cell0) {
-                fac = 0;
-            }
             int k_cell_id = (ksh - bvk_nbas) / nauxbas;
             int ksh_cell0 = ksh - k_cell_id * nauxbas;
             int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];

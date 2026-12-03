@@ -451,6 +451,7 @@ def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
             cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(
                 separate_dd=True, contraction_group_size=contraction_group_size)
 
+    assert int3c2e_opt.pair_symmetry_level == 'recontracted_shell'
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega
@@ -665,6 +666,7 @@ def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
             cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(
                 separate_dd=True, contraction_group_size=contraction_group_size)
 
+    assert int3c2e_opt.pair_symmetry_level == 'recontracted_shell'
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega

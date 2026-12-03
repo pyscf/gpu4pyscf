@@ -39,7 +39,7 @@ void ft_aopair_deriv_kernel(double *grad, double *sigma,
                             double *dm, double2 *dm_vG, double *Gv,
                             PBCIntEnvVars envs, int nGv, int shm_size,
                             int *bas_ij_idx, int *bas_ij_img_idx,
-                            int *shl_pair_offsets, int permutation_symmetry)
+                            int *shl_pair_offsets)
 {
     setup_context();
     DYNAMIC_SHARED_PTR(double, shared_memory);
@@ -182,9 +182,6 @@ void ft_aopair_deriv_kernel(double *grad, double *sigma,
             if (gout_id == 0) {
                 double theta_ij = ai * aj_aij;
                 double fac = OVERLAP_FAC * env[ci+ip] * env[cj+jp] / (aij * sqrt(aij));
-                if (permutation_symmetry && ish_cell0 == jsh_cell0) {
-                    fac *= .5;
-                }
                 if (Gv_id >= nGv) {
                     fac = 0;
                 }
@@ -638,7 +635,7 @@ int PBC_ft_aopair_ej_deriv(double *out, double *sigma, double *dm,
                          double2 *vG, double *GvT, PBCIntEnvVars *envs,
                          int nbatches_shl_pair, int ngrids, int shm_size,
                          int *bas_ij_idx, int *bas_ij_img_idx, int *shl_pair_offsets,
-                         int permutation_symmetry, cudaStream_t stream)
+                         cudaStream_t stream)
 {
     if (nbatches_shl_pair == 0 || ngrids == 0) {
         return 0;
@@ -649,7 +646,7 @@ int PBC_ft_aopair_ej_deriv(double *out, double *sigma, double *dm,
     auto blocks = make_grid(nbatches_shl_pair, Gv_batches);
     LAUNCH_KERNEL( ft_aopair_deriv_kernel, blocks, threads, shm_size, stream,
             out, sigma, dm, vG, GvT, *envs, ngrids, shm_size,
-            bas_ij_idx, bas_ij_img_idx, shl_pair_offsets, permutation_symmetry);
+            bas_ij_idx, bas_ij_img_idx, shl_pair_offsets);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in ft_aopair_ej_deriv: %s\n", cudaGetErrorString(err));
@@ -662,7 +659,7 @@ int PBC_ft_aopair_ek_deriv(double *out, double *sigma,
                          double2 *dm_vG, double *GvT, PBCIntEnvVars *envs,
                          int nbatches_shl_pair, int ngrids, int shm_size,
                          int *bas_ij_idx, int *bas_ij_img_idx, int *shl_pair_offsets,
-                         int permutation_symmetry, cudaStream_t stream)
+                         cudaStream_t stream)
 {
     if (nbatches_shl_pair == 0 || ngrids == 0) {
         return 0;
@@ -673,7 +670,7 @@ int PBC_ft_aopair_ek_deriv(double *out, double *sigma,
     auto blocks = make_grid(nbatches_shl_pair, Gv_batches);
     LAUNCH_KERNEL( ft_aopair_deriv_kernel, blocks, threads, shm_size, stream,
             out, sigma, nullptr, dm_vG, GvT, *envs, ngrids, shm_size,
-            bas_ij_idx, bas_ij_img_idx, shl_pair_offsets, permutation_symmetry);
+            bas_ij_idx, bas_ij_img_idx, shl_pair_offsets);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in ft_aopair_ek_deriv: %s\n", cudaGetErrorString(err));

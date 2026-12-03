@@ -27,7 +27,7 @@ from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
-    contract, asarray, transpose_sum, ndarray, empty_aligned, hermi_triu,
+    contract, asarray, transpose_sum, ndarray, empty_aligned,
     get_avail_mem)
 from gpu4pyscf.lib.utils import nearest_power2
 from gpu4pyscf.gto.mole import (
@@ -225,7 +225,25 @@ def fill_triu_bvk(a, nao, bvkmesh, pair_address=None, conj_mapping=None, bvk_axi
     return a
 
 class SRInt3c2eOpt:
-    def __init__(self, cell, auxcell, omega, bvkmesh=None):
+    """Short-range three-center pairs with shell-level permutation symmetry.
+
+    pair_symmetry_level selects the triangle and its diagonal blocks:
+
+    * 'recontracted_shell' select triangle pairs based on rows of recontract_bas.
+      Equal rows in recontract_bas retain all pairs of their generated shells.
+      Prefer this level for integral tensor evaluation, such as CDERI and
+      recontracted AFT/RSJK integral tensors.
+    * 'sorted_shell' selects ish >= jsh in the sorted _bas array. Diagonal
+      blocks contain AO pairs within the same generated shell. This evaluates
+      fewer pairs and suits direct derivative contractions.
+
+    Set pair_symmetry_level before building; changing it requires
+    rebuilding intermediate attributes.
+    """
+    def __init__(self, cell, auxcell, omega, bvkmesh=None, *, pair_symmetry_level='recontracted_shell'):
+        if pair_symmetry_level not in ('recontracted_shell', 'sorted_shell'):
+            raise ValueError(f'Unknown pair symmetry level: {pair_symmetry_level}')
+        self.pair_symmetry_level = pair_symmetry_level
         self.omega = abs(omega)
         self.cell = cell
         self.auxcell = auxcell
@@ -296,7 +314,7 @@ class SRInt3c2eOpt:
         Ls = Ls[cp.linalg.norm(Ls-.5, axis=1).argsort()]
         nimgs = len(Ls)
         logger.debug(cell, 'int3c2e_kernel omega = %g, rcut = %g, nimgs = %d',
-                     omega, rcut, nimgs)
+                     omega, self.rcut, nimgs)
 
         _atm, _bas, _env = conc_env(
             bvkcell._atm, bvkcell._bas, _scale_sp_ctr_coeff(bvkcell),
@@ -321,7 +339,8 @@ class SRInt3c2eOpt:
 
         nbas = cell.nbas
         img_counts = cp.zeros((nbas*bvk_ncells*nbas), dtype=np.uint32)
-        parent_shell = cp.asarray(_assign_parent_shell(cell))
+        recontract_symmetry = self.pair_symmetry_level == 'recontracted_shell'
+        parent_shell = cp.asarray(cell.shell_to_recontract_bas) if recontract_symmetry else None
         contraction_group = cp.asarray(np.repeat(
             cell.contraction_group_ids, cell.l_ctr_counts), dtype=np.int32)
         symmetric = 1
@@ -332,7 +351,7 @@ class SRInt3c2eOpt:
             ctypes.cast(self.diffuse_exps.data.ptr, ctypes.c_void_p),
             ctypes.cast(log_c.data.ptr, ctypes.c_void_p),
             ctypes.c_float(log_cutoff), ctypes.c_int(symmetric),
-            ctypes.c_void_p(parent_shell.data.ptr),
+            ctypes.c_void_p(parent_shell.data.ptr if recontract_symmetry else 0),
             ctypes.c_void_p(contraction_group.data.ptr),
             ctypes.c_void_p(stream.ptr))
 
@@ -380,15 +399,12 @@ class SRInt3c2eOpt:
         groups = len(group_ids)
         l_ctr_offsets = _counts_to_offsets(cell.l_ctr_counts)
         img = cp.arange(bvk_ncells, dtype=np.uint32) * nbas
-        # Group order ensures li >= lj.
-        # Here i and j index shell patterns, not contraction groups.
-        # Loops for groups cannot use i>=j to generate ij_tasks.
-        # For example, one parent's compact and diffuse shells may occupy
-        # patterns 0 and 1 in the same contraction group. Its full primitive
-        # square needs (0,0), (0,1), (1,0), and (1,1).
-        # Comparing group_ids[i]>=group_ids[j] retains all four.
-        ij_tasks = [(i, j) for i in range(groups) for j in range(groups)
-                    if group_ids[i] >= group_ids[j]]
+        # Parent diagonals may span multiple contraction patterns.
+        if recontract_symmetry:
+            ij_tasks = [(i, j) for i in range(groups) for j in range(groups)
+                        if group_ids[i] >= group_ids[j]]
+        else:
+            ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
         for i, j in ij_tasks:
             ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
             jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
@@ -641,6 +657,7 @@ class SRInt3c2eOpt:
     pair_and_diag_indices = FTOpt.pair_and_diag_indices
 
     def contract_dm(self, dm, kpts=None, hermi=0, sort_output=True):
+        assert self.pair_symmetry_level == 'recontracted_shell'
         input_kpts = kpts
         kpts, _ = _normalize_kpts(self.cell, kpts)
         assert dm.shape[1] == self.cell.nao
@@ -660,6 +677,8 @@ class SRInt3c2eOpt:
             dm *= 1./len(kpts)
         assert dm.dtype == np.float64
         assert dm.flags.c_contiguous
+        dm = _scale_diagonal(
+            dm.copy(), self.cell.p_ao_loc, self.cell.shell_to_recontract_bas)
 
         cell = self.cell
         auxcell = self.auxcell
@@ -729,6 +748,7 @@ class SRInt3c2eOpt:
         kpts follows the PySCF kpts convention; see
         gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
         """
+        assert self.pair_symmetry_level == 'recontracted_shell'
         kpts, is_single_kpt = _normalize_kpts(self.cell, kpts)
         is_gamma_point = kpts.is_gamma_only()
         assert auxvec.dtype == np.float64
@@ -806,7 +826,8 @@ class SRInt3c2eOpt:
             expLkz = expLk.view(np.float64).reshape(bvk_ncells,nkpts,2)
             vj = contract('Lkz,pLq->kpqz', expLkz, vj)
             vj = vj.view(np.complex128)[:,:,:,0]
-        vj = hermi_triu(vj)
+        _scale_diagonal(vj, cell.p_ao_loc, cell.shell_to_recontract_bas)
+        vj = transpose_sum(vj)
         if sort_output:
             vj = cell.apply_CT_mat_C(vj)
         return vj[0] if is_single_kpt else vj
@@ -928,13 +949,38 @@ def _counts_to_offsets(counts):
     out[0] = 0
     return out
 
-def _assign_parent_shell(cell):
-    """Parent contracted-shell index of each sorted generated shell."""
-    nprims = cp.asnumpy(cell.recontract_bas)[:,NPRIM_OF]
-    indices = np.empty(cell.nbas, dtype=np.int32)
-    indices[cp.asnumpy(cell.recontraction_idx)] = np.repeat(
-        np.arange(len(nprims), dtype=np.int32), nprims)
-    return indices
+def _scale_diagonal(a, ao_loc, shell_ids=None, *, aux_axis=None):
+    """Half-weight shell-diagonal blocks in place.
+
+    aux_axis=None selects [*, nao, nao]; aux_axis=-1 selects
+    [*, nao, nao, naux]. The array must be contiguous.
+    """
+    assert aux_axis in (None, -1)
+    assert a.dtype in (np.float64, np.complex128)
+    assert a.flags.c_contiguous
+    if a.size == 0:
+        return a
+    if shell_ids is None:
+        shell_ids = np.arange(len(ao_loc) - 1)
+    ids = cp.asarray(np.repeat(shell_ids, np.diff(ao_loc)), dtype=np.int32)
+    nao = a.shape[-1] if aux_axis is None else a.shape[-2]
+    naux = 1 if aux_axis is None else a.shape[-1]
+    if aux_axis == -1 or a.dtype == np.complex128:
+        # Complex values occupy two doubles on the last axis.
+        err = libpbc.scale_tensor_diagonal(
+            ctypes.c_void_p(a.data.ptr), ctypes.c_void_p(ids.data.ptr),
+            ctypes.c_int(nao), ctypes.c_int(naux * (a.dtype.itemsize // 8)),
+            ctypes.c_size_t(a.size // (nao**2 * naux)),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    else:
+        err = libpbc.scale_matrix_diagonal(
+            ctypes.c_void_p(a.data.ptr), ctypes.c_void_p(ids.data.ptr),
+            ctypes.c_int(nao), ctypes.c_size_t(a.size),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err != 0:
+        raise RuntimeError('Shell-diagonal scaling failed')
+    return a
+
 
 def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
     """Build per-output gather metadata and contracted addresses in cache order.
@@ -972,7 +1018,7 @@ def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
 
     nprims = recontract_bas[:,NPRIM_OF]
     prim_offsets = _counts_to_offsets(nprims)
-    recon_shell_idx = _assign_parent_shell(cell)
+    recon_shell_idx = cell.shell_to_recontract_bas
     prim_id_within_shell = np.empty(cell.nbas, dtype=np.int32)
     prim_id_within_shell[recontraction_idx] = (
         np.arange(cell.nbas) - np.repeat(prim_offsets[:-1], nprims))

@@ -35,7 +35,7 @@ from pyscf.pbc.lib.kpts_helper import is_zero, conj_mapping as get_conj_mapping
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, fft_matrix
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
-    load_library, contract, get_avail_mem, asarray, ndarray, hermi_triu)
+    load_library, contract, get_avail_mem, asarray, ndarray, transpose_sum)
 from gpu4pyscf.df.int3c2e_bdiv import get_ao_pair_loc, contraction_group_pair_offsets
 from gpu4pyscf.scf.jk import (
     _nearest_power2, _scale_sp_ctr_coeff, SHM_SIZE)
@@ -168,7 +168,25 @@ def gen_ft_kernel(cell, kpts=None, verbose=None):
 
 # TODO: merge with pbc.gto.int1e._Int1eOpt
 class FTOpt:
-    def __init__(self, cell, bvkmesh=None):
+    """Fourier pair lists with symmetry defined at either shell level.
+
+    pair_symmetry_level selects the triangle and its diagonal blocks:
+
+    * 'recontracted_shell' select triangle pairs based on rows of recontract_bas.
+      Equal rows in recontract_bas retain all pairs of their generated shells.
+      Prefer this level for integral tensor evaluation, such as CDERI and
+      recontracted AFT/RSJK integral tensors.
+    * 'sorted_shell' selects ish >= jsh in the sorted _bas array. Diagonal
+      blocks contain AO pairs within the same generated shell. This evaluates
+      fewer pairs and suits direct derivative contractions.
+
+    Set pair_symmetry_level before building; changing it requires
+    rebuilding intermediate attributes.
+    """
+    def __init__(self, cell, bvkmesh=None, *, pair_symmetry_level='recontracted_shell'):
+        if pair_symmetry_level not in ('recontracted_shell', 'sorted_shell'):
+            raise ValueError(f'Unknown pair symmetry level: {pair_symmetry_level}')
+        self.pair_symmetry_level = pair_symmetry_level
         self.cell = cell
         if bvkmesh is None:
             bvkmesh = np.ones(3, dtype=int)
@@ -178,7 +196,7 @@ class FTOpt:
         self._aft_envs = None
         self.bvkcell = None
         self.bvkmesh_Ls = None
-        # permutation_symmetry=True: evaluates only one triangular half of ao-pairs
+        # permutation_symmetry=True: evaluates only one triangle of ao-pairs
         self.permutation_symmetry = True
         self.bas_ij_cache = None
         self.img_idx = None
@@ -188,7 +206,7 @@ class FTOpt:
     def from_intopt(cls, opt):
         from gpu4pyscf.pbc.df.int3c2e import SRInt3c2eOpt
         assert isinstance(opt, SRInt3c2eOpt)
-        ft_opt = FTOpt(opt.cell, opt.bvkmesh)
+        ft_opt = FTOpt(opt.cell, opt.bvkmesh, pair_symmetry_level=opt.pair_symmetry_level)
         ft_opt.rcut = opt.rcut
         ft_opt._aft_envs = opt.rys_envs
         ft_opt.bvkcell = opt.bvkcell
@@ -234,6 +252,11 @@ class FTOpt:
         log_cutoff = math.log(cutoff)
 
         nbas = cell.nbas
+        recontract_symmetry = self.pair_symmetry_level == 'recontracted_shell'
+        parent_shell = cp.asarray(cell.shell_to_recontract_bas) if recontract_symmetry else None
+        group_ids = cell.contraction_group_ids
+        contraction_group = cp.asarray(np.repeat(group_ids, cell.l_ctr_counts),
+                                       dtype=np.int32)
         img_counts = cp.zeros((nbas*bvk_ncells*nbas), dtype=np.uint32)
         stream = cp.cuda.get_current_stream()
         libpbc.bvk_ovlp_img_counts(
@@ -243,15 +266,18 @@ class FTOpt:
             ctypes.cast(log_c.data.ptr, ctypes.c_void_p),
             ctypes.c_float(log_cutoff),
             ctypes.c_int(int(self.permutation_symmetry)),
-            ctypes.c_void_p(),
-            ctypes.c_void_p(),
+            ctypes.c_void_p(parent_shell.data.ptr if recontract_symmetry else 0),
+            ctypes.c_void_p(contraction_group.data.ptr),
             ctypes.c_void_p(stream.ptr))
 
         mask = img_counts.reshape(nbas, bvk_ncells, nbas) > 0
         self.bas_ij_cache = bas_ij_cache = {}
         groups = len(cell.uniq_l_ctr)
         l_ctr_offsets = np.append(0, np.cumsum(cell.l_ctr_counts))
-        if self.permutation_symmetry:
+        if self.permutation_symmetry and recontract_symmetry:
+            ij_tasks = [(i, j) for i in range(groups) for j in range(groups)
+                        if group_ids[i] >= group_ids[j]]
+        elif self.permutation_symmetry:
             ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
         else:
             ij_tasks = [(i, j) for i in range(groups) for j in range(groups)]
@@ -328,6 +354,21 @@ class FTOpt:
         return cutoff
 
     def pair_and_diag_indices(self, cart=None, original_ao_order=True):
+        """Return pair addresses and diagonal-block indices in the **sorted_bas**.
+
+        pair_addresses indexes a flattened [nao, bvk_ncells, nao] array,
+        where nao counts sorted_bas AOs in one cell. With original_ao_order=False,
+        the AOs follow the sorted shells in cell._bas. True undoes the shell
+        sorting; it does not recontract the AOs. cart selects Cartesian or
+        spherical AOs and defaults to the original cell's setting.
+
+        diag_idx contains positions in pair_addresses, so
+        pair_addresses[diag_idx] gives the addresses of diagonal-block entries.
+        These include off-diagonal AO entries within a shell block.
+        With pair_symmetry_level='sorted_shell', both AOs belong to the same
+        generated shell. With 'recontracted_shell', their generated shells belong
+        to the same recontracted shell.
+        """
         if self.bvkmesh_Ls is None:
             self.build()
         cell = self.cell
@@ -352,27 +393,27 @@ class FTOpt:
         else:
             nf = uniq_l * 2 + 1
         carts = [cp.arange(n) for n in nf]
-        # diag stores the indices for cderi_row that corresponds to
-        # the diagonal blocks. Note this index array can contain some of the
-        # off-diagonal elements which happen to be the off-diagonal elements
-        # while within the diagonal blocks.
+        # Include every AO pair within each selected shell-diagonal block.
         offset = 0
         diag = []
         ao_pair_addresses = []
+        if self.pair_symmetry_level == 'recontracted_shell':
+            shell_ids = cp.asarray(cell.shell_to_recontract_bas)
+        else:
+            shell_ids = cp.arange(nbas, dtype=np.int32)
         for (i, j), bas_ij in self.bas_ij_cache.items():
             ish, jsh = divmod(bas_ij, bvk_ncells*nbas)
+            same_shell = shell_ids[ish] == shell_ids[jsh % nbas]
             if original_ao_order:
                 ish = sorted_idx[ish]
                 jsh = sorted_idx[jsh]
             iaddr = ao_loc[ish,None] + carts[i]
             jaddr = ao_loc[jsh,None] + carts[j]
             ao_pair_addresses.append((iaddr[:,None,:] * nao + jaddr[:,:,None]).ravel())
-            if i == j: # the diagonal blocks
-                jsh_cell0 = jsh % nbas
-                nfi = nf[i]
-                idx = cp.where(ish == jsh_cell0)[0]
-                addr = offset + idx[:,None] * (nfi*nfi) + cp.arange(nfi*nfi)
-                diag.append(addr.ravel())
+            nfij = nf[i] * nf[j]
+            idx = cp.where(same_shell)[0]
+            addr = offset + idx[:,None] * nfij + cp.arange(nfij)
+            diag.append(addr.ravel())
             offset += len(bas_ij) * nf[i] * nf[j]
         ao_pair_addresses = cp.hstack(ao_pair_addresses, dtype=np.int32)
         diag = cp.hstack(diag, dtype=np.int32)
@@ -496,13 +537,12 @@ class FTOpt:
         transform_ao=True contracts and transforms Cartesian AOs to the
         original AO basis after the image and symmetry operations.
         '''
-        from gpu4pyscf.pbc.df.int3c2e import fill_triu_bvk
         eval_ft = self.ft_evaluator(compressing=False)[0]
         kpts_cached = kpts
 
-        pair_address = self.pair_and_diag_indices(
-            cart=True, original_ao_order=False)[0]
-        pair_address = cp.asarray(pair_address, dtype=np.int32)
+        pair_address, diag_idx = self.pair_and_diag_indices(
+            cart=True, original_ao_order=False)
+        diag_address = pair_address[diag_idx]
         bvk_ncells = len(self.bvkmesh_Ls)
         if bvk_ncells == 1:
             image_conj_mapping = cp.zeros(1, dtype=np.int32)
@@ -523,13 +563,6 @@ class FTOpt:
             conj_mapping = cp.asarray(conj_mapping, dtype=np.int32)
 
         nao = cell.nao_nr(cart=True)
-        # tril_idx in the reference cell associated to the pair_address.
-        # Note indices within this array does not guarantee i>=j. It only indicates
-        # the unique pairs for each unit cell.
-        mask = cp.zeros(nao*bvk_ncells*nao, dtype=bool)
-        mask[pair_address] = True
-        mask = cp.any(mask.reshape(nao, bvk_ncells, nao), axis=1)
-        tril_idx = cp.asarray(cp.where(mask.ravel())[0], dtype=np.int32)
 
         def ft_kernel(Gv, q=None, kpts=None, kj_idx=None, out=None, buf=None):
             '''
@@ -567,24 +600,19 @@ class FTOpt:
             out = eval_ft(Gv, out=out_buf[0])
 
             nGv = len(Gv)
+            if self.permutation_symmetry:
+                out.reshape(-1, nGv)[diag_address] *= .5
             symmetric_for_bvk_orbitals = self.permutation_symmetry and ki_kj_identical
             if symmetric_for_bvk_orbitals:
                 logger.debug1(cell, 'symmetrize ft_aopair')
-                fill_triu_bvk(out.view(np.float64), nao, self.bvkmesh,
-                              pair_address, image_conj_mapping, bvk_axis=1)
+                _symmetrize_ft(out, image_conj_mapping, bvk_axis=1)
 
             if kpts_is_gamma_point:
                 if bvk_ncells != 1:
                     tmp = ndarray((nao,nao,nGv), dtype=out.dtype, buffer=out_buf[1])
                     out = out.sum(axis=1, out=tmp)[:,None]
                 if self.permutation_symmetry and not ki_kj_identical:
-                    libpbc.fill_indexed_triu(
-                        ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                        ctypes.cast(tril_idx.data.ptr, ctypes.c_void_p),
-                        ctypes.cast(conj_mapping.data.ptr, ctypes.c_void_p),
-                        ctypes.c_int(len(tril_idx)), ctypes.c_int(1),
-                        ctypes.c_int(nao), ctypes.c_int(nGv*2),
-                        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    _symmetrize_ft(out, conj_mapping)
                 out = out.transpose(1,0,2,3)
             else:
                 logger.debug1(cell, 'transform BvK-cell to k-points')
@@ -611,13 +639,7 @@ class FTOpt:
                     # which is stored in `conj_mapping_ki`.
                     conj_mapping_ki = cp.empty(nkpts, dtype=np.int32)
                     conj_mapping_ki[kj_idx] = conj_mapping
-                    libpbc.fill_indexed_triu(
-                        ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                        ctypes.cast(tril_idx.data.ptr, ctypes.c_void_p),
-                        ctypes.cast(conj_mapping_ki.data.ptr, ctypes.c_void_p),
-                        ctypes.c_int(len(tril_idx)), ctypes.c_int(nkpts),
-                        ctypes.c_int(nao), ctypes.c_int(nGv*2),
-                        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    _symmetrize_ft(out, conj_mapping_ki)
             if transform_ao:
                 out = cell.apply_CT_dot(out, axis=1)
                 out = cell.apply_CT_dot(out, axis=2, out=output_buffer)
@@ -636,8 +658,9 @@ class FTOpt:
         pair_addresses, diag_idx = self.pair_and_diag_indices(
             cart=True, original_ao_order=False)
         dm_tril = dm.ravel()[pair_addresses]
-        dm_tril[diag_idx] *= .5
-        dm_tril *= 2
+        if self.permutation_symmetry:
+            dm_tril[diag_idx] *= .5
+            dm_tril *= 2
 
         ngrids = len(Gv)
         mem_avail = cp.cuda.runtime.memGetInfo()[0]
@@ -660,7 +683,6 @@ class FTOpt:
         kpts follows the PySCF kpts convention; see
         gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
         '''
-        from gpu4pyscf.pbc.df.int3c2e import fill_triu_bvk
         kpts, is_single_kpt = _normalize_kpts(self.cell, kpts)
         is_gamma_point = kpts.is_gamma_only()
         kpts = kpts.kpts
@@ -702,6 +724,10 @@ class FTOpt:
         if err != 0:
             raise RuntimeError('contract_ft_pdotp kernel failed')
 
+        if self.permutation_symmetry:
+            pair_addresses, diag_idx = self.pair_and_diag_indices(
+                cart=True, original_ao_order=False)
+            vj.reshape(-1)[pair_addresses[diag_idx]] *= .5
         if is_gamma_point:
             if bvk_ncells != 1:
                 vj = vj.sum(axis=1)[None]
@@ -713,7 +739,8 @@ class FTOpt:
             expLkz = expLk.view(np.float64).reshape(bvk_ncells,nkpts,2)
             vj = contract('Lkz,pLq->kpqz', expLkz, vj)
             vj = vj.view(np.complex128)[:,:,:,0]
-        vj = hermi_triu(vj)
+        if self.permutation_symmetry:
+            vj = transpose_sum(vj)
         if sort_output:
             vj = cell.apply_CT_mat_C(vj)
         if is_single_kpt:
@@ -748,3 +775,19 @@ def ft_ao_scheme(shm_size=SHM_SIZE, gout_width=GOUT_WIDTH, deriv=None,
     if cache_cart_idx:
         shm_size += (nfi + nfj) * 3 * 4
     return nsp_per_block, gout_stride, shm_size
+
+
+def _symmetrize_ft(out, mapping, bvk_axis=0):
+    """Add exchanged AO and image/momentum entries in place."""
+    if bvk_axis == 1:
+        nao, nkpts, _, nGv = out.shape
+        kern = libpbc.symmetrize_ft_bvk
+    else:
+        nkpts, nao, _, nGv = out.shape
+        kern = libpbc.symmetrize_cderi
+    err = kern(
+        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(mapping.data.ptr),
+        ctypes.c_int(nkpts), ctypes.c_int(nao), ctypes.c_int(nGv*2),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err != 0:
+        raise RuntimeError('FT symmetry completion failed')

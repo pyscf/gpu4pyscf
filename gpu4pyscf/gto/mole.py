@@ -714,6 +714,11 @@ class SortedGTO:
         self.recontraction_idx = inv_sorted
 
         # Maps each sorted generated shell to its row in recontract_bas.
+        # Note, the row in recontract_bas is not necessarily the shell in
+        # original mol/cell.
+        # When decontract=True, each row represents one original mol/cell shell.
+        # When decontract=False, each row represents one contraction, so an
+        # original shell can span multiple rows.
         self.shell_to_recontract_bas = np.empty(self.nbas, dtype=np.int32)
         self.shell_to_recontract_bas[inv_sorted] = np.repeat(
             np.arange(len(self.recontract_bas), dtype=np.int32),
