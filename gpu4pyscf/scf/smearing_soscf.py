@@ -80,80 +80,224 @@ def get_active_rotation_index(f, equal_occupation_threshold):
     return idx_is, idx_js
 
 class ActiveOccupationRotationSpace:
-    def __init__(self, nmo, rotation_idx_is, rotation_idx_js, occupation_idx, mu0):
+    def __init__(self, nmo, unrestricted, rotation_idx_is, rotation_idx_js, occupation_idx, mu0, fix_spin):
         assert isinstance(nmo, int)
         self.nmo = nmo
-        assert isinstance(rotation_idx_is, cp.ndarray) and rotation_idx_is.dtype == np.int64
-        assert isinstance(rotation_idx_js, cp.ndarray) and rotation_idx_js.dtype == np.int64
-        assert rotation_idx_is.ndim == 1 and rotation_idx_js.ndim == 1
-        assert rotation_idx_is.shape == rotation_idx_js.shape
+        self.unrestricted = unrestricted
+        self.mu0 = mu0
+        self.fix_spin = fix_spin
+
+        if unrestricted:
+            assert len(rotation_idx_is) == 2 and len(rotation_idx_js) == 2
+            for s in range(2):
+                assert isinstance(rotation_idx_is[s], cp.ndarray) and rotation_idx_is[s].dtype == np.int64
+                assert isinstance(rotation_idx_js[s], cp.ndarray) and rotation_idx_js[s].dtype == np.int64
+                assert rotation_idx_is[s].ndim == 1 and rotation_idx_js[s].ndim == 1
+                assert rotation_idx_is[s].shape == rotation_idx_js[s].shape
+        else:
+            assert isinstance(rotation_idx_is, cp.ndarray) and rotation_idx_is.dtype == np.int64
+            assert isinstance(rotation_idx_js, cp.ndarray) and rotation_idx_js.dtype == np.int64
+            assert rotation_idx_is.ndim == 1 and rotation_idx_js.ndim == 1
+            assert rotation_idx_is.shape == rotation_idx_js.shape
         self.rotation_idx_is = rotation_idx_is
         self.rotation_idx_js = rotation_idx_js
-        assert isinstance(occupation_idx, cp.ndarray) and occupation_idx.dtype == np.int64
-        assert occupation_idx.ndim == 1
+
+        if unrestricted:
+            assert len(occupation_idx) == 2
+            for s in range(2):
+                assert isinstance(occupation_idx[s], cp.ndarray) and occupation_idx[s].dtype == np.int64
+                assert occupation_idx[s].ndim == 1
+        else:
+            assert isinstance(occupation_idx, cp.ndarray) and occupation_idx.dtype == np.int64
+            assert occupation_idx.ndim == 1
         self.occupation_idx = occupation_idx
 
-        n_active_f = int(occupation_idx.size)
         if mu0 is None:
-            assert n_active_f > 0
-            occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
-            assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
+            if unrestricted:
+                if fix_spin:
+                    occupation_sum_constraint_projector = [None] * 2
+                    for s in range(2):
+                        n_active_f = int(occupation_idx[s].size)
+                        assert n_active_f > 0
+                        occupation_sum_constraint_projector[s] = get_occupation_sum_constraint_projector(n_active_f)
+                        assert occupation_sum_constraint_projector[s].shape == (n_active_f, n_active_f - 1)
+                else:
+                    n_active_f = int(occupation_idx[0].size) + int(occupation_idx[1].size)
+                    assert n_active_f > 0
+                    occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
+                    assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
+            else:
+                n_active_f = int(occupation_idx.size)
+                assert n_active_f > 0
+                occupation_sum_constraint_projector = get_occupation_sum_constraint_projector(n_active_f)
+                assert occupation_sum_constraint_projector.shape == (n_active_f, n_active_f - 1)
         else:
             occupation_sum_constraint_projector = None
         self.occupation_sum_constraint_projector = occupation_sum_constraint_projector
 
     @classmethod
-    def from_f(cls, f, equal_occupation_threshold, zero_occupation_threshold, mu0, another_f=None):
+    def from_f(cls, f, equal_occupation_threshold, zero_occupation_threshold, mu0, fix_spin, another_f=None):
         nmo = f.shape[-1]
-        rotation_idx_is, rotation_idx_js = get_active_rotation_index(f, equal_occupation_threshold)
-        occupation_idx = get_active_occupation_index(f, zero_occupation_threshold, another_f)[0]
-        return cls(nmo, rotation_idx_is, rotation_idx_js, occupation_idx, mu0)
+        assert f.ndim == 1 or f.ndim == 2
+        if f.ndim == 2:
+            assert f.shape[0] == 2
+        if another_f is not None:
+            assert f.shape == another_f.shape
+        unrestricted = (f.ndim == 2)
+        if unrestricted:
+            rotation_idx_is = [None] * 2
+            rotation_idx_js = [None] * 2
+            occupation_idx = [None] * 2
+            if another_f is None:
+                another_f = [None] * 2
+            for s in range(2):
+                rotation_idx_is[s], rotation_idx_js[s] = get_active_rotation_index(f[s], equal_occupation_threshold)
+                occupation_idx[s] = get_active_occupation_index(f[s], zero_occupation_threshold, another_f[s])[0]
+        else:
+            rotation_idx_is, rotation_idx_js = get_active_rotation_index(f, equal_occupation_threshold)
+            occupation_idx = get_active_occupation_index(f, zero_occupation_threshold, another_f)[0]
+        return cls(nmo, unrestricted, rotation_idx_is, rotation_idx_js, occupation_idx, mu0, fix_spin)
 
     def __eq__(self, other):
         if not isinstance(other, ActiveOccupationRotationSpace):
             return NotImplemented
-        return (
-            self.nmo == other.nmo
-            and bool(cp.array_equal(self.rotation_idx_is, other.rotation_idx_is))
-            and bool(cp.array_equal(self.rotation_idx_js, other.rotation_idx_js))
-            and bool(cp.array_equal(self.occupation_idx, other.occupation_idx))
-            and ((self.occupation_sum_constraint_projector is None)  == (other.occupation_sum_constraint_projector is None))
-        )
+        if self.nmo != other.nmo:
+            return False
+        if self.unrestricted != other.unrestricted:
+            return False
+
+        if np.isscalar(self.mu0) != np.isscalar(other.mu0):
+            return False
+        if np.isscalar(self.mu0):
+            if self.mu0 != other.mu0:
+                return False
+        else:
+            if not np.array_equal(np.asarray(self.mu0), np.asarray(other.mu0)):
+                return False
+
+        if self.fix_spin != other.fix_spin:
+            return False
+        if (self.occupation_sum_constraint_projector is None) != (other.occupation_sum_constraint_projector is None):
+            return False
+        if self.unrestricted:
+            _eq = True
+            for s in range(2):
+                _eq &= bool(cp.array_equal(self.rotation_idx_is[s], other.rotation_idx_is[s]))
+                _eq &= bool(cp.array_equal(self.rotation_idx_js[s], other.rotation_idx_js[s]))
+                _eq &= bool(cp.array_equal(self.occupation_idx[s], other.occupation_idx[s]))
+            return _eq
+        else:
+            return (
+                True
+                and bool(cp.array_equal(self.rotation_idx_is, other.rotation_idx_is))
+                and bool(cp.array_equal(self.rotation_idx_js, other.rotation_idx_js))
+                and bool(cp.array_equal(self.occupation_idx, other.occupation_idx))
+            )
+
+    @property
+    def n_full_kappa(self):
+        if self.unrestricted:
+            return (int(self.rotation_idx_is[0].size), int(self.rotation_idx_is[1].size))
+        else:
+            return int(self.rotation_idx_is.size)
 
     @property
     def n_active_kappa(self):
-        return int(self.rotation_idx_is.size)
+        if self.unrestricted:
+            return self.n_full_kappa[0] + self.n_full_kappa[1]
+        else:
+            return self.n_full_kappa
+
+    @property
+    def n_full_f(self):
+        if self.unrestricted:
+            return (int(self.occupation_idx[0].size), int(self.occupation_idx[1].size))
+        else:
+            return int(self.occupation_idx.size)
 
     @property
     def n_active_f(self):
-        if self.occupation_sum_constraint_projector is None:
-            return int(self.occupation_idx.size)
+        if self.mu0 is not None:
+            if self.unrestricted:
+                na, nb = self.n_full_f
+                return na + nb
+            else:
+                return self.n_full_f
         else:
-            return int(self.occupation_idx.size) - 1
+            if self.unrestricted:
+                na, nb = self.n_full_f
+                if self.fix_spin:
+                    return na + nb - 2
+                else:
+                    return na + nb - 1
+            else:
+                return self.n_full_f - 1
 
     def apply_occupation_sum_constraint(self, f):
-        if self.occupation_sum_constraint_projector is None:
-            return f
+        if self.mu0 is not None:
+            if self.unrestricted:
+                return cp.concatenate((f[0], f[1]))
+            else:
+                return f
         else:
-            return self.occupation_sum_constraint_projector.T @ f
+            if self.unrestricted:
+                if self.fix_spin:
+                    return cp.concatenate((self.occupation_sum_constraint_projector[0].T @ f[0], self.occupation_sum_constraint_projector[1].T @ f[1]))
+                else:
+                    return self.occupation_sum_constraint_projector.T @ cp.concatenate((f[0], f[1]))
+            else:
+                return self.occupation_sum_constraint_projector.T @ f
 
     def undo_occupation_sum_constraint(self, f):
-        if self.occupation_sum_constraint_projector is None:
-            return f
+        if self.mu0 is not None:
+            if self.unrestricted:
+                n_full_f_a, n_full_f_b = self.n_full_f
+                assert f.shape == (n_full_f_a + n_full_f_b,)
+                return f[:n_full_f_a], f[n_full_f_a:]
+            else:
+                return f
         else:
-            return self.occupation_sum_constraint_projector @ f
+            if self.unrestricted:
+                n_full_f_a, n_full_f_b = self.n_full_f
+                if self.fix_spin:
+                    assert f.shape == (n_full_f_a - 1 + n_full_f_b - 1,)
+                    f = [f[:n_full_f_a - 1], f[n_full_f_a - 1:]]
+                    return self.occupation_sum_constraint_projector[0] @ f[0], self.occupation_sum_constraint_projector[1] @ f[1]
+                else:
+                    assert f.shape == (n_full_f_a + n_full_f_b - 1,)
+                    f = self.occupation_sum_constraint_projector @ f
+                    return f[:n_full_f_a], f[n_full_f_a:]
+            else:
+                return self.occupation_sum_constraint_projector @ f
 
     def pack(self, kappa, f, if_apply_occupation_sum_constraint = True):
-        assert isinstance(kappa, cp.ndarray) and kappa.ndim == 1
-        assert isinstance(f, cp.ndarray) and f.ndim == 1
-        assert kappa.dtype == np.float64
-        assert f.dtype == np.float64
-        assert kappa.size == self.n_active_kappa
+        if self.unrestricted:
+            assert len(kappa) == 2
+            for s in range(2):
+                assert isinstance(kappa[s], cp.ndarray) and kappa[s].ndim == 1
+                assert kappa[s].dtype == np.float64
+                assert kappa[s].size == self.n_full_kappa[s]
+            kappa = cp.concatenate(kappa)
+        else:
+            assert isinstance(kappa, cp.ndarray) and kappa.ndim == 1
+            assert kappa.dtype == np.float64
+            assert kappa.size == self.n_full_kappa
 
         if if_apply_occupation_sum_constraint:
-            assert f.size == self.occupation_idx.size
+            if self.unrestricted:
+                assert len(f) == 2
+                for s in range(2):
+                    assert isinstance(f[s], cp.ndarray) and f[s].ndim == 1
+                    assert f[s].size == self.occupation_idx[s].size
+                    assert f[s].dtype == np.float64
+            else:
+                assert isinstance(f, cp.ndarray) and f.ndim == 1
+                assert f.size == self.occupation_idx.size
+                assert f.dtype == np.float64
             f = self.apply_occupation_sum_constraint(f)
         else:
+            assert isinstance(f, cp.ndarray) and f.ndim == 1
+            assert f.dtype == np.float64
             assert f.size == self.n_active_f
         return cp.concatenate((kappa, f))
 
@@ -163,6 +307,8 @@ class ActiveOccupationRotationSpace:
         assert vector.size == self.n_active_kappa + self.n_active_f
 
         kappa = vector[:self.n_active_kappa]
+        if self.unrestricted:
+            kappa = (kappa[:self.n_full_kappa[0]], kappa[self.n_full_kappa[0]:])
         f = vector[self.n_active_kappa:]
         f = self.undo_occupation_sum_constraint(f)
         return kappa, f
@@ -170,12 +316,22 @@ class ActiveOccupationRotationSpace:
     def unpack_to_full(self, vector):
         kappa, f = self.unpack(vector)
 
-        rotation_generator = cp.zeros((self.nmo, self.nmo), dtype=kappa.dtype)
-        rotation_generator[self.rotation_idx_is, self.rotation_idx_js] = kappa
-        rotation_generator[self.rotation_idx_js, self.rotation_idx_is] = -kappa.conj()
+        if self.unrestricted:
+            rotation_generator = cp.zeros((2, self.nmo, self.nmo), dtype=kappa[0].dtype)
+            for s in range(2):
+                rotation_generator[s, self.rotation_idx_is[s], self.rotation_idx_js[s]] = kappa[s]
+                rotation_generator[s, self.rotation_idx_js[s], self.rotation_idx_is[s]] = -kappa[s].conj()
 
-        occupation = cp.zeros(self.nmo, dtype=kappa.dtype)
-        occupation[self.occupation_idx] = f
+            occupation = cp.zeros((2, self.nmo), dtype=f[0].dtype)
+            for s in range(2):
+                occupation[s, self.occupation_idx[s]] = f[s]
+        else:
+            rotation_generator = cp.zeros((self.nmo, self.nmo), dtype=kappa.dtype)
+            rotation_generator[self.rotation_idx_is, self.rotation_idx_js] = kappa
+            rotation_generator[self.rotation_idx_js, self.rotation_idx_is] = -kappa.conj()
+
+            occupation = cp.zeros(self.nmo, dtype=f.dtype)
+            occupation[self.occupation_idx] = f
 
         return rotation_generator, occupation
 
@@ -185,12 +341,18 @@ def occupation_two(mf):
     else:
         return 1.0
 
+def fock_ao2mo(fock_ao, mo_coeff):
+    assert fock_ao.ndim == mo_coeff.ndim
+    assert fock_ao.dtype == mo_coeff.dtype
+    if mo_coeff.ndim == 2:
+        return mo_coeff.conj().T @ fock_ao @ mo_coeff
+    else:
+        assert mo_coeff.ndim == 3
+        assert mo_coeff.shape[0] == 2 and fock_ao.shape[0] == 2
+        return cp.asarray((mo_coeff[0].conj().T @ fock_ao[0] @ mo_coeff[0], mo_coeff[1].conj().T @ fock_ao[1] @ mo_coeff[1]))
+
 def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
     # The purpose of computing mo_energy and obtain a mo_occ from mo_energy is to unlock frozen occupations.
-    nelectron = mf.mol.nelectron
-    nelectron = nelectron / 2
-    assert isinstance(nelectron, float)
-
     if mf.smearing_method.lower() == "fermi":
         f_occ = _fermi_smearing_occ
     else:
@@ -201,25 +363,56 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
     mo_energy, U = cp.linalg.eigh(fock_mo)
     mo_energy = mo_energy.real
 
-    if mf.mu0 is None:
-        mu, f = _smearing_optimize(f_occ, mo_energy, nelectron, mf.sigma)
+    if mf.istype('UHF') and mf.fix_spin:
+        nocc = mf.nelec
+        if mf.mu0 is None:
+            mu_a, occa = _smearing_optimize(f_occ, mo_energy[0], nocc[0], mf.sigma)
+            mu_b, occb = _smearing_optimize(f_occ, mo_energy[1], nocc[1], mf.sigma)
+        else:
+            if np.isscalar(mf.mu0):
+                mu_a = mu_b = mf.mu0
+            elif len(mf.mu0) == 2:
+                mu_a, mu_b = mf.mu0
+            else:
+                raise TypeError(f"Unsupported mu0: {mf.mu0}")
+            occa = f_occ(mu_a, mo_energy[0], mf.sigma)
+            occb = f_occ(mu_b, mo_energy[1], mf.sigma)
+        mu = (mu_a, mu_b)
+        f = cp.asarray((occa, occb))
     else:
-        mu = float(mf.mu0)
-        f = f_occ(mu, mo_energy, mf.sigma)
+        nelectron = mf.mol.nelectron
+        nelectron = nelectron / occupation_two(mf)
+        assert isinstance(nelectron, float)
+
+        if mf.mu0 is None:
+            mu, f = _smearing_optimize(f_occ, mo_energy.ravel(), nelectron, mf.sigma)
+        else:
+            mu = mf.mu0
+            assert np.isscalar(mu)
+            f = f_occ(mu, mo_energy.ravel(), mf.sigma)
+        if mf.istype('UHF'):
+            f = f.reshape(2, -1)
 
     return mo_energy, U, f, mu
 
 def reset_active_rotation_occupation_space_from_distribution(mf, fock_mo, ref_f):
-    _, _, f_from_distribution, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
+    _, U, f_from_distribution, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
     assert f_from_distribution.dtype == np.float64
-    assert f_from_distribution.ndim == 1
+    assert ref_f.shape == f_from_distribution.shape
 
-    occupation_order = cp.argsort(-ref_f, kind = "stable")
-    f_from_distribution_order_corrected = cp.empty_like(ref_f)
-    f_from_distribution_order_corrected[occupation_order] = cp.asarray(f_from_distribution)
+    if mf.istype('UHF'):
+        assert f_from_distribution.ndim == 2 and f_from_distribution.shape[0] == 2
+        f_from_distribution_order_corrected = cp.einsum("sij,sj->si", U * U.conj(), f_from_distribution)
+    else:
+        assert f_from_distribution.ndim == 1
+        f_from_distribution_order_corrected = cp.einsum("ij,j->i", U * U.conj(), f_from_distribution)
+    f_from_distribution_order_corrected = cp.clip(f_from_distribution_order_corrected, 0.0, 1.0) # Remove numerical error from einsum
     f_from_distribution = f_from_distribution_order_corrected
-    del f_from_distribution_order_corrected, occupation_order
-    active_rotation_occupation_space = ActiveOccupationRotationSpace.from_f(ref_f, mf.equal_occupation_threshold, mf.zero_occupation_threshold, mf.mu0, f_from_distribution)
+    del f_from_distribution_order_corrected
+
+    active_rotation_occupation_space = ActiveOccupationRotationSpace.from_f(
+        ref_f, mf.equal_occupation_threshold, mf.zero_occupation_threshold, mf.mu0, mf.fix_spin, f_from_distribution
+    )
 
     return active_rotation_occupation_space
 
@@ -228,12 +421,12 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
     assert mo_coeff.dtype == np.float64
     assert mo_occ.dtype == np.float64
     assert mo_occ.ndim == 1
-    f = mo_occ * (1 / occupation_two(mf))
+    f = mo_occ * 0.5
 
     if fock_ao is None:
         dm0 = mf.make_rdm1(mo_coeff, mo_occ)
         fock_ao = mf.get_fock(h1e, None, None, dm0)
-    fock = mo_coeff.conj().T.dot(fock_ao).dot(mo_coeff)
+    fock = fock_ao2mo(fock_ao, mo_coeff)
     fock_diag = fock.diagonal().real
 
     if active_rotation_occupation_space is None:
@@ -261,6 +454,7 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
         d2Sdf2 = np.sqrt(np.pi) * cp.exp(inv_erfc_f**2)
     else:
         raise NotImplementedError
+
     g_f = fock_diag[active_rotation_occupation_space.occupation_idx] + mf.sigma * dSdf
     if mf.mu0 is not None:
         g_f -= mf.mu0
@@ -274,7 +468,7 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
         dm1 = 2 * (rotation_generator * f[None, :] - f[:, None] * rotation_generator + cp.diag(eta))
         dm1_ao = mo_coeff @ dm1 @ mo_coeff.conj().T
         v1_ao = vind(dm1_ao)
-        v1 = mo_coeff.conj().T @ v1_ao @ mo_coeff
+        v1 = fock_ao2mo(v1_ao, mo_coeff)
 
         # The Hessian needs to be symmetric.
         # Using the diagonal approximation of MO Fock matrix here is an easy way to get a symmetric approximated Hessian.
@@ -283,77 +477,165 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
 
         # Cannot use the diagonal approximation of MO Fock matrix, because the diagonal of commutator is zero.
         fock_rotation_commutator = fock @ rotation_generator - rotation_generator @ fock
-        x_f = cp.diag(fock_rotation_commutator + v1).real.copy()
+        x_f = cp.diag(fock_rotation_commutator + v1).real
         x_f = x_f[active_rotation_occupation_space.occupation_idx]
         x_f += mf.sigma * d2Sdf2 * eta[active_rotation_occupation_space.occupation_idx]
+
         return active_rotation_occupation_space.pack(x_kappa, x_f)
 
     hdiag_kappa = 2 * fq_minus_fp * (fock_diag[p] - fock_diag[q])
     hdiag_f = mf.sigma * d2Sdf2
-    if active_rotation_occupation_space.occupation_sum_constraint_projector is not None:
-        hdiag_f = cp.einsum("ij,i->j", active_rotation_occupation_space.occupation_sum_constraint_projector**2, hdiag_f)
-    h_diag = active_rotation_occupation_space.pack(hdiag_kappa, hdiag_f, if_apply_occupation_sum_constraint=False)
+    def hdiag_op(trial_vector, eigenvalue):
+        assert np.isscalar(eigenvalue)
+        shifted_hdiag_kappa = hdiag_kappa - (eigenvalue - mf.ah_level_shift)
+        shifted_hdiag_kappa[cp.abs(shifted_hdiag_kappa) < 1e-8] = 1e-8
+        shifted_hdiag_f = hdiag_f - (eigenvalue - mf.ah_level_shift)
+        shifted_hdiag_f[cp.abs(shifted_hdiag_f) < 1e-8] = 1e-8
 
-    return g, h_op, h_diag
+        kappa, eta = active_rotation_occupation_space.unpack(trial_vector)
+        kappa = kappa / shifted_hdiag_kappa
+        inv_shifted_hdiag_f = 1 / shifted_hdiag_f
+        eta = eta * inv_shifted_hdiag_f
+        if active_rotation_occupation_space.mu0 is None:
+            # What we want to apply is (P.T @ diag(shifted_hdiag_f) @ P)^-1 @ eta
+            # Using a diagonal approximation to (P.T @ diag(shifted_hdiag_f) @ P) breaks \sum eta = 0 constraint, and indeed yields worse convergence.
+            # It can be determined from
+            # 1^T @ P @ eta = 0, P^T @ P = I, P^T @ 1 = 0, new_eta = (P^T @ Hdiag @ P)^-1 @ eta
+            # that
+            # P @ new_eta = Hdiag^-1 @ (P @ eta - (1^T @ Hdiag^-1 @ P @ eta) / (1^T @ Hdiag^-1 @ 1) * 1)
+            # Where the P and P^T are applied in pack and unpack functions
+            eta -= (cp.sum(eta) / cp.sum(inv_shifted_hdiag_f)) * inv_shifted_hdiag_f
+        return active_rotation_occupation_space.pack(kappa, eta)
 
-# def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False):
-#     '''Orbital gradient and Hessian action; NLC is optional for SOSCF.'''
-#     assert mo_coeff[0].dtype == np.float64
-#     occidxa = cp.nonzero(mo_occ[0] >  0)[0]
-#     occidxb = cp.nonzero(mo_occ[1] >  0)[0]
-#     viridxa = cp.nonzero(mo_occ[0] == 0)[0]
-#     viridxb = cp.nonzero(mo_occ[1] == 0)[0]
-#     orboa = mo_coeff[0][:,occidxa]
-#     orbob = mo_coeff[1][:,occidxb]
-#     orbva = mo_coeff[0][:,viridxa]
-#     orbvb = mo_coeff[1][:,viridxb]
-#     nmo = mo_occ[0].size
-#     nocca, noccb = mf.nelec
-#     nvira = nmo - nocca
-#     nvirb = nmo - noccb
+    return g, h_op, hdiag_op
 
-#     if fock_ao is None:
-#         dm0 = mf.make_rdm1(mo_coeff, mo_occ)
-#         fock_ao = mf.get_fock(h1e, None, None, dm0)
-#     focka = mo_coeff[0].conj().T.dot(fock_ao[0]).dot(mo_coeff[0])
-#     fockb = mo_coeff[1].conj().T.dot(fock_ao[1]).dot(mo_coeff[1])
-#     fooa = focka[occidxa[:,None],occidxa]
-#     fvva = focka[viridxa[:,None],viridxa]
-#     foob = fockb[occidxb[:,None],occidxb]
-#     fvvb = fockb[viridxb[:,None],viridxb]
+def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, active_rotation_occupation_space=None):
+    '''Orbital gradient and Hessian action; NLC is optional for SOSCF.'''
+    assert mo_coeff.dtype == np.float64
+    assert mo_occ.dtype == np.float64
+    assert mo_coeff.ndim == 3 and mo_coeff.shape[0] == 2
+    assert mo_occ.ndim == 2 and mo_occ.shape[0] == 2
+    f = mo_occ
 
-#     g = cp.hstack((focka[viridxa[:,None],occidxa].ravel(),
-#                    fockb[viridxb[:,None],occidxb].ravel()))
-#     h_diaga = fvva.diagonal().real[:,None] - fooa.diagonal().real
-#     h_diagb = fvvb.diagonal().real[:,None] - foob.diagonal().real
-#     h_diag = cp.hstack((h_diaga.reshape(-1), h_diagb.reshape(-1)))
+    if fock_ao is None:
+        dm0 = mf.make_rdm1(mo_coeff, mo_occ)
+        fock_ao = mf.get_fock(h1e, None, None, dm0)
+    fock = fock_ao2mo(fock_ao, mo_coeff)
+    fock_diag = fock.diagonal(axis1=-2, axis2=-1).real
 
-#     vind = mf.gen_response(mo_coeff, mo_occ, hermi=1, with_nlc=with_nlc)
-#     # Pad the two spin factors to retain their tags in a single UHF density.
-#     nao = mo_coeff[0].shape[0]
-#     nocc = max(nocca, noccb)
-#     orbo = cp.zeros((2, nao, nocc), dtype=mo_coeff[0].dtype)
-#     orbo[0, :, :nocca] = orboa.conj()
-#     orbo[1, :, :noccb] = orbob.conj()
+    if active_rotation_occupation_space is None:
+        active_rotation_occupation_space = reset_active_rotation_occupation_space_from_distribution(mf, fock, f)
 
-#     def h_op(x):
-#         x1a = x[:nvira*nocca].reshape(nvira,nocca)
-#         x1b = x[nvira*nocca:].reshape(nvirb,noccb)
-#         x2a = contract('pr,rq->pq', fvva, x1a)
-#         x2a-= contract('sq,ps->pq', fooa, x1a)
-#         x2b = contract('pr,rq->pq', fvvb, x1b)
-#         x2b-= contract('sq,ps->pq', foob, x1b)
+    mf._active_rotation_occupation_space = active_rotation_occupation_space
+    ps = active_rotation_occupation_space.rotation_idx_is
+    qs = active_rotation_occupation_space.rotation_idx_js
+    fq_minus_fp = (f[0, qs[0]] - f[0, ps[0]], f[1, qs[1]] - f[1, ps[1]])
 
-#         dm_factor = cp.zeros_like(orbo)
-#         dm_factor[0, :, :nocca] = orbva.dot(x1a)
-#         dm_factor[1, :, :noccb] = orbvb.dot(x1b)
-#         dm1 = _make_factorized_dm(dm_factor, orbo)
-#         v1 = vind(dm1)
-#         x2a += orbva.conj().T.dot(v1[0]).dot(orboa)
-#         x2b += orbvb.conj().T.dot(v1[1]).dot(orbob)
-#         return cp.hstack((x2a.ravel(), x2b.ravel()))
+    g_kappa = (2 * fq_minus_fp[0] * fock[0, ps[0], qs[0]], 2 * fq_minus_fp[1] * fock[1, ps[1], qs[1]])
 
-#     return g, h_op, h_diag
+    f_ab = cp.concatenate((f[0, active_rotation_occupation_space.occupation_idx[0]], f[1, active_rotation_occupation_space.occupation_idx[1]]))
+    active_f = cp.clip(
+        f_ab,
+        0.0 + mf.zero_occupation_threshold,
+        1.0 - mf.zero_occupation_threshold,
+    )
+
+    if mf.smearing_method.lower() == 'fermi':
+        dSdf = cp.log(active_f) - cp.log1p(-active_f)
+        d2Sdf2 = 1 / (active_f * (1 - active_f))
+    elif mf.smearing_method.lower() == 'gaussian':
+        inv_erfc_f = ndtri(active_f) / np.sqrt(2.0)
+        dSdf = inv_erfc_f
+        d2Sdf2 = np.sqrt(np.pi) * cp.exp(inv_erfc_f**2)
+    else:
+        raise NotImplementedError
+    n_f_a, n_f_b = active_rotation_occupation_space.n_full_f
+    dSdf = (dSdf[:n_f_a], dSdf[n_f_a:])
+    d2Sdf2 = (d2Sdf2[:n_f_a], d2Sdf2[n_f_a:])
+
+    g_f = [
+        fock_diag[0, active_rotation_occupation_space.occupation_idx[0]] + mf.sigma * dSdf[0],
+        fock_diag[1, active_rotation_occupation_space.occupation_idx[1]] + mf.sigma * dSdf[1],
+    ]
+    if mf.mu0 is not None:
+        if np.isscalar(mf.mu0):
+            mu_a = mu_b = mf.mu0
+        elif len(mf.mu0) == 2:
+            mu_a, mu_b = mf.mu0
+        else:
+            raise TypeError(f"Unsupported mu0: {mf.mu0}")
+        g_f[0] -= mu_a
+        g_f[1] -= mu_b
+
+    g = active_rotation_occupation_space.pack(g_kappa, g_f)
+
+    vind = mf.gen_response(mo_coeff, mo_occ, hermi=1, with_nlc=with_nlc)
+
+    def h_op(x):
+        rotation_generator, eta = active_rotation_occupation_space.unpack_to_full(x)
+        dm1 = rotation_generator * f[:, None, :] - f[:, :, None] * rotation_generator
+        dm1[0] += cp.diag(eta[0])
+        dm1[1] += cp.diag(eta[1])
+        dm1_ao = cp.asarray((mo_coeff[0] @ dm1[0] @ mo_coeff[0].conj().T, mo_coeff[1] @ dm1[1] @ mo_coeff[1].conj().T))
+        v1_ao = vind(dm1_ao)
+        v1 = fock_ao2mo(v1_ao, mo_coeff)
+
+        # The Hessian needs to be symmetric.
+        # Using the diagonal approximation of MO Fock matrix here is an easy way to get a symmetric approximated Hessian.
+        x_kappa = [None] * 2
+        for s in range(2):
+            fock_rotation_commutator = (fock_diag[s, ps[s]] - fock_diag[s, qs[s]]) * rotation_generator[s, ps[s], qs[s]]
+            x_kappa[s] = 2 * (fq_minus_fp[s] * (fock_rotation_commutator + v1[s, ps[s], qs[s]]) + (eta[s, qs[s]] - eta[s, ps[s]]) * fock[s, ps[s], qs[s]])
+
+        # Cannot use the diagonal approximation of MO Fock matrix, because the diagonal of commutator is zero.
+        x_f = [None] * 2
+        for s in range(2):
+            fock_rotation_commutator = fock[s] @ rotation_generator[s] - rotation_generator[s] @ fock[s]
+            x_f_s = (fock_rotation_commutator + v1[s]).diagonal(axis1=-2, axis2=-1).real
+            x_f_s = x_f_s[active_rotation_occupation_space.occupation_idx[s]]
+            x_f_s += mf.sigma * d2Sdf2[s] * eta[s, active_rotation_occupation_space.occupation_idx[s]]
+            x_f[s] = x_f_s
+
+        return active_rotation_occupation_space.pack(x_kappa, x_f)
+
+    hdiag_kappa = (2 * fq_minus_fp[0] * (fock_diag[0, ps[0]] - fock_diag[0, qs[0]]), 2 * fq_minus_fp[1] * (fock_diag[1, ps[1]] - fock_diag[1, qs[1]]))
+    hdiag_f = [mf.sigma * d2Sdf2[0], mf.sigma * d2Sdf2[1]]
+    def hdiag_op(trial_vector, eigenvalue):
+        assert np.isscalar(eigenvalue)
+
+        shifted_hdiag_kappa = [None] * 2
+        shifted_hdiag_f = [None] * 2
+        for s in range(2):
+            shifted_hdiag_kappa[s] = hdiag_kappa[s] - (eigenvalue - mf.ah_level_shift)
+            shifted_hdiag_kappa[s][cp.abs(shifted_hdiag_kappa[s]) < 1e-8] = 1e-8
+            shifted_hdiag_f[s] = hdiag_f[s] - (eigenvalue - mf.ah_level_shift)
+            shifted_hdiag_f[s][cp.abs(shifted_hdiag_f[s]) < 1e-8] = 1e-8
+
+        kappa, eta = active_rotation_occupation_space.unpack(trial_vector)
+        kappa = list(kappa)
+        eta = list(eta)
+
+        inv_shifted_hdiag_f = [None] * 2
+        for s in range(2):
+            inv_shifted_hdiag_f[s] = 1 / shifted_hdiag_f[s]
+
+        for s in range(2):
+            kappa[s] = kappa[s] / shifted_hdiag_kappa[s]
+            eta[s] = eta[s] * inv_shifted_hdiag_f[s]
+
+        # See rhf part for the correction formula
+        if mf.mu0 is None:
+            if mf.fix_spin:
+                for s in range(2):
+                    eta[s] -= (cp.sum(eta[s]) / cp.sum(inv_shifted_hdiag_f[s])) * inv_shifted_hdiag_f[s]
+            else:
+                correction_factor = (cp.sum(eta[0]) + cp.sum(eta[1])) / (cp.sum(inv_shifted_hdiag_f[0]) + cp.sum(inv_shifted_hdiag_f[1]))
+                for s in range(2):
+                    eta[s] -= correction_factor * inv_shifted_hdiag_f[s]
+
+        return active_rotation_occupation_space.pack(kappa, eta)
+
+    return g, h_op, hdiag_op
 
 def scale_ah_step_preserve_occupation_range(mf, mo_occ, dx, accumulated_dx, active_rotation_occupation_space):
     scale = 1.0
@@ -366,7 +648,6 @@ def scale_ah_step_preserve_occupation_range(mf, mo_occ, dx, accumulated_dx, acti
     if maximum > mf.max_occupation_step:
         scale = min(scale, float(mf.max_occupation_step / maximum))
 
-    assert mo_occ.ndim == 1
     assert mo_occ.dtype == np.float64
     f = mo_occ * (1 / occupation_two(mf))
     assert isinstance(accumulated_dx, (float, cp.ndarray))
@@ -400,16 +681,31 @@ def freeze_outofbound_occupation_direction(mf, mo_occ, dx, accumulated_dx, curre
         ((f <= mf.zero_occupation_threshold) & (df < 0) & (f < -df * mf.freeze_occupation_step_ratio))
         | ((f >= 1 - mf.zero_occupation_threshold) & (df > 0) & (1 - f < df * mf.freeze_occupation_step_ratio))
     )
-    space_to_keep = ~space_to_freeze[current_active_rotation_occupation_space.occupation_idx]
-    if bool(cp.all(space_to_keep)):
+    if current_active_rotation_occupation_space.unrestricted:
+        assert f.ndim == 2 and f.shape[0] == 2
+        new_occupation_idx = [None] * 2
+        space_unchanged = False
+        for s in range(2):
+            space_to_keep = ~space_to_freeze[s, current_active_rotation_occupation_space.occupation_idx[s]]
+            new_occupation_idx[s] = current_active_rotation_occupation_space.occupation_idx[s][space_to_keep]
+            space_unchanged &= bool(cp.all(space_to_keep))
+    else:
+        assert f.ndim == 1
+        space_to_keep = ~space_to_freeze[current_active_rotation_occupation_space.occupation_idx]
+        new_occupation_idx = current_active_rotation_occupation_space.occupation_idx[space_to_keep]
+        space_unchanged = bool(cp.all(space_to_keep))
+
+    if space_unchanged:
         return current_active_rotation_occupation_space
     else:
         return ActiveOccupationRotationSpace(
             current_active_rotation_occupation_space.nmo,
+            current_active_rotation_occupation_space.unrestricted,
             current_active_rotation_occupation_space.rotation_idx_is,
             current_active_rotation_occupation_space.rotation_idx_js,
-            current_active_rotation_occupation_space.occupation_idx[space_to_keep],
-            mf.mu0
+            new_occupation_idx,
+            mf.mu0,
+            mf.fix_spin,
         )
 
 def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
@@ -418,12 +714,6 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
     if conv_tol_grad is None:
         conv_tol_grad = (mf.conv_tol*.1)**.5
         #TODO: dynamically adjust max_stepsize, as done in mc1step.py
-
-    def precond(trial_vector, eigenvalues):
-        hdiagd = h_diag - (eigenvalues - mf.ah_level_shift)
-        hdiagd[cp.abs(hdiagd) < 1e-8] = 1e-8
-        trial_vector = trial_vector / hdiagd
-        return trial_vector
 
     t3m = log.init_timer()
     u = eta = g_kf = g_orb = norm_gorb = dxi = kfcount = jkcount = None
@@ -440,9 +730,9 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
         previous_active_rotation_occupation_space = active_rotation_occupation_space
         if reset_space is not None:
             active_rotation_occupation_space = reset_space
-            g_kf, h_op, h_diag = mf.gen_g_hop(mo_coeff, mo_occ, fock_ao, active_rotation_occupation_space=active_rotation_occupation_space)
+            g_kf, h_op, precond = mf.gen_g_hop(mo_coeff, mo_occ, fock_ao, active_rotation_occupation_space=active_rotation_occupation_space)
         else:
-            g_kf, h_op, h_diag = mf.gen_g_hop(mo_coeff, mo_occ, fock_ao)
+            g_kf, h_op, precond = mf.gen_g_hop(mo_coeff, mo_occ, fock_ao)
             active_rotation_occupation_space = mf._active_rotation_occupation_space
         reset_space = None
         if g_orb is not None and not active_rotation_occupation_space == previous_active_rotation_occupation_space:
@@ -625,8 +915,20 @@ def get_free_energy(mf, e_tot, mo_occ):
 
     # Preserve PySCF's Helmholtz bookkeeping; optimize the grand potential at fixed mu.
     if mf.mu0 is not None:
-        return mf.e_free - float(mf.mu0) * float(cp.sum(mo_occ))
-    return mf.e_free
+        if mf.istype('UHF'):
+            if np.isscalar(mf.mu0):
+                mu_a = mu_b = mf.mu0
+            elif len(mf.mu0) == 2:
+                mu_a, mu_b = mf.mu0
+            else:
+                raise TypeError(f"Unsupported mu0: {mf.mu0}")
+            grand_potential = mf.e_free - float(mu_a) * float(cp.sum(mo_occ[0])) - float(mu_b) * float(cp.sum(mo_occ[1]))
+        else:
+            assert np.isscalar(mf.mu0)
+            grand_potential = mf.e_free - float(mf.mu0) * float(cp.sum(mo_occ))
+        return grand_potential
+    else:
+        return mf.e_free
 
 def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
            conv_tol=1e-10, conv_tol_grad=None, max_cycle=50, dump_chk=True,
@@ -673,6 +975,8 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
     fock = mf.get_fock(h1e, s1e, vhf, dm, level_shift_factor=0)
     gradient = mf.gen_g_hop(mo_coeff, mo_occ, fock)[0]
     g_kappa, g_f = mf._active_rotation_occupation_space.unpack(gradient)
+    if mf._active_rotation_occupation_space.unrestricted:
+        g_kappa, g_f = cp.concatenate(g_kappa), cp.concatenate(g_f)
     norm_gorb = cp.linalg.norm(g_kappa)
     norm_gocc = cp.linalg.norm(g_f)
     log.info('Initial guess E= %.15g  %s= %.15g  |g_orb|= %g  |g_occ|= %g',
@@ -709,6 +1013,8 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
         fock = mf.get_fock(h1e, s1e, vhf, dm, level_shift_factor=0)
         gradient = mf.gen_g_hop(mo_coeff, mo_occ, fock)[0]
         g_kappa, g_f = mf._active_rotation_occupation_space.unpack(gradient)
+        if mf._active_rotation_occupation_space.unrestricted:
+            g_kappa, g_f = cp.concatenate(g_kappa), cp.concatenate(g_f)
         norm_gorb = cp.linalg.norm(gradient)
         norm_gorb = cp.linalg.norm(g_kappa)
         norm_gocc = cp.linalg.norm(g_f)
@@ -728,11 +1034,16 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
         if callable(mf.check_convergence):
             scf_conv = mf.check_convergence(locals())
         elif abs(e_free-last_e_free) < conv_tol and norm_gorb < conv_tol_grad:
-            fock_mo = mo_coeff.conj().T @ fock @ mo_coeff
+            fock_mo = fock_ao2mo(fock, mo_coeff)
             mo_energy, U, new_f, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
             new_mo_occ = new_f * occupation_two(mf)
-            new_dm_mo = (U * new_mo_occ) @ U.conj().T # In fock_mo order
-            norm_occ_error = cp.linalg.norm(new_dm_mo - cp.diag(mo_occ))
+            if new_f.ndim == 2:
+                new_dm_mo = cp.asarray([(U[0] * new_mo_occ[0]) @ U[0].conj().T, (U[1] * new_mo_occ[1]) @ U[1].conj().T])
+                old_dm_mo = cp.asarray([cp.diag(mo_occ[0]), cp.diag(mo_occ[1])])
+            else:
+                new_dm_mo = (U * new_mo_occ) @ U.conj().T # In fock_mo order
+                old_dm_mo = cp.diag(mo_occ)
+            norm_occ_error = cp.linalg.norm(new_dm_mo - old_dm_mo)
             log.info('Smearing MO density fixed-point error = %g', norm_occ_error)
             scf_conv = norm_occ_error < conv_tol_grad
 
@@ -763,7 +1074,7 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
     rotaiter.close()
     if not mf.canonicalization:
         log.info("For SOSCF with smearing, canonicalization is turned on regardless of mf.canonicalization option.")
-    fock_mo = mo_coeff.conj().T @ fock @ mo_coeff
+    fock_mo = fock_ao2mo(fock, mo_coeff)
     mo_energy, U, f, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
     mo_coeff = mo_coeff @ U
     mo_occ = f * occupation_two(mf)
@@ -835,39 +1146,27 @@ class _CIAH_SOSCF_FON(_CIAH_SOSCF):
         return gpu4pyscf.df.df_jk.density_fit(self, auxbasis, with_df, only_dfj)
 
 
-# class _SecondOrderUHF(_CIAH_SOSCF):
-#     gen_g_hop = gen_g_hop_uhf
+class _SecondOrderFONUHF(_CIAH_SOSCF_FON):
+    gen_g_hop = gen_g_hop_uhf
 
-#     def update_rotate_matrix(self, dx, mo_occ, u0=1, mo_coeff=None):
-#         occidxa = mo_occ[0] > 0
-#         occidxb = mo_occ[1] > 0
-#         viridxa = ~occidxa
-#         viridxb = ~occidxb
+    def update_rotate_matrix(self, dx, mo_occ, u0=1, mo_coeff=None):
+        nmo = mo_occ.shape[-1]
+        assert dx.shape == (2, nmo, nmo)
+        u = cp.asarray((expm(dx[0]), expm(dx[1])))
+        if isinstance(u0, cp.ndarray):
+            u = cp.asarray((u0[0] @ u[0], u0[1] @ u[1]))
+        return u
 
-#         nmo = len(occidxa)
-#         dr = cp.zeros((2,nmo,nmo), dtype=dx.dtype)
-#         uniq = cp.array((viridxa[:,None] & occidxa,
-#                          viridxb[:,None] & occidxb))
-#         dr[uniq] = dx
-#         dr = dr - dr.conj().transpose(0,2,1)
+    def rotate_mo(self, mo_coeff, u, log=None):
+        mo = cp.asarray((mo_coeff[0].dot(u[0]),
+                         mo_coeff[1].dot(u[1])))
+        return mo
 
-#         if isinstance(u0, int) and u0 == 1:
-#             return cp.asarray((expm(dr[0]), expm(dr[1])))
-#         else:
-#             return cp.asarray((u0[0].dot(expm(dr[0])),
-#                                u0[1].dot(expm(dr[1]))))
-
-#     def rotate_mo(self, mo_coeff, u, log=None):
-#         mo = cp.asarray((mo_coeff[0].dot(u[0]),
-#                          mo_coeff[1].dot(u[1])))
-#         return mo
-
-#     def kernel(self, mo_coeff=None, mo_occ=None, dm0=None):
-#         if isinstance(mo_coeff, cp.ndarray) and mo_coeff.ndim == 2:
-#             mo_coeff = cp.stack((mo_coeff, mo_coeff))
-#         if isinstance(mo_occ, cp.ndarray) and mo_occ.ndim == 1:
-#             mo_occ = cp.asarray((mo_occ > 0, mo_occ == 2), dtype=np.float64)
-#         return _CIAH_SOSCF.kernel(self, mo_coeff, mo_occ, dm0)
+    def accumulate_occ(self, mo_occ, eta):
+        f = mo_occ + eta
+        if cp.any(f < 0) or cp.any(f > 1):
+            raise RuntimeError('Occupation update left the interval [0, 1]')
+        return f
 
 class _SecondOrderFONRHF(_CIAH_SOSCF_FON):
     gen_g_hop = gen_g_hop_rhf
@@ -882,8 +1181,7 @@ def newton(mf):
     if mf.istype('ROHF'):
         raise NotImplementedError
     elif mf.istype('UHF'):
-        # cls = _SecondOrderUHF
-        raise NotImplementedError
+        cls = _SecondOrderFONUHF
     elif mf.istype('GHF'):
         raise NotImplementedError
     elif mf.istype('RDHF'):
