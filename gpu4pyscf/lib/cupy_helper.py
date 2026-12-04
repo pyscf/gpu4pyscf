@@ -14,6 +14,7 @@
 
 import os
 import sys
+import gc
 import warnings
 import functools
 import ctypes
@@ -1281,15 +1282,38 @@ def set_conditional_mempool_malloc(n_bytes_threshold=MEMPOOL_THRESHOLD):
     chunks will be released back to the system when the associated object is
     destroyed. Only small memory blocks are allocated from the CuPy memory pool.
 
+    The memory pool keeps the blocks it no longer uses, and get_avail_mem counts
+    them as available. When the device cannot provide a large chunk, these
+    blocks are released to the device and the allocation is tried again, as the
+    memory pool does for its own allocations.
+
     Execute the following command to restore the default CuPy malloc
         cupy.cuda.set_allocator(cupy.get_default_memory_pool().malloc)
     '''
     cuda_malloc = cupy.cuda.memory._malloc
-    default_mempool_malloc = cupy.get_default_memory_pool().malloc
+    mempool = cupy.get_default_memory_pool()
+    default_mempool_malloc = mempool.malloc
+    CUDARuntimeError = cupy.cuda.runtime.CUDARuntimeError
+    OUT_OF_MEMORY = 2  # cudaErrorMemoryAllocation
+
     def malloc(size):
-        if size > n_bytes_threshold:
-            return cuda_malloc(size)
-        return default_mempool_malloc(size)
+        if size <= n_bytes_threshold:
+            return default_mempool_malloc(size)
+        # The same three attempts as in the CuPy memory pool: as is, after
+        # releasing the unused blocks of the pool, and after a garbage
+        # collection as well. Then the error that the pool raises.
+        for attempt in range(3):
+            if attempt == 2:
+                gc.collect()
+            if attempt > 0:
+                mempool.free_all_blocks()
+            try:
+                return cuda_malloc(size)
+            except CUDARuntimeError as e:
+                if e.status != OUT_OF_MEMORY:
+                    raise
+        raise cupy.cuda.memory.OutOfMemoryError(
+            size, mempool.total_bytes(), mempool.get_limit())
     cupy.cuda.set_allocator(malloc)
 
 def vec_dot(vec1, vec2):
