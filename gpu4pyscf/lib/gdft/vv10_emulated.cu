@@ -23,28 +23,28 @@
 #include "ffloat.cuh"
 
 // ============================================================================
-// Unified 3D-Hilbert 2-Level KIFMM-ID VV10 Nonlocal Correlation Kernel
+// Unified 3D-Hilbert 2-Level KIFMM-ID VV10 Kernel
 // ============================================================================
 //
 // OVERVIEW
 // --------
-// Evaluates the VV10 nonlocal correlation kernel sums for N grid points:
-//   Phi_i = sum_j w_j * rho_j * K(r_i, omega_i, kappa_i; r_j, omega_j, kappa_j)
-// returning (U_i, W_i, E_i) on FP32-heavy GPUs (e.g. NVIDIA L20/H20) where FP64
-// throughput is ~1/64 of FP32. All temporary buffers are provided by the caller
-// in a single pre-allocated workspace (<= 80 * N bytes; zero cudaMalloc/cudaFree).
+// Accelerates the VV10 kernel on FP32-heavy GPUs (e.g. RTX 4090/5090) using
+// ffloat emulation of FP64 and FP32/ffloat mixed precision. All temporary
+// buffers are provided by the caller in a single pre-allocated workspace
+// (<= 80 * N bytes; zero cudaMalloc/cudaFree on the C/CUDA side).
 //
 // ALGORITHM PIPELINE (7 STAGES)
 // -----------------------------
 // 1. 3D Hilbert Spatial Sort & Zero-Overhead Compaction
 //    (compute_hilbert30_sort_keys_kernel + cub::DeviceRadixSort::SortPairs):
 //    - Maps each grid point's 3D coordinate onto a 30-bit 3D Hilbert curve
-//      (Skilling 2004, 10 bits/axis) to minimize leaf bounding-box diameters.
+//      (Skilling 2004, 10 bits/axis) so that points close in 3D space end up
+//      close in memory after sorting.
 //    - Points with |rho_j * w_j| < rho_weight_cutoff receive key 0x3FFFFFFF so
 //      radix sort automatically compacts active points to [0, n_active) with
 //      zero extra memory or compaction kernels.
 //
-// 2. Pack Sorted SoA Arrays & Leaf Bounding Boxes
+// 2. Pack Sorted Structure-of-Arrays (SoA) & Leaf Bounding Boxes
 //    (pack_sorted_grids_and_leaf_bboxes_kernel):
 //    - Repacks active points in Hilbert order into FP32 SoA arrays
 //      (x, y, z, omega, kappa, rho_weight) and computes tight 3D bounding boxes
@@ -52,14 +52,30 @@
 //
 // 3. Level-1 Leaf Skeletonization (P2M, B0 = 64 -> M0 skeletons)
 //    (build_level1_leaf_skeletons_kernel):
-//    - Selects M0 representative skeleton points per 64-point leaf via 4D
-//      Farthest-Point Sampling in (x, y, z, 0.75 * log2(omega)) to jointly
-//      cover spatial extent and VV10 kernel width omega.
-//    - Solves a regularized least-squares Interpolative Decomposition (ID)
-//      against P = 128 data-driven far-field proxy targets sampled directly
-//      from the molecule's grid, using lower-triangular Cholesky factorization
-//      (FFloat Gram for tiers 0/1; FP64 Gram + reg_eps = 1e-13 for tier 2) to
-//      produce equivalent skeleton charges.
+//    Goal: Replace the 64-term far-field sum over a leaf block with an M0-term
+//    sum over M0 representative points ("skeletons") carrying solved effective
+//    weights q_tilde ("skeleton charges", analogous to FMM equivalent charges).
+//    - 4D Farthest-Point Sampling (FPS) [FP32]:
+//      Unlike 1/r Coulomb FMM, the VV10 kernel Phi_ij ~ 1/(g_i * g_j * (g_i + g_j))
+//      with g_j = omega_j * r_ij^2 + kappa_j depends strongly on omega_j, which
+//      spans many orders of magnitude between core and valence regions. Each point
+//      is embedded in 4D as (x_j, y_j, z_j, 0.75 * log2(omega_j)), and greedy FPS
+//      iteratively picks the point maximizing its minimum 4D Euclidean distance to
+//      already-selected skeletons, spanning both 3D space and omega.
+//    - Interpolative Decomposition (ID) via Proxy Targets [FP32]:
+//      FPS chooses which M0 points to keep; ID solves for their skeleton charges
+//      q_tilde so they reproduce the full 64-point far-field potential. Using
+//      P = 128 far-field proxy targets sampled directly from the molecule's grid,
+//      we evaluate the skeleton-to-proxy kernel matrix A (128 x M0) and the exact
+//      64-point proxy potential b (128) in FP32, and solve the regularized
+//      least-squares problem min ||A * q_tilde - b||_2^2 + eps * ||q_tilde||_2^2.
+//    - Normal Equations & Cholesky Factorization:
+//      * Gram matrix G = A^T A + eps * I (M0 x M0, lower triangle) and RHS A^T b:
+//        accumulated in ffloat (double-single) for tiers 0/1, and in FP64 with
+//        eps = 1e-13 for tier 2.
+//      * Cholesky factorization G = L * L^T and forward/backward triangular solves
+//        (L * y = A^T b, L^T * q_tilde = y): performed in FP64 in shared memory.
+//      * Output skeleton (x, y, z, omega, kappa, q_tilde): stored in FP32.
 //
 // 4. Level-2 Parent Skeletonization (True M2M, B1 = 256 -> M1 skeletons)
 //    (build_level2_parent_skeletons_kernel):
@@ -75,9 +91,18 @@
 //
 // 6. Far-Field & Mid-Field Hierarchical Evaluation
 //    (vv10_kifmm_far_field_kernel):
-//    - Each 64-thread block evaluates one target leaf against all source blocks
+//    - Each 64-thread block evaluates one target leaf T against all source blocks S
 //      using a 2-level multipole admissibility check (min_r2 >= R_min^2 and
-//      min_r2 >= theta^2 * diam^2):
+//      min_r2 >= theta^2 * diam^2), where:
+//        * min_r2 : minimum squared Euclidean distance between the 3D axis-aligned
+//                   bounding boxes bbox(T) and bbox(S) (0 if touching/overlapping;
+//                   strict lower bound on r_ij^2 for all i in T, j in S).
+//        * diam^2 : squared diagonal of the source bounding box bbox(S),
+//                   (xmax-xmin)^2 + (ymax-ymin)^2 + (zmax-zmin)^2.
+//      The relative check (min_r2 >= theta^2 * diam^2) ensures low-rank smoothness,
+//      while the absolute floor (min_r2 >= R_min^2) prevents compressing tiny,
+//      physically close core-grid boxes where VV10 has sharp short-range curvature.
+//    - And the leaf T and source block S relationship is classified as:
 //      * Well-separated L2 parent  -> evaluate M1 parent skeletons (FP32)
 //      * Well-separated L1 leaf    -> evaluate M0 leaf skeletons (FP32)
 //      * Non-admissible, non-touching leaf -> direct 64x64 fallback:
@@ -85,6 +110,9 @@
 //            with ffloat (double-single) for E_i and FP32 for U_i/W_i using
 //            2-way Montgomery batched reciprocal.
 //          - Otherwise: pure FP32 with 2-way Montgomery batched reciprocal.
+//        (2-way Montgomery batched reciprocal computes inv01 = 1/(d0*d1),
+//         inv0 = inv01*d1, inv1 = inv01*d0, replacing 2 slow SFU reciprocals
+//         with 1 reciprocal + 3 fast multiplies.)
 //    - For Tier 0 (M0 = M1 = 4), 16 consecutive blocks (64 skeletons) are
 //      batched per __syncthreads() to amortize barrier overhead.
 //
@@ -96,9 +124,13 @@
 //
 // ACCURACY TIERS (accuracy_level)
 // -------------------------------
-//   0 : Ultra-coarse early-SCF tier  (M0=4,  M1=4,  theta2=1.5/1.5, R=2.0/2.0, |rw|>=1e-7,  16x-batched FP32)
-//   1 : Coarse transition-SCF tier   (M0=12, M1=16, theta2=4.0/4.0, R=4.0/4.0, |rw|>=1e-10, pure-FP32 near)
-//   2 : Fine converged-SCF tier      (M0=32, M1=40, theta2=32/36,   R=8.5/8.0, |rw|>=1e-14, FP64 Gram + ffloat <5 Bohr + full ffloat near)
+//   0 : Ultra-coarse early-SCF tier
+//       M0=4,  M1=4,  theta2=1.5/1.5, R=2.0/2.0, |rw|>=1e-7, 16x-batched FP32
+//   1 : Coarse transition-SCF tier
+//       M0=12, M1=16, theta2=4.0/4.0, R=4.0/4.0, |rw|>=1e-10, pure-FP32 near
+//   2 : Fine converged-SCF tier
+//       M0=32, M1=40, theta2=32/36,   R=8.5/8.0, |rw|>=1e-14,
+//       FP64 Gram + ffloat < 5 Bohr + full ffloat near
 // ============================================================================
 
 __device__ __forceinline__ void lower_triangle_index_to_rc(int idx, int& r, int& c) {
@@ -141,7 +173,7 @@ __device__ __forceinline__ uint32_t encode_hilbert3d_10bit(uint32_t x, uint32_t 
 __global__ void compute_hilbert30_sort_keys_kernel(
     uint32_t* __restrict__ keys, int* __restrict__ indices,
     const double* __restrict__ grid_coord, const double* __restrict__ rho_weight,
-    int* __restrict__ active_cnt, const double rho_cutoff, const int ngrids)
+    int* __restrict__ active_count, const double rho_cutoff, const int ngrids)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ngrids) return;
@@ -150,7 +182,7 @@ __global__ void compute_hilbert30_sort_keys_kernel(
         keys[i] = 0x3FFFFFFFu;
         return;
     }
-    atomicAdd(active_cnt, 1);
+    atomicAdd(active_count, 1);
     float x = fminf(fmaxf(((float)grid_coord[i * 3 + 0] + 64.0f) * (1023.0f / 128.0f), 0.0f), 1023.0f);
     float y = fminf(fmaxf(((float)grid_coord[i * 3 + 1] + 64.0f) * (1023.0f / 128.0f), 0.0f), 1023.0f);
     float z = fminf(fmaxf(((float)grid_coord[i * 3 + 2] + 64.0f) * (1023.0f / 128.0f), 0.0f), 1023.0f);
@@ -673,7 +705,7 @@ __device__ __forceinline__ void evaluate_far_tile_fp32(
     U_tot += (AccT)u_t; W_tot += (AccT)w_t; E_tot += (AccT)e_t;
 }
 
-__device__ __forceinline__ void evaluate_exact_tile64_ffloat_montgomery2(
+__device__ __forceinline__ void evaluate_exact_tile64_ffloat_montgomery_reciprocal_2(
     ffloat rx, ffloat ry, ffloat rz, ffloat om_i, ffloat kp_i,
     const ffloat* __restrict__ s_x, const ffloat* __restrict__ s_y, const ffloat* __restrict__ s_z,
     const ffloat* __restrict__ s_om, const ffloat* __restrict__ s_kp, const ffloat* __restrict__ s_rw,
@@ -835,7 +867,7 @@ void vv10_kifmm_far_field_kernel(
                                 sf_om[tid] = {1, 0}; sf_kp[tid] = {1, 0}; sf_rw[tid] = {0, 0};
                             }
                             __syncthreads();
-                            evaluate_exact_tile64_ffloat_montgomery2(rxf, ryf, rzf, omf, kpf, sf_x, sf_y, sf_z, sf_om, sf_kp, sf_rw, U_tot, W_tot, E_tot);
+                            evaluate_exact_tile64_ffloat_montgomery_reciprocal_2(rxf, ryf, rzf, omf, kpf, sf_x, sf_y, sf_z, sf_om, sf_kp, sf_rw, U_tot, W_tot, E_tot);
                             __syncthreads();
                             continue;
                         }
@@ -1060,7 +1092,9 @@ __global__ void vv10_kifmm_near_field_worklist_kernel(
     }
 }
 
-static inline size_t align256(size_t x) { return (x + 255) & ~((size_t)255); }
+static inline size_t align256(size_t x) {
+    return (x + 255) & ~((size_t)255);
+}
 
 template <int M0, int M1, bool FP64Gram, bool Batch64, bool SelectiveFF64, bool PureFP32Near>
 static int launch_vv10_kifmm_pipeline(
