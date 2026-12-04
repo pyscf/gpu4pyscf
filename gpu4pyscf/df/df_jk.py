@@ -324,7 +324,13 @@ class _DFHF:
                     else:
                         assert ni.libxc.is_nlc(self.nlc)
                         xc = self.nlc
-                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm)
+                    vv10_emulation_accuracy_level = numint.vv10_emulation_get_accuracy_level(
+                        self._vv10_emulation_mode, dm, dm_last, getattr(self, '_vv10_emulation_scf_accuracy_level', 0)
+                    )
+                    self._vv10_emulation_scf_accuracy_level = vv10_emulation_accuracy_level
+                    n, enlc, vnlc = ni.nr_nlc_vxc(
+                        mol, self.nlcgrids, xc, dm, vv10_emulation_mode=self._vv10_emulation_mode, vv10_accuracy_level=vv10_emulation_accuracy_level
+                    )
                     exc += enlc
                     vxc += vnlc
                     log.debug('nelec with nlc grids = %s', n)
@@ -368,7 +374,13 @@ class _DFHF:
                     else:
                         assert ni.libxc.is_nlc(self.nlc)
                         xc = self.nlc
-                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm)
+                    vv10_emulation_accuracy_level = numint.vv10_emulation_get_accuracy_level(
+                        self._vv10_emulation_mode, dm, dm_last, getattr(self, '_vv10_emulation_scf_accuracy_level', 0)
+                    )
+                    self._vv10_emulation_scf_accuracy_level = vv10_emulation_accuracy_level
+                    n, enlc, vnlc = ni.nr_nlc_vxc(
+                        mol, self.nlcgrids, xc, dm, vv10_emulation_mode=self._vv10_emulation_mode, vv10_accuracy_level=vv10_emulation_accuracy_level
+                    )
                     exc += enlc
                     vxc += vnlc
                     log.debug('nelec with nlc grids = %s', n)
@@ -411,7 +423,7 @@ class _DFHF:
                                              hermi=hermi, max_memory=max_memory)
                     log.debug('nelec by numeric integration = %s', n)
                     t0 = log.timer('vxc', *t0)
-                    
+
                     if self.do_nlc():
                         if ni.libxc.is_nlc(self.xc):
                             xc = self.xc

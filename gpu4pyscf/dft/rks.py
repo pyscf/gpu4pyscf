@@ -20,6 +20,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.dft import numint, gen_grid
 from gpu4pyscf.scf import hf, j_engine
 from gpu4pyscf.lib.cupy_helper import tag_array, asarray
+from gpu4pyscf.dft.numint import VV10EmulationMode
 from pyscf import __config__
 
 __all__ = [
@@ -102,7 +103,13 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
             else:
                 assert ni.libxc.is_nlc(ks.nlc)
                 xc = ks.nlc
-            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm)
+            vv10_emulation_accuracy_level = numint.vv10_emulation_get_accuracy_level(
+                ks._vv10_emulation_mode, dm, dm_last, getattr(ks, '_vv10_emulation_scf_accuracy_level', 0)
+            )
+            ks._vv10_emulation_scf_accuracy_level = vv10_emulation_accuracy_level # Make sure the level does not decrease during SCF
+            n, enlc, vnlc = ni.nr_nlc_vxc(
+                mol, ks.nlcgrids, xc, dm, vv10_emulation_mode=ks._vv10_emulation_mode, vv10_accuracy_level=vv10_emulation_accuracy_level
+            )
 
             exc += enlc
             vxc += vnlc
@@ -281,6 +288,11 @@ class KohnShamDFT(rks.KohnShamDFT):
 # don't modify the following attributes, they are not input options
         self._numint = numint.NumInt()
 
+        self._vv10_emulation_mode = VV10EmulationMode.FULL_DOUBLE
+        # From (0,1,2), the higher the more accurate, will increase automatically during SCF.
+        # only in effect when _vv10_emulation_mode == VV10EmulationMode.FFLOAT_DYNAMIC_PRECISION_ACROSS_SCF
+        self._vv10_emulation_scf_accuracy_level = 0
+
     @property
     def omega(self):
         return self._numint.omega
@@ -313,6 +325,7 @@ class KohnShamDFT(rks.KohnShamDFT):
         self.grids.reset(mol)
         self.nlcgrids.reset(mol)
         self._numint.reset()
+        self._vv10_emulation_scf_accuracy_level = 0
         # The cphf_grids attribute is not available in the PySCF CPU version.
         # In PySCF's to_gpu() function, this attribute is not initialized.
         if hasattr(self, 'cphf_grids'):
