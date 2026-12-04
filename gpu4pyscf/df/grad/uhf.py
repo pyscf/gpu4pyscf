@@ -262,6 +262,15 @@ class Gradients(uhf_grad.Gradients):
         '''
         mf = self.base
         if dm is None: dm = mf.make_rdm1()
+        if getattr(mf, 'only_dfj', False) and k_factor != 0:
+            # Exchange is exact in the SCF, so its gradient must be exact too.
+            ejk = uhf_grad.Gradients.jk_energy_per_atom(
+                self, dm, 0, k_factor, omega=omega, lr_factor=lr_factor,
+                sr_factor=sr_factor, hermi=hermi, verbose=verbose)
+            if j_factor != 0:
+                ejk = ejk + self.jk_energy_per_atom(
+                    dm, j_factor, 0, hermi=hermi, verbose=verbose)
+            return ejk
         mol = mf.with_df.mol
         auxmol = mf.with_df.auxmol
         mf.with_df.reset() # Release GPU memory
