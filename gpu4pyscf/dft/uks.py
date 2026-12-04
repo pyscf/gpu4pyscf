@@ -16,7 +16,7 @@ import cupy
 from pyscf.dft import uks as uks_cpu
 from pyscf import lib
 from gpu4pyscf.lib import logger
-from gpu4pyscf.dft import rks
+from gpu4pyscf.dft import rks, numint
 from gpu4pyscf.scf import hf, uhf, j_engine
 from gpu4pyscf.lib.cupy_helper import tag_array, asarray
 from gpu4pyscf.lib import utils
@@ -51,7 +51,13 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
             else:
                 assert ni.libxc.is_nlc(ks.nlc)
                 xc = ks.nlc
-            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm)
+            vv10_emulation_accuracy_level = numint.vv10_emulation_get_accuracy_level(
+                ks._vv10_emulation_mode, dm, dm_last, getattr(ks, '_vv10_emulation_scf_accuracy_level', 0)
+            )
+            ks._vv10_emulation_scf_accuracy_level = vv10_emulation_accuracy_level
+            n, enlc, vnlc = ni.nr_nlc_vxc(
+                mol, ks.nlcgrids, xc, dm, vv10_emulation_mode=ks._vv10_emulation_mode, vv10_accuracy_level=vv10_emulation_accuracy_level
+            )
             exc += enlc
             vxc += vnlc
             log.debug('nelec with nlc grids = %s', n)
