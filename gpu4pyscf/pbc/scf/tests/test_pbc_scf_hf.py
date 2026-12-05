@@ -408,6 +408,37 @@ class KnownValues(unittest.TestCase):
         np.testing.assert_allclose(mf.e_tot, ref.e_tot, atol=1e-8, rtol=0)
         np.testing.assert_allclose(mf.make_rdm1().get(), ref.make_rdm1(), atol=1e-6, rtol=0)
 
+    def test_kpts_diis_damp(self):
+        from pyscf.pbc import scf as pbc_cpu_scf
+        cell = self.cell
+        kpts = cell.make_kpts([2, 1, 1])
+
+        def run_hist(mf, dm0):
+            hist = []
+            mf.callback = lambda envs: hist.append(float(envs['e_tot']))
+            mf.kernel(dm0=dm0)
+            return np.array(hist)
+
+        for cls_cpu, cls_gpu in [(pbc_cpu_scf.KRHF, scf.KRHF), (pbc_cpu_scf.KUHF, scf.KUHF)]:
+            with self.subTest(method=cls_gpu.__name__):
+                dm0 = cls_cpu(cell, kpts=kpts).get_init_guess()
+                mf_c = cls_cpu(cell, kpts=kpts)
+                mf_g = cls_gpu(cell, kpts=kpts)
+                mf_0 = cls_gpu(cell, kpts=kpts)
+                for mf in (mf_c, mf_g, mf_0):
+                    mf.conv_tol = 1e-8
+                mf_c.diis_damp = 0.5
+                mf_g.diis_damp = 0.5
+
+                e_cpu = run_hist(mf_c, dm0)
+                e_gpu = run_hist(mf_g, dm0)
+                e_0 = run_hist(mf_0, dm0)
+                self.assertTrue(mf_c.converged and mf_g.converged)
+                n_common = min(len(e_gpu), len(e_0))
+                self.assertGreater(np.max(np.abs(e_gpu[:n_common] - e_0[:n_common])), 1e-5)
+                self.assertEqual(len(e_cpu), len(e_gpu))
+                np.testing.assert_allclose(e_gpu, e_cpu, atol=1e-8, rtol=0)
+
 class RestrictedSCFProperties(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -91,6 +91,7 @@ def kernel(mf, dm0=None, conv_tol=1e-10, conv_tol_grad=None,
         mf_diis = mf.DIIS(mf, mf.diis_file)
         mf_diis.space = mf.diis_space
         mf_diis.rollback = mf.diis_space_rollback
+        mf_diis.damp = mf.diis_damp
         # The Corth in DIIS calls the eigh function that does not overwrite
         # the input matrices. The input can be overwritten so as to reduce GPU
         # memory footprint.
@@ -107,16 +108,19 @@ def kernel(mf, dm0=None, conv_tol=1e-10, conv_tol_grad=None,
         log.debug1('available GPU memory after SCF initialization: %.3f GB', mem_avail/1e9)
     t1 = log.timer('SCF initialization', *cput1)
     natm = mol.natm
+    fock_last = None
 
     for cycle in range(mf.max_cycle):
         t0 = t1
         mo_coeff = mo_occ = mo_energy = fock = None
         last_hf_e = e_tot
 
-        fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis) # on GPU
+        fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis, fock_last=fock_last) # on GPU
         t1 = log.timer_debug1('DIIS', *t1)
         cp.get_default_memory_pool().free_all_blocks()
         mo_energy, mo_coeff = mf.eig(fock, s1e, x=x_orth) # on GPU
+        if mf_diis is not None and abs(getattr(mf_diis, 'damp', 0) or 0) >= 1e-6:
+            fock_last = fock.get()
         fock = None
         t1 = log.timer_debug1('eig', *t1)
 
@@ -341,7 +345,7 @@ class RHF(hf.RHF):
         if damp_factor is not None:
             raise NotImplementedError('SCF damping')
         if diis is not None and cycle >= diis_start_cycle:
-            f = diis.update(s1e, dm, f)
+            f = diis.update(s1e, dm, f, self, h1e, vhf, f_prev=fock_last)
             cp.get_default_memory_pool().free_all_blocks()
 
         if level_shift_factor is None:
