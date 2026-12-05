@@ -211,7 +211,10 @@ class GDF(lib.StreamObject):
                     buf=buf, out=out_buf)
             else:
                 out = ndarray(tmp.shape, dtype=tmp.dtype, buffer=cderi_buf)
-                out.set(tmp)
+                if isinstance(tmp, cp.ndarray):
+                    out[:] = tmp
+                else:
+                    out.set(tmp)
             yield k_aux, out, 1
             if p0 == 0 and cell.dimension == 2 and k_aux in self._cderip:
                 if unpack:

@@ -29,6 +29,32 @@ from gpu4pyscf.lib.cupy_helper import contract
 from gpu4pyscf.pbc.lib.kpts_helper import conj_images_in_bvk_cell
 
 
+def test_scale_diagonal_layouts():
+    ao_loc = np.array([0, 1, 4, 6])
+    for shell_ids in (None, np.array([0, 1, 0])):
+        labels = np.arange(3) if shell_ids is None else shell_ids
+        for naux in (None, 5):
+            shape = (2, 3, 6, 6) if naux is None else (2, 3, 6, 6, naux)
+            for dtype in (np.float64, np.complex128):
+                a = np.arange(np.prod(shape), dtype=np.float64).reshape(shape) + 1
+                if dtype == np.complex128:
+                    a = a + 1j * (a + 2)
+                ref = a.copy()
+                for i in range(3):
+                    for j in range(3):
+                        if labels[i] == labels[j]:
+                            ij = (slice(ao_loc[i], ao_loc[i+1]),
+                                  slice(ao_loc[j], ao_loc[j+1]))
+                            index = (Ellipsis,) + ij
+                            if naux is not None:
+                                index += (slice(None),)
+                            ref[index] *= .5
+                out = cp.asarray(a)
+                int3c2e._scale_diagonal(
+                    out, ao_loc, shell_ids, aux_axis=None if naux is None else -1)
+                np.testing.assert_array_equal(out.get(), ref)
+
+
 def test_int3c2e_gamma_point():
     cell = pyscf.M(
         atom='''C1   1.3    .2       .3
@@ -290,11 +316,22 @@ C    D
     dm = np.random.rand(nao, nao) - .5
     dm = cp.asarray(dm.dot(dm.T))
     opt = int3c2e.SRInt3c2eOpt(cell, auxcell, omega).build()
-    jaux = opt.contract_dm(opt.cell.apply_C_mat_CT(dm))
+    dm_cart = opt.cell.apply_C_mat_CT(dm)
+    dm_cart_ref = dm_cart.copy()
+    jaux = opt.contract_dm(dm_cart)
 
     j3c = sr_aux_e2(cell, auxcell, omega)
     ref = cp.einsum('pqr,qp->r', j3c, dm)
     assert abs(jaux - ref).max() < 1e-9
+    assert abs(opt.contract_dm(dm_cart, hermi=1) - ref).max() < 1e-9
+    cp.testing.assert_array_equal(dm_cart, dm_cart_ref)
+    generated = int3c2e.SRInt3c2eOpt(
+        opt.cell, opt.auxcell, omega, pair_symmetry_level='sorted_shell').build()
+    assert opt.pair_symmetry_level == 'recontracted_shell'
+    assert sum(map(len, generated.bas_ij_cache.values())) < sum(map(len, opt.bas_ij_cache.values()))
+    with np.testing.assert_raises(AssertionError):
+        generated.contract_dm(dm_cart, hermi=1)
+    assert ft_ao.FTOpt.from_intopt(generated).pair_symmetry_level == 'sorted_shell'
 
     np.random.seed(9)
     auxvec = cp.asarray(np.random.rand(auxcell.nao))
@@ -302,6 +339,8 @@ C    D
     ref = cp.einsum('pqr,r->pq', j3c, auxvec)
     assert vj.shape == ref.shape
     assert abs(vj - ref).max() < 1e-10
+    with np.testing.assert_raises(AssertionError):
+        generated.contract_auxvec(generated.auxcell.apply_C_dot(auxvec))
 
     vj_batch = opt.contract_auxvec(opt.auxcell.apply_C_dot(auxvec), np.zeros((1, 3)))
     vj_single = opt.contract_auxvec(opt.auxcell.apply_C_dot(auxvec), np.zeros(3))
@@ -402,10 +441,13 @@ C    D
 
     nao = cell.nao
     naux = auxcell.nao
-    recontract, pair_address = int3c2e._create_pair_recontractor(
+    params, pair_address, _ = int3c2e._pair_recontraction_info(
         opt.cell, batches, cell.cart)
-    cderi = np.zeros((naux, len(pair_address)))
-    recontract(0, cderi, dat[:,0].dot(opt.auxcell.ctr_coeff).get())
+    inp_idx, offsets, coef, output_ids = params[0]
+    pair_address = pair_address[output_ids]
+    cderi = np.zeros((naux, len(output_ids)))
+    int3c2e._recontract_cderi_cpu(
+        cderi, dat[:,0].dot(opt.auxcell.ctr_coeff).get(), inp_idx, offsets, coef)
     i, j = divmod(pair_address, nao)
     j3c = cp.zeros((nao, nao, naux))
     j3c[i, j] = cp.asarray(cderi.T)
@@ -422,7 +464,7 @@ C    D
     batch_size = int(ref.shape[0] *.23)
     eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)[:2]
     counts = int3c2e._count_ao_pairs(
-        opt.cell, batches, cell.cart, np.prod(opt.bvkmesh))
+        opt.cell, batches, True, np.prod(opt.bvkmesh))
     ao_pair_offsets = np.append(0, np.cumsum(counts))
     dat = cp.empty_like(ref)
     for i, (p0, p1) in enumerate(zip(ao_pair_offsets[:-1],
@@ -445,7 +487,7 @@ C    D
 
     eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)[:2]
     counts = int3c2e._count_ao_pairs(
-        opt.cell, batches, cell.cart, np.prod(opt.bvkmesh))
+        opt.cell, batches, True, np.prod(opt.bvkmesh))
     ao_pair_offsets = np.append(0, np.cumsum(counts))
     dat = cp.empty_like(ref)
     for i, (p0, p1) in enumerate(zip(ao_pair_offsets[:-1],
@@ -567,3 +609,106 @@ def test_contract_auxvec_with_kpts():
     cp.testing.assert_allclose(gamma, batch[0], atol=1e-10, rtol=0)
     cp.testing.assert_allclose(single, one[0], atol=1e-10, rtol=0)
     cp.testing.assert_allclose(single, batch[1], atol=1e-10, rtol=0)
+
+
+def test_pair_recontraction_gpu():
+    cell = pyscf.M(
+        atom='C 0 0 0', a=np.eye(3)*5,
+        basis=[[2, [3., .3, -.1], [1., .6, .2], [.5, .2, .8]]])
+    auxcell = cell.copy()
+    auxcell.basis = [[0, [1., 1.]]]
+    auxcell.build()
+    opt = int3c2e.SRInt3c2eOpt(cell, auxcell, .3, [2, 1, 1]).build()
+    rng = np.random.default_rng(12)
+    for cart in (False, True):
+        # This basis has one contraction group, which cannot fit in 128 pairs.
+        with np.testing.assert_raises(AssertionError):
+            opt.int3c2e_evaluator(ao_pair_batch_size=128)
+        batches = opt.int3c2e_evaluator()[1]
+        params, _, _ = int3c2e._pair_recontraction_info(
+            opt.cell, batches, cart, 2)
+        counts = int3c2e._count_ao_pairs(opt.cell, batches, True, 2)
+        for dtype in (np.float64, np.complex128):
+            with cp.cuda.Stream(non_blocking=True) as stream:
+                for batch_id, count in enumerate(counts):
+                    inp = rng.random((count, 7)).astype(dtype)
+                    if dtype == np.complex128:
+                        inp += 1j*rng.random(inp.shape)
+                    inp_idx, offsets, coef, output_ids = params[batch_id]
+                    ref = np.zeros((7, len(output_ids)), dtype=dtype)
+                    out = cp.full((len(output_ids), 7), np.nan, dtype=dtype)
+                    int3c2e._recontract_cderi_cpu(
+                        ref, inp, inp_idx, offsets, coef)
+                    int3c2e._recontract_cderi_gpu(
+                        out, cp.asarray(inp), cp.asarray(inp_idx),
+                        cp.asarray(offsets), cp.asarray(coef))
+                    stream.synchronize()
+                    np.testing.assert_allclose(out.get().T, ref, atol=1e-12, rtol=1e-12)
+
+
+def test_fused_cart2sph_recontraction():
+    # Check fused conversion and general contraction against CPU integrals.
+    cell = pyscf.M(
+        atom='He 0 0 0', a=np.eye(3)*5, precision=1e-10,
+        basis=[[l, [2., .6, -.2], [.7, .4, .8]] for l in range(5)])
+    auxcell = cell.copy()
+    auxcell.basis = [[0, [1., 1.]]]
+    auxcell.build()
+    opt = int3c2e.SRInt3c2eOpt(cell, auxcell, .3, [1, 1, 1]).build()
+    evaluate, batches, _ = opt.int3c2e_evaluator()
+    params, addresses, _ = int3c2e._pair_recontraction_info(
+        opt.cell, batches, False)
+    values = cp.zeros((len(addresses), auxcell.nao))
+    for batch_id, (inp_idx, offsets, coef, rows) in enumerate(params):
+        integrals = evaluate(batch_id)[:, 0].dot(opt.auxcell.ctr_coeff)
+        out = cp.empty((len(rows), auxcell.nao))
+        int3c2e._recontract_cderi_gpu(
+            out, integrals, cp.asarray(inp_idx), cp.asarray(offsets), cp.asarray(coef))
+        values[rows] += out
+    i, j = divmod(addresses, cell.nao)
+    fused = cp.zeros((cell.nao, cell.nao, auxcell.nao))
+    fused[i, j] = values
+    fused[j, i] += values
+    builder = rsdf_builder._RSGDFBuilder(cell, auxcell).build(omega=.3)
+    reference = builder.gen_int3c_kernel(
+        'int3c2e', aosym='s1', return_complex=True)().reshape(fused.shape)
+    np.testing.assert_allclose(fused.get(), reference, atol=1e-9, rtol=1e-9)
+
+
+
+def test_recontraction_gather_empty_pairs():
+    # Primitive pair 1 and output pairs 1/3 have no contributions. Both other
+    # output pairs receive contributions from more than one primitive pair.
+    inp_idx = np.array([0, 2, 0, 2], dtype=np.int32)
+    gather_offsets = np.array([0, 2, 2, 4, 4], dtype=np.int32)
+    coef = np.array([.5, .3, -.2, .7])
+    for empty in (False, True):
+        indices = inp_idx[:0] if empty else inp_idx
+        offsets = np.zeros_like(gather_offsets) if empty else gather_offsets
+        weights = coef[:0] if empty else coef
+        gather = (indices, offsets, weights)
+        gather = tuple(cp.asarray(x) for x in gather)
+        for dtype in (np.float64, np.complex128):
+            inp = np.arange(21, dtype=np.float64).reshape(3, 7).astype(dtype)
+            if dtype == np.complex128:
+                inp *= 1+.4j
+            ref = np.ones((7, 4), dtype=dtype)
+            out = cp.asarray(ref.T.copy())
+            expected = ref.copy()
+            if not empty:
+                expected[:,0] += .5*inp[0] + .3*inp[2]
+                expected[:,2] += -.2*inp[0] + .7*inp[2]
+            # Each slice must add only its own primitive contributions without
+            # overwriting earlier slices or untouched output columns.
+            for p0, p1 in ((0, 1), (1, 2), (2, 3)):
+                int3c2e._recontract_cderi_cpu(
+                    ref, inp[p0:p1], indices, offsets, weights, pair_start=p0)
+            # GPU recontraction overwrites even untouched pairs and reused buffers.
+            for scale in (1., 2.):
+                int3c2e._recontract_cderi_gpu(out, cp.asarray(inp*scale), *gather)
+                np.testing.assert_allclose(out.get().T, (expected-1)*scale,
+                                           atol=1e-12, rtol=1e-12)
+            np.testing.assert_allclose(ref, expected, atol=1e-12, rtol=1e-12)
+            if empty:
+                int3c2e._recontract_cderi_gpu(out, cp.empty((0, 7), dtype=dtype), *gather)
+                np.testing.assert_array_equal(out.get(), 0.)

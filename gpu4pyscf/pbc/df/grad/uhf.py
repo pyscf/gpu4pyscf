@@ -29,8 +29,8 @@ from gpu4pyscf.df.int3c2e_bdiv import _split_l_ctr_pattern, get_ao_pair_loc
 from gpu4pyscf.df.grad.rhf import factorize_dm
 from gpu4pyscf.pbc.df import ft_ao, aft_jk
 from gpu4pyscf.pbc.df.int3c2e import (
-    libpbc, POOL_SIZE, MAX_IMGS_PER_TASK, int3c2e_scheme,
-    _get_shl_pair_per_block, _counts_to_offsets)
+    libpbc, POOL_SIZE, MAX_IMGS_PER_TASK, int3c2e_scheme, SRInt3c2eOpt,
+    _get_shl_pair_per_block, _counts_to_offsets, _scale_diagonal)
 from gpu4pyscf.pbc.df.int2c2e import Int2c2eOpt, _estimate_sr_2c2e_rcut
 from gpu4pyscf.pbc.df.rsdf_builder import LINEAR_DEP_THR
 from gpu4pyscf.pbc.df.grad.rhf import (
@@ -51,6 +51,13 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
     Computes the first-order derivatives of the energy contributions from
     J and K terms per atom.
     '''
+    if int3c2e_opt.pair_symmetry_level != 'sorted_shell':
+        opt = SRInt3c2eOpt(
+            int3c2e_opt.cell, int3c2e_opt.auxcell, int3c2e_opt.omega,
+            int3c2e_opt.bvkmesh, pair_symmetry_level='sorted_shell')
+        opt.rcut = int3c2e_opt.rcut
+        opt.mesh = int3c2e_opt.mesh
+        int3c2e_opt = opt.build(separate_dd=int3c2e_opt.dd_ft_opt is not None)
     if hermi == 2:
         j_factor = 0
     if k_factor == 0:
@@ -82,6 +89,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
 
     pair_addresses, diag_idx = int3c2e_opt.pair_and_diag_indices(
         cart=True, original_ao_order=False)
+    compact_diag = diag_idx
     compact_idx = pair_addresses = cp.asarray(pair_addresses, dtype=np.int32)
     nao_pair = n_compact_pairs = len(pair_addresses)
     dd_ft_opt = int3c2e_opt.dd_ft_opt
@@ -103,7 +111,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
 
     def sr_int3c2e():
         eval_j3c, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
-            aux_batch_size=None if batch_size >= naux else batch_size, cart=True)
+            aux_batch_size=None if batch_size >= naux else batch_size)
         aux_batches = len(aux_offsets) - 1
 
         i_addr, j_addr = divmod(compact_idx, nao)
@@ -168,12 +176,12 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
     eval_compact = None
     if n_compact_pairs > 0:
         eval_compact = ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
     if separated_dd:
         wcoulG_FR0, wcoulG_FR1 = get_wcoulG(cell, Gv, -omega)
 
         eval_dd = dd_ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
 
     def eval_ft(Gv, out=None):
         # Preserve compact/DD column ordering using each partition's own
@@ -318,8 +326,8 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
             auxG_conj = cp.conj(auxG, out=auxG_conj)
             auxG_conj = auxG_conj.view(np.float64)
 
-            # Note: PBC_ft_aopair_ek_deriv kernel only processes the tril part.
-            # dm_oo must be symmetric
+            # Fold the exchanged contribution into the selected generated-shell
+            # blocks. dm_oo must be symmetric.
             dm_vG = ndarray((nao,nao,nGv*2), buffer=buf)
             dm_ooG = ndarray((2,nocc,nocc,nGv*2), buffer=buf)
             tmp = ndarray((2,nocc,nao,nGv*2), buffer=buf1)
@@ -340,6 +348,8 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
                 indexed_scale(dm_vG, response_idx[:n_compact_pairs], wcoulG_LR0[p0:p1])
             if separated_dd:
                 indexed_scale(dm_vG, response_idx[n_compact_pairs:], wcoulG_FR0[p0:p1])
+            _scale_diagonal(
+                dm_vG.reshape(-1,nao,nao,nGv), cell.p_ao_loc, aux_axis=-1)
             err = kern(
                 ctypes.cast(ejk_sigma_lr[:-3].data.ptr, ctypes.c_void_p),
                 ctypes.cast(ejk_sigma_lr[-3:].data.ptr, ctypes.c_void_p),
@@ -352,7 +362,6 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
                 ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.c_int(ft_opt.permutation_symmetry),
                 ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('PBC_ft_aopair_ek_deriv failed')
@@ -509,6 +518,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
                     dm_tensor1[:] += dm_tensor
                     cp.take(dm_tensor1.reshape(-1,dk), compact_idx, axis=0,
                             out=compressed[:,k0:k1])
+            compressed[compact_diag] *= .5
             err = kern(
                 ctypes.cast(ejk_sigma_sr[:-3].data.ptr, ctypes.c_void_p),
                 ctypes.cast(ejk_sigma_sr[-3:].data.ptr, ctypes.c_void_p),

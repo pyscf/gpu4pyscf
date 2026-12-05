@@ -29,6 +29,7 @@ import cupy as cp
 from pyscf import lib
 from pyscf.pbc.lib.kpts_helper import is_zero
 from gpu4pyscf.pbc.df.ft_ao import FTOpt, libpbc
+from gpu4pyscf.pbc.df.int3c2e import _scale_diagonal
 from gpu4pyscf.pbc.df.fft_jk import (
     _format_dms, _format_jks, _ewald_exxdiv_for_G0, _factorize_dm, _format_kpts_band)
 from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, asarray, ndarray
@@ -433,7 +434,7 @@ def get_ej_derivatives(mydf, dm, kpts=None, omega=None):
     elif n_dm > 1:
         raise NotImplementedError
 
-    ft_opt = FTOpt(cell, bvkmesh)
+    ft_opt = FTOpt(cell, bvkmesh, pair_symmetry_level='sorted_shell')
     ft_kern = ft_opt.gen_ft_kernel(transform_ao=False, kpts=kpts)
 
     cell = ft_opt.cell
@@ -447,6 +448,9 @@ def get_ej_derivatives(mydf, dm, kpts=None, omega=None):
         assert abs(dms_bvkcell.imag).max() < 1e-6
         dms_bvkcell = cp.asarray(dms_bvkcell.real, order='C')
         expLk = None
+
+    if ft_opt.permutation_symmetry:
+        dms_bvkcell = _scale_diagonal(dms_bvkcell.copy(), cell.p_ao_loc)
 
     bvk_ncells = np.prod(ft_opt.bvkmesh)
     nao = cell.nao
@@ -496,7 +500,6 @@ def get_ej_derivatives(mydf, dm, kpts=None, omega=None):
             ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
             ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(int(ft_opt.permutation_symmetry)),
             ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err != 0:
             raise RuntimeError('PBC_ft_aopair_ej_deriv failed')
@@ -543,7 +546,7 @@ def get_ek_derivatives(mydf, dm, kpts=None, exxdiv=None,
     omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
     omega = abs(omega)
 
-    ft_opt = FTOpt(cell, bvkmesh)
+    ft_opt = FTOpt(cell, bvkmesh, pair_symmetry_level='sorted_shell')
     kmesh, with_gamma_point = _get_kmesh(cell, kpts, bvkmesh)
     assert kmesh is not None, "A complete MP mesh in cell.make_kpts ordering is required"
     # transfer_mesh for q = kj - ki
@@ -654,11 +657,10 @@ def get_ek_derivatives(mydf, dm, kpts=None, exxdiv=None,
                 dm_k = contract('snjk,nlkg->snjlg', dms, pqG_conj)
                 dm_k = contract('snjlg,snli->njig', dm_k, dms[:,idx])
                 dm_vG = contract('Lk,kjig->Ljig', expLk, dm_k)
-                # When ft_opt.permutation_symmetry is enabled, PBC_ft_aopair_ek_deriv kernel
-                # only processes the lower triangular parts (p>=q in pLqG). By using the
-                # other transformation for nijG
+                # With permutation symmetry, the kernel processes one generated-shell
+                # triangle and full generated-shell diagonal blocks. The exchanged
+                # contribution is folded into these blocks using
                 #     nijG = contract('Ln,jLiG->nijG', expLk[:,ki_idx].conj(), qLpG)
-                # the upper triangular part can be folded into the lower triangular parts
                 # TODO: the two types of transformation likely produce the same
                 # output. Removing the following transformation if this is true.
                 if ft_opt.permutation_symmetry:
@@ -672,6 +674,9 @@ def get_ek_derivatives(mydf, dm, kpts=None, exxdiv=None,
                 sigma += tmp
                 dm_vG *= wcoulG_0[p0:p1]
             dm_vG = cp.asarray(dm_vG, order='C')
+            if ft_opt.permutation_symmetry:
+                _scale_diagonal(
+                    dm_vG.reshape(-1,nao,nao,nGv), cell.p_ao_loc, aux_axis=-1)
 
             GvT = cp.asarray(Gvk[p0:p1].T.ravel())
             err = kern(
@@ -686,7 +691,6 @@ def get_ek_derivatives(mydf, dm, kpts=None, exxdiv=None,
                 ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.c_int(int(ft_opt.permutation_symmetry)),
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             pqG = pqG_conj = dm_k = tmp = dm_vG = None
             if err != 0:

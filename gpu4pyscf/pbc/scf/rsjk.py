@@ -39,6 +39,7 @@ from gpu4pyscf.scf.jk import (
     _check_rsh_factors, _TimingCollector,
     PTR_BAS_COORD, LMAX, QUEUE_DEPTH, SHM_SIZE, GOUT_WIDTH, THREADS)
 from gpu4pyscf.pbc.df.ft_ao import libpbc, FTOpt
+from gpu4pyscf.pbc.df.int3c2e import _scale_diagonal
 from gpu4pyscf.pbc.df.fft_jk import _format_dms
 from gpu4pyscf.pbc.df import aft, aft_jk
 from gpu4pyscf.pbc.df.df_jk import _factorize_dm
@@ -1133,7 +1134,7 @@ class PBCJKMatrixOpt:
         nao = dms.shape[-1]
         dms = dms.reshape(n_dm,nkpts,nao,nao)
 
-        ft_opt = FTOpt(cell, bvkmesh)
+        ft_opt = FTOpt(cell, bvkmesh, pair_symmetry_level='sorted_shell')
         kmesh, with_gamma_point = _get_kmesh(cell, kpts, bvkmesh)
         assert kmesh is not None, "A complete MP mesh in cell.make_kpts ordering is required"
         transfer_mesh = kmesh
@@ -1171,6 +1172,9 @@ class PBCJKMatrixOpt:
                 dms_bvkcell = contract('Lk,kpq->Lpq', expLk, dm_sf)
                 assert abs(dms_bvkcell.imag).max() < 1e-6
                 dms_bvkcell = cp.asarray(dms_bvkcell.real, order='C')
+
+            if ft_opt.permutation_symmetry:
+                dms_bvkcell = _scale_diagonal(dms_bvkcell.copy(), cell.p_ao_loc)
 
             # memory buffer required by eval_ft
             avail_mem = get_avail_mem(exclude_memory_pool=True) * .8
@@ -1218,7 +1222,6 @@ class PBCJKMatrixOpt:
                     ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
                     ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                     ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(int(ft_opt.permutation_symmetry)),
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBC_ft_aopair_ej_deriv failed')
@@ -1241,7 +1244,6 @@ class PBCJKMatrixOpt:
                         ctypes.cast(bas_ij_wo_dd.data.ptr, ctypes.c_void_p),
                         ctypes.cast(img_idx_wo_dd.data.ptr, ctypes.c_void_p),
                         ctypes.cast(shl_pair_offsets_wo_dd.data.ptr, ctypes.c_void_p),
-                        ctypes.c_int(int(ft_opt.permutation_symmetry)),
                         ctypes.c_void_p(stream.ptr))
                     if err != 0:
                         raise RuntimeError('PBC_ft_aopair_ej_deriv failed')
@@ -1338,6 +1340,9 @@ class PBCJKMatrixOpt:
                         dm_vG *= wcoulG_0[p0:p1]
                     tmp = vkG = None
                     dm_vG = cp.asarray(dm_vG, order='C')
+                    if ft_opt.permutation_symmetry:
+                        _scale_diagonal(
+                            dm_vG.reshape(-1,nao,nao,nGv), cell.p_ao_loc, aux_axis=-1)
                     GvT = cp.asarray(Gvk[p0:p1].T.ravel())
                     err = kern(
                         ctypes.cast(ek_sigma[:-3].data.ptr, ctypes.c_void_p),
@@ -1351,7 +1356,6 @@ class PBCJKMatrixOpt:
                         ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
                         ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                         ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                        ctypes.c_int(int(ft_opt.permutation_symmetry)),
                         ctypes.c_void_p(stream.ptr))
                     if err != 0:
                         raise RuntimeError('PBC_ft_aopair_ek_deriv failed')
@@ -1385,6 +1389,9 @@ class PBCJKMatrixOpt:
                             dm_vG *= wcoulG_SR_0[p0:p1]
                         tmp = vkG = None
                         dm_vG = cp.asarray(dm_vG, order='C')
+                        if ft_opt.permutation_symmetry:
+                            _scale_diagonal(
+                                dm_vG.reshape(-1,nao,nao,nGv), cell.p_ao_loc, aux_axis=-1)
                         err = kern(
                             ctypes.cast(ek_sigma[:-3].data.ptr, ctypes.c_void_p),
                             ctypes.cast(ek_sigma[-3:].data.ptr, ctypes.c_void_p),
@@ -1397,7 +1404,6 @@ class PBCJKMatrixOpt:
                             ctypes.cast(bas_ij_wo_dd.data.ptr, ctypes.c_void_p),
                             ctypes.cast(img_idx_wo_dd.data.ptr, ctypes.c_void_p),
                             ctypes.cast(shl_pair_offsets_wo_dd.data.ptr, ctypes.c_void_p),
-                            ctypes.c_int(int(ft_opt.permutation_symmetry)),
                             ctypes.c_void_p(stream.ptr))
                         if err != 0:
                             raise RuntimeError('PBC_ft_aopair_ek_deriv failed')

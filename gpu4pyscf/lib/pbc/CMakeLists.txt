@@ -14,7 +14,7 @@ add_library(pbc SHARED
   nr_eval_gto.cu
   sorting.c write_cderi.c int3c2e_recontract.c
   screen.cu
-  fill_triu.cu
+  fill_triu.cu transpose_add.cu
 )
 
 set_target_properties(pbc PROPERTIES

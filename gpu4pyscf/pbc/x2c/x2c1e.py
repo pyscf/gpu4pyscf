@@ -42,7 +42,7 @@ from gpu4pyscf.pbc.gto import int1e
 from gpu4pyscf.gto.mole import SortedGTO, extract_pgto_params
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _normalize_kpts
 from gpu4pyscf.lib.cupy_helper import (
-    contract, asarray, hermi_triu, empty_aligned)
+    contract, asarray, transpose_sum, empty_aligned)
 from gpu4pyscf.pbc.tools.pbc import get_coulG
 from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.lib import utils
@@ -440,7 +440,8 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
         expLkz = expLk.view(np.float64).reshape(bvk_ncells,nkpts,2)
         wj = contract('Lkz,pLq->kpqz', expLkz, wj)
         wj = wj.view(np.complex128)[:,:,:,0]
-    wj = hermi_triu(wj)
+    int3c2e._scale_diagonal(wj, cell.p_ao_loc, cell.shell_to_recontract_bas)
+    wj = transpose_sum(wj)
 
     # x2c hcore is constructed with un-contracted basis sets.
     # The transformation cell.apply_CT_mat_C(wj) is not needed.

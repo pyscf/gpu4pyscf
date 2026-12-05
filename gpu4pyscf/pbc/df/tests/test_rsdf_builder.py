@@ -20,11 +20,48 @@ from pyscf import lib
 from pyscf.pbc.tools import k2gamma
 from pyscf.pbc.df.rsdf_builder import _RSGDFBuilder
 from pyscf.pbc.df.df import _load3c
+from gpu4pyscf.lib.cupy_helper import empty_mapped, mapped_view
 from gpu4pyscf.gto.mole import Cell
 from gpu4pyscf.pbc.df.rsdf_builder import build_cderi
 from gpu4pyscf.pbc.df import rsdf_builder
 from gpu4pyscf.pbc.lib.kpts_helper import conj_kpts, kk_adapted_iter, kpts_to_bvkmesh
 import pytest
+
+def test_transpose_add():
+    # Edge tiles, irregular destinations, and overlapping successive updates.
+    a = np.arange(35*67, dtype=np.float64).reshape(35, 67)
+    indices = np.arange(35, dtype=np.int32)*2
+    base = cp.empty((67, 77), dtype=np.float64)
+    expected = np.full((67, 77), 3, dtype=np.float64)
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        base.fill(3)
+        out = base[:,3:73]
+        for first in (0, 7):
+            rsdf_builder._transpose_add(cp.asarray(a[first:]), out,
+                                      cp.asarray(indices[first:]))
+            expected[:,3+indices[first:]] += a[first:].T
+        rsdf_builder._transpose_add(cp.empty((0, 67), dtype=np.float64), out,
+                                  cp.empty(0, dtype=np.int32))
+        stream.synchronize()
+    np.testing.assert_array_equal(base.get(), expected)
+
+    # Repeat with complex values written directly into mapped host memory.
+    a = np.arange(35*67, dtype=np.float64).reshape(35, 67) * (1+.5j)
+    host = empty_mapped((67, 77), dtype=np.complex128)
+    base = mapped_view(host)
+    expected = np.full((67, 77), 3, dtype=np.complex128)
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        base.fill(3)
+        out = base[:,3:73]
+        for first in (0, 7):
+            rsdf_builder._transpose_add(cp.asarray(a[first:]), out,
+                                      cp.asarray(indices[first:]))
+            expected[:,3+indices[first:]] += a[first:].T
+        rsdf_builder._transpose_add(cp.empty((0, 67), dtype=np.complex128), out,
+                                  cp.empty(0, dtype=np.int32))
+        stream.synchronize()
+    np.testing.assert_array_equal(host, expected)
+
 
 def test_gamma_point():
     cell = pyscf.M(

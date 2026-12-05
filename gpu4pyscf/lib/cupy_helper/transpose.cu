@@ -23,7 +23,8 @@ static __global__
 void _transpose_dsum(double *a, int n, int counts, int hermi)
 {
     setup_context();
-    DECLARE_SHARED(double, block, [THREADS][THREADS]);
+    // Pad the row stride to reduce bank conflicts in transposed accesses.
+    DECLARE_SHARED(double, block, [THREADS][THREADS+1]);
     if(blockIdx_x > blockIdx_y){
         return;
     }
@@ -71,8 +72,9 @@ static __global__
 void _transpose_zsum(double *a, int n, int counts, int hermi)
 {
     setup_context();
-    DECLARE_SHARED(double, blockR, [THREADS][THREADS]);
-    DECLARE_SHARED(double, blockI, [THREADS][THREADS]);
+    // Pad both components for transposed shared-memory accesses.
+    DECLARE_SHARED(double, blockR, [THREADS][THREADS+1]);
+    DECLARE_SHARED(double, blockI, [THREADS][THREADS+1]);
     if(blockIdx_x > blockIdx_y){
         return;
     }
@@ -122,7 +124,55 @@ void _transpose_zsum(double *a, int n, int counts, int hermi)
     }
 }
 
+// Load and store contiguous rows, transposing through a padded shared tile.
+template <typename T>
+static __global__
+void _transpose_copy(T *out, const T *inp, size_t out_stride,
+                     size_t rows, size_t cols)
+{
+    setup_context();
+    DECLARE_SHARED(T, tile, [32][33]);
+    size_t nx = (cols + 31) / 32;
+    size_t ntiles = nx * ((rows + 31) / 32);
+    for (size_t t = blockIdx_x; t < ntiles; t += gridDim_x) {
+        size_t x0 = (t % nx) * 32;
+        size_t y0 = (t / nx) * 32;
+        size_t x = x0 + threadIdx_x;
+        for (int j = threadIdx_y; j < 32; j += blockDim_y) {
+            if (x < cols && y0 + j < rows) {
+                tile[j][threadIdx_x] = inp[(y0 + j) * cols + x];
+            }
+        }
+        __syncthreads();
+        size_t y = y0 + threadIdx_x;
+        for (int j = threadIdx_y; j < 32; j += blockDim_y) {
+            if (y < rows && x0 + j < cols) {
+                out[(x0 + j) * out_stride + y] = tile[threadIdx_x][j];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" {
+int transpose_copy(double *out, const double *inp, size_t out_stride,
+                   size_t rows, size_t cols, int is_complex, cudaStream_t stream)
+{
+    if (rows == 0 || cols == 0) return 0;
+    size_t nblocks = ((rows + 31) / 32) * ((cols + 31) / 32);
+    if (nblocks > 65535) nblocks = 65535;
+    auto blocks = make_grid(nblocks);
+    auto threads = make_block(32, 8);
+    if (is_complex) {
+        LAUNCH_KERNEL((_transpose_copy<double2>), blocks, threads, 0, stream,
+                      (double2 *)out, (const double2 *)inp, out_stride, rows, cols);
+    } else {
+        LAUNCH_KERNEL((_transpose_copy<double>), blocks, threads, 0, stream,
+                      out, inp, out_stride, rows, cols);
+    }
+    return cudaGetLastError() != cudaSuccess;
+}
+
 int transpose_dsum(double *a, int n, int counts, int hermi, cudaStream_t stream)
 {
     int ntile = (n + THREADS - 1) / THREADS;

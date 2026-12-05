@@ -280,7 +280,8 @@ def _gdf_ejk_derivatives(mf, dm, kpts=None, j_factor=1, omega=0, lr_factor=1, sr
             fn = kuhf._get_ejk_derivatives
         rsdf_omega = max(abs(omega), _guess_omega(cell))
         # DD responses are implemented for Gamma RHF and Gamma J-only.
-        opt = SRInt3c2eOpt(cell, auxcell, rsdf_omega, bvkmesh)
+        opt = SRInt3c2eOpt(
+            cell, auxcell, rsdf_omega, bvkmesh, pair_symmetry_level='sorted_shell')
         opt.cell = SortedCell.from_cell(cell, decontract=True, diffuse_cutoff=0.25)
         opt.build(separate_dd=True)
         return fn(opt, dm, kpts, hermi, j_factor, k_factor, exxdiv, omega,
@@ -338,7 +339,8 @@ def _get_ejk_derivatives(mf, dm, kpts=None, j_factor=1, omega=0, lr_factor=1, sr
             else:
                 bvkmesh = kpts_to_bvkmesh(cell, kpts, rcut=cell.rcut)
             rsdf_omega = 0.3
-            opt = SRInt3c2eOpt(cell, with_df.auxcell, rsdf_omega, bvkmesh)
+            opt = SRInt3c2eOpt(
+                cell, with_df.auxcell, rsdf_omega, bvkmesh, pair_symmetry_level='sorted_shell')
             opt.cell = SortedCell.from_cell(cell, decontract=True, diffuse_cutoff=0.25)
             opt.build(separate_dd=True)
             if is_rhf:

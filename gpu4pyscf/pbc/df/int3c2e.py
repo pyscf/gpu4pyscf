@@ -22,19 +22,20 @@ import numpy as np
 import cupy as cp
 from pyscf.gto import (
     ATOM_OF, ANG_OF, NPRIM_OF, NCTR_OF, PTR_COEFF, PTR_EXP, PTR_COORD,
-    conc_env)
+    conc_env, cart2sph)
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
-    contract, asarray, transpose_sum, ndarray, empty_aligned, hermi_triu,
+    contract, asarray, transpose_sum, ndarray, empty_aligned,
     get_avail_mem)
-from gpu4pyscf.lib.utils import splits_by_blocksize, nearest_power2
+from gpu4pyscf.lib.utils import nearest_power2
 from gpu4pyscf.gto.mole import (
     groupby, PTR_BAS_COORD, extract_pgto_params, SortedCell,
     PBCIntEnvVars, _scale_sp_ctr_coeff)
 from gpu4pyscf.df.int3c2e_bdiv import (
-    get_ao_pair_loc, argsort_aux, _split_l_ctr_pattern, libvhf_rys,
+    get_ao_pair_loc, contraction_group_pair_offsets, argsort_aux,
+    _split_l_ctr_pattern, libvhf_rys, _recontract_cderi_gpu,
     int3c2e_scheme as mol_int3c2e_scheme)
 from gpu4pyscf.pbc.df.ft_ao import (
     libpbc, most_diffuse_pgto, FTOpt, ft_ao_scheme)
@@ -90,9 +91,11 @@ def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     auxcell = int3c2e_opt.auxcell
     bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
-    eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator(cart=cell.cell.cart)
-    recontract, pair_address = _create_pair_recontractor(
+    eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator()
+    recontract_params, pair_address, _ = _pair_recontraction_info(
         cell, batches, cell.cell.cart, bvk_ncells)
+    inp_idx, offsets, coef, output_ids = recontract_params[0]
+    pair_address = pair_address[output_ids]
     aux_coeff = auxcell.ctr_coeff
     naux_cart, naux = aux_coeff.shape
     j3c = eval_j3c()
@@ -104,7 +107,7 @@ def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     npair = j3c.shape[0]
     j3c = j3c.reshape(-1, naux_cart).dot(aux_coeff)
     host_j3c = j3c.reshape(npair, -1).get()
-    recontract(0, cderi, host_j3c)
+    _recontract_cderi_cpu(cderi, host_j3c, inp_idx, offsets, coef)
     j3c = cp.asarray(cderi)
     cderi = None
     if is_gamma_point:
@@ -222,7 +225,25 @@ def fill_triu_bvk(a, nao, bvkmesh, pair_address=None, conj_mapping=None, bvk_axi
     return a
 
 class SRInt3c2eOpt:
-    def __init__(self, cell, auxcell, omega, bvkmesh=None):
+    """Short-range three-center pairs with shell-level permutation symmetry.
+
+    pair_symmetry_level selects the triangle and its diagonal blocks:
+
+    * 'recontracted_shell' select triangle pairs based on rows of recontract_bas.
+      Equal rows in recontract_bas retain all pairs of their generated shells.
+      Prefer this level for integral tensor evaluation, such as CDERI and
+      recontracted AFT/RSJK integral tensors.
+    * 'sorted_shell' selects ish >= jsh in the sorted _bas array. Diagonal
+      blocks contain AO pairs within the same generated shell. This evaluates
+      fewer pairs and suits direct derivative contractions.
+
+    Set pair_symmetry_level before building; changing it requires
+    rebuilding intermediate attributes.
+    """
+    def __init__(self, cell, auxcell, omega, bvkmesh=None, *, pair_symmetry_level='recontracted_shell'):
+        if pair_symmetry_level not in ('recontracted_shell', 'sorted_shell'):
+            raise ValueError(f'Unknown pair symmetry level: {pair_symmetry_level}')
+        self.pair_symmetry_level = pair_symmetry_level
         self.omega = abs(omega)
         self.cell = cell
         self.auxcell = auxcell
@@ -242,19 +263,29 @@ class SRInt3c2eOpt:
         self.img_offsets = None
         self.dd_ft_opt = None
 
-    def build(self, separate_dd=False):
+    def build(self, separate_dd=False, contraction_group_size=None):
         """Build pair and image lists, optionally separating diffuse pairs.
 
-        With separate_dd=True, the SR evaluator contains only compact pairs;
-        dd_ft_opt holds the complementary Fourier-transform pair list.
+        separate_dd:
+            With separate_dd=True, the SR evaluator contains only compact pairs;
+            dd_ft_opt holds the complementary Fourier-transform pair list.
+
+        contraction_group_size : int, optional
+            Maximum number of Cartesian orbital AOs per contraction group.
+            Primitive contributions belonging to one contracted shell remain
+            together. If omitted, estimate the group size from available GPU
+            memory, the auxiliary basis size, and the BvK cell count.
         """
         assert not self.cell.space_group_symmetry
         auxcell = self.auxcell = SortedCell.from_cell(self.auxcell)
+        cell = self.cell = SortedCell.from_cell(
+            self.cell, group_size=contraction_group_size, decontract=True,
+            diffuse_cutoff=0.25)
+        assert cell.uniq_l_ctr[:,0].max() <= LMAX
         assert auxcell.uniq_l_ctr[:,0].max() <= L_AUX_MAX
 
-        cell = self.cell = SortedCell.from_cell(
-            self.cell, decontract=True, diffuse_cutoff=0.25)
-        assert cell.uniq_l_ctr[:,0].max() <= LMAX
+        bvkmesh = self.bvkmesh
+        bvk_ncells = np.prod(bvkmesh)
 
         omega = self.omega
         cell.omega = -omega
@@ -263,8 +294,6 @@ class SRInt3c2eOpt:
         # overlap integrals
         self.auxcell.rcut = _estimate_sr_2c2e_rcut(auxcell, -omega, cell.precision*1e-3)
 
-        bvkmesh = self.bvkmesh
-        bvk_ncells = np.prod(bvkmesh)
         self.bvkmesh_Ls = translation_vectors_for_kmesh(cell, bvkmesh, True)
         if np.prod(bvkmesh) == 1:
             bvkcell = cell
@@ -285,7 +314,7 @@ class SRInt3c2eOpt:
         Ls = Ls[cp.linalg.norm(Ls-.5, axis=1).argsort()]
         nimgs = len(Ls)
         logger.debug(cell, 'int3c2e_kernel omega = %g, rcut = %g, nimgs = %d',
-                     omega, rcut, nimgs)
+                     omega, self.rcut, nimgs)
 
         _atm, _bas, _env = conc_env(
             bvkcell._atm, bvkcell._bas, _scale_sp_ctr_coeff(bvkcell),
@@ -310,6 +339,10 @@ class SRInt3c2eOpt:
 
         nbas = cell.nbas
         img_counts = cp.zeros((nbas*bvk_ncells*nbas), dtype=np.uint32)
+        recontract_symmetry = self.pair_symmetry_level == 'recontracted_shell'
+        parent_shell = cp.asarray(cell.shell_to_recontract_bas) if recontract_symmetry else None
+        contraction_group = cp.asarray(np.repeat(
+            cell.contraction_group_ids, cell.l_ctr_counts), dtype=np.int32)
         symmetric = 1
         stream = cp.cuda.get_current_stream()
         libpbc.bvk_ovlp_img_counts(
@@ -318,6 +351,8 @@ class SRInt3c2eOpt:
             ctypes.cast(self.diffuse_exps.data.ptr, ctypes.c_void_p),
             ctypes.cast(log_c.data.ptr, ctypes.c_void_p),
             ctypes.c_float(log_cutoff), ctypes.c_int(symmetric),
+            ctypes.c_void_p(parent_shell.data.ptr if recontract_symmetry else 0),
+            ctypes.c_void_p(contraction_group.data.ptr),
             ctypes.c_void_p(stream.ptr))
 
         mask = img_counts > 0
@@ -360,10 +395,16 @@ class SRInt3c2eOpt:
         mask = mask.reshape(nbas, bvk_ncells, nbas)
 
         self.bas_ij_cache = bas_ij_cache = {}
-        groups = len(cell.uniq_l_ctr)
+        group_ids = cell.contraction_group_ids
+        groups = len(group_ids)
         l_ctr_offsets = _counts_to_offsets(cell.l_ctr_counts)
-        ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
         img = cp.arange(bvk_ncells, dtype=np.uint32) * nbas
+        # Parent diagonals may span multiple contraction patterns.
+        if recontract_symmetry:
+            ij_tasks = [(i, j) for i in range(groups) for j in range(groups)
+                        if group_ids[i] >= group_ids[j]]
+        else:
+            ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
         for i, j in ij_tasks:
             ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
             jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
@@ -378,6 +419,8 @@ class SRInt3c2eOpt:
                 sub_mask = dd_mask[ish0:ish1,:,jsh0:jsh1]
                 dd_bas_ij_cache[i, j] = bas_ij[sub_mask]
 
+        self.bas_ij_cache = bas_ij_cache = dict(cell.iter_pair_by_contraction_group(bas_ij_cache))
+        dd_bas_ij_cache = dict(cell.iter_pair_by_contraction_group(dd_bas_ij_cache))
         bas_ij_idx = cp.hstack(list(bas_ij_cache.values()), dtype=np.uint32)
         img_offsets = cp.empty(bas_ij_idx.size+1, dtype=np.uint32)
         img_counts[bas_ij_idx].cumsum(out=img_offsets[1:])
@@ -472,60 +515,42 @@ class SRInt3c2eOpt:
                       omega, theta, cutoff)
         return cutoff
 
-    def get_n_compact_pairs(self):
-        '''Count Cartesian AO pairs in the built SR shell-pair cache.'''
-        l = self.cell.uniq_l_ctr[:,0]
-        nf = (l + 1) * (l + 2) // 2
-        return sum(len(pairs) * int(nf[i]) * int(nf[j])
-                   for (i, j), pairs in self.bas_ij_cache.items())
+    def _split_bas_ij_idx(self, batch_size, pair_per_block, bas_ij_cache=None):
+        """Batch complete contraction-group pairs within a Cartesian AO limit.
 
-    def _split_bas_ij_idx(self, batch_size, pair_per_block):
-        '''Split consecutive shell pairs into Cartesian AO-pair batches.
-        batch_size is the target number of Cartesian AO pairs per batch.
-        '''
+        bas_ij_cache defaults to the compact SR pairs; pass the DD cache to
+        use the same partitioning for its Fourier-transform batches.
+        """
         cell = self.cell
-        if batch_size is None:
-            return [cell.aggregate_shl_pairs(self.bas_ij_cache, pair_per_block)]
+        if bas_ij_cache is None:
+            bas_ij_cache = self.bas_ij_cache
+        if batch_size is None or _cart_ao_pairs(cell, bas_ij_cache) <= batch_size:
+            return [cell.aggregate_shl_pairs(bas_ij_cache, pair_per_block)]
 
-        # If int3c2e nsp_per_block is smaller than ft_aopair nsp_per_block,
-        # multiple int3c2e blocks can correspond to one ft_aopair block.
-        # An int3c2e batch boundary may cut through an ft_aopair block,
-        # causing SR and LR batches to be misaligned.
-        nsp_per_block = ft_ao_scheme(cache_cart_idx=True)[0]
-        nsp_per_block = np.maximum(pair_per_block, nsp_per_block)
+        batch_offsets = contraction_group_pair_offsets(
+            bas_ij_cache, cell.contraction_group_ids)
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
-            self.bas_ij_cache, nsp_per_block)
-
-        ao_pair_loc = get_ao_pair_loc(
-            cell.uniq_l_ctr[:,0], self.bas_ij_cache, cart=True)
-        ao_pair_size_offsets = ao_pair_loc[shl_pair_offsets].get()
-        splits = splits_by_blocksize(ao_pair_size_offsets, batch_size)
+            bas_ij_cache, pair_per_block)
+        ao_pair_loc = get_ao_pair_loc(cell.uniq_l_ctr[:,0], bas_ij_cache, cart=True)
+        counts = np.diff(ao_pair_loc[cp.asarray(batch_offsets)].get())
+        assert counts.max(initial=0) <= batch_size
         block_offsets = shl_pair_offsets.get()
-
+        assert np.isin(batch_offsets, block_offsets).all()
+        block_splits = np.searchsorted(block_offsets, batch_offsets)
         batches = []
-        for s0, s1 in zip(splits[:-1], splits[1:]):
-            p0, p1 = block_offsets[s0], block_offsets[s1]
-            assert p0 != p1
-            # block sliced by shl_pair_offsets must be <= pair_per_block due to
-            # the limit of POOL_SIZE. Generate new offsets:
-            # [np.arange(b0, b1, pair_per_block)
-            #  for b0, b1 in zip(block_offsets[s0:s1], block_offsets[s0+1:s1+1])]
-            counts = np.diff(block_offsets[s0:s1+1])
-            repeats = (counts + pair_per_block - 1) // pair_per_block
-            sizes = np.full(repeats.sum(), pair_per_block, dtype=np.int32)
-            sizes[np.cumsum(repeats)-1] = (counts-1) % pair_per_block + 1
-            offsets = np.append(0, np.cumsum(sizes))
-            batches.append((bas_ij_idx[p0:p1], cp.asarray(offsets, dtype=np.int32)))
+        for p0, p1, b0, b1 in zip(batch_offsets[:-1], batch_offsets[1:],
+                                  block_splits[:-1], block_splits[1:]):
+            batches.append((bas_ij_idx[p0:p1], shl_pair_offsets[b0:b1+1]-int(p0)))
         return batches
 
-    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
-                          cart=None):
+    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None):
         '''Return the SR evaluator, primitive shell-pair batches and aux offsets.
 
         evaluate_j3c(shl_pair_batch_id, aux_batch_id, out=None) returns a
-        GPU [primitive pair, image, aux] buffer for the selected batches.
+        GPU [Cartesian primitive pair, image, aux] buffer for the selected batches.
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
-        Pair recontraction is set up separately with _create_pair_recontractor.
+        aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
+        Pair recontraction is set up separately with _pair_recontraction_info.
         '''
         if self.bvkmesh_Ls is None:
             self.build()
@@ -554,19 +579,14 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, uniq_l_ctr_aux, aux_loc, aux_batch_size)
 
         pair_per_block = _get_shl_pair_per_block(np.diff(l_ctr_aux_offsets), bvk_ncells)
-        bas_ij_batches = self._split_bas_ij_idx(ao_pair_batch_size, pair_per_block)
+        bas_ij_batches = self._split_bas_ij_idx(
+            ao_pair_batch_size, pair_per_block)
         shl_pair_batch_offsets = _counts_to_offsets(
             np.asarray([len(pairs) for pairs, _ in bas_ij_batches], dtype=np.int64))
-        ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
-
-        if cart is None:
-            cart = cell.cell.cart
+        ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, True, bvk_ncells)
 
         l = cp.asarray(cell._bas[:,ANG_OF], dtype=np.int32)
-        if cart:
-            nf = (l + 1) * (l + 2) // 2
-        else:
-            nf = l * 2 + 1
+        nf = (l + 1) * (l + 2) // 2
 
         logger.debug1(self.cell, 'sp_batches = %d, ksh_batches = %d',
                       len(bas_ij_batches), len(aux_groups))
@@ -578,7 +598,6 @@ class SRInt3c2eOpt:
         pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
-        c2s_pool = cp.empty((workers, THREADS*GOUT_WIDTH))
         int3c2e_envs = self.int3c2e_envs
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
@@ -612,7 +631,6 @@ class SRInt3c2eOpt:
                 ctypes.byref(int3c2e_envs),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
-                ctypes.cast(c2s_pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(head.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -626,7 +644,6 @@ class SRInt3c2eOpt:
                 ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(0), ctypes.c_int(aux_ao_offset),
                 ctypes.c_int(auxcell.nbas), ctypes.c_int(naux),
-                ctypes.c_int(not cart),
                 ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
                 ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
                 ctypes.c_float(log_cutoff),
@@ -640,6 +657,7 @@ class SRInt3c2eOpt:
     pair_and_diag_indices = FTOpt.pair_and_diag_indices
 
     def contract_dm(self, dm, kpts=None, hermi=0, sort_output=True):
+        assert self.pair_symmetry_level == 'recontracted_shell'
         input_kpts = kpts
         kpts, _ = _normalize_kpts(self.cell, kpts)
         assert dm.shape[1] == self.cell.nao
@@ -659,6 +677,8 @@ class SRInt3c2eOpt:
             dm *= 1./len(kpts)
         assert dm.dtype == np.float64
         assert dm.flags.c_contiguous
+        dm = _scale_diagonal(
+            dm.copy(), self.cell.p_ao_loc, self.cell.shell_to_recontract_bas)
 
         cell = self.cell
         auxcell = self.auxcell
@@ -728,6 +748,7 @@ class SRInt3c2eOpt:
         kpts follows the PySCF kpts convention; see
         gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
         """
+        assert self.pair_symmetry_level == 'recontracted_shell'
         kpts, is_single_kpt = _normalize_kpts(self.cell, kpts)
         is_gamma_point = kpts.is_gamma_only()
         assert auxvec.dtype == np.float64
@@ -805,7 +826,8 @@ class SRInt3c2eOpt:
             expLkz = expLk.view(np.float64).reshape(bvk_ncells,nkpts,2)
             vj = contract('Lkz,pLq->kpqz', expLkz, vj)
             vj = vj.view(np.complex128)[:,:,:,0]
-        vj = hermi_triu(vj)
+        _scale_diagonal(vj, cell.p_ao_loc, cell.shell_to_recontract_bas)
+        vj = transpose_sum(vj)
         if sort_output:
             vj = cell.apply_CT_mat_C(vj)
         return vj[0] if is_single_kpt else vj
@@ -927,21 +949,76 @@ def _counts_to_offsets(counts):
     out[0] = 0
     return out
 
-def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1):
-    '''Create an ordered partial CDERI tensor from a primitive shell triangle.
+def _scale_diagonal(a, ao_loc, shell_ids=None, *, aux_axis=None):
+    """Half-weight shell-diagonal blocks in place.
 
-    Preserve (i, image, j) orientation and half-weight diagonal primitive shell
-    blocks. Unpacking must add the exchanged tensor, not copy a triangle.
-    '''
+    aux_axis=None selects [*, nao, nao]; aux_axis=-1 selects
+    [*, nao, nao, naux]. The array must be contiguous.
+    """
+    assert aux_axis in (None, -1)
+    assert a.dtype in (np.float64, np.complex128)
+    assert a.flags.c_contiguous
+    if a.size == 0:
+        return a
+    if shell_ids is None:
+        shell_ids = np.arange(len(ao_loc) - 1)
+    ids = cp.asarray(np.repeat(shell_ids, np.diff(ao_loc)), dtype=np.int32)
+    nao = a.shape[-1] if aux_axis is None else a.shape[-2]
+    naux = 1 if aux_axis is None else a.shape[-1]
+    if aux_axis == -1 or a.dtype == np.complex128:
+        # Complex values occupy two doubles on the last axis.
+        err = libpbc.scale_tensor_diagonal(
+            ctypes.c_void_p(a.data.ptr), ctypes.c_void_p(ids.data.ptr),
+            ctypes.c_int(nao), ctypes.c_int(naux * (a.dtype.itemsize // 8)),
+            ctypes.c_size_t(a.size // (nao**2 * naux)),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    else:
+        err = libpbc.scale_matrix_diagonal(
+            ctypes.c_void_p(a.data.ptr), ctypes.c_void_p(ids.data.ptr),
+            ctypes.c_int(nao), ctypes.c_size_t(a.size),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err != 0:
+        raise RuntimeError('Shell-diagonal scaling failed')
+    return a
+
+
+def _pair_recontraction_info(cell, bas_ij_batches, cart, bvk_ncells=1):
+    """Build per-output gather metadata and contracted addresses in cache order.
+
+    Input pairs are Cartesian. For cart=False, fuse Cartesian-to-spherical
+    conversion with primitive contraction.
+
+    Returns:
+        recontraction_params: List of (inp_idx, offsets, coef, output_ids)
+            NumPy arrays, one tuple per input batch. For batch-local contracted
+            pair p, offsets[p]:offsets[p+1] selects its entries in inp_idx and
+            coef. inp_idx contains primitive-pair row indices local to the
+            batch; coef contains their recontraction weights. Only contributing
+            output pairs are included. output_ids maps these local pairs to
+            pair_addresses, for copying or adding the recontracted result.
+        pair_addresses: Contracted-pair addresses, encoded as
+            (i*bvk_ncells + image)*nao + j in the original contracted AO basis.
+        pair_offsets: Records the output-pair offsets for each batch. DD batches
+            can also contribute to previously registered output pairs.
+    """
+    lmax = int(cell._bas[:,ANG_OF].max())
+    if cart:
+        transforms = [np.eye((l+1)*(l+2)//2).ravel() for l in range(lmax+1)]
+    else:
+        # Primitive s and p components are already normalized.
+        transforms = [cart2sph(l, normalized='sp').ravel() for l in range(lmax+1)]
+    c2s_offsets = _counts_to_offsets(
+        np.array([x.size for x in transforms], dtype=np.int32))
+    c2s_data = np.concatenate(transforms)
+    angular_nnz = np.array([np.count_nonzero(x) for x in transforms],
+                           dtype=np.int32)
     recontract_bas = cp.asnumpy(cell.recontract_bas)
     recontract_coef = cp.asnumpy(cell.recontract_coef)
     recontraction_idx = cp.asnumpy(cell.recontraction_idx)
 
     nprims = recontract_bas[:,NPRIM_OF]
     prim_offsets = _counts_to_offsets(nprims)
-    recon_shell_idx = np.empty(cell.nbas, dtype=np.int32)
-    recon_shell_idx[recontraction_idx] = np.repeat(
-        np.arange(len(recontract_bas)), nprims)
+    recon_shell_idx = cell.shell_to_recontract_bas
     prim_id_within_shell = np.empty(cell.nbas, dtype=np.int32)
     prim_id_within_shell[recontraction_idx] = (
         np.arange(cell.nbas) - np.repeat(prim_offsets[:-1], nprims))
@@ -961,22 +1038,27 @@ def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1):
     pair_addresses = np.empty(nao**2*bvk_ncells, dtype=np.int32)
 
     nctr_max = recontract_bas[:,NCTR_OF].max()
-    ao_pair_counts = _count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
-    size = ao_pair_counts.max(initial=0) * nctr_max**2
-    out_idx = np.empty(size, dtype=np.int32)
+    primitive_nnz = cp.asarray(angular_nnz[cell._bas[:,ANG_OF]], dtype=np.int64)
+    size = []
+    for bas_ij_idx, _ in bas_ij_batches:
+        i = bas_ij_idx // (cell.nbas*bvk_ncells)
+        j = bas_ij_idx % cell.nbas
+        size.append(int((primitive_nnz[i]*primitive_nnz[j]).sum()))
+    size = max(size) * int(nctr_max)**2
+    inp_idx = np.empty(size, dtype=np.int32)
     coef = np.empty(size, dtype=np.float64)
-    out_offsets = np.empty(ao_pair_counts.max(initial=0)+1, dtype=np.int32)
-    out_offsets[0] = 0
+    offsets = np.empty(len(pair_addresses)+1, dtype=np.int32)
+    offsets[0] = 0
 
     recontraction_params = []
+    pair_offsets = [0]
 
     cderi_npairs = ctypes.c_int(0)
     for batch_id, (bas_ij_idx, _) in enumerate(bas_ij_batches):
         bas_ij_idx = cp.asnumpy(bas_ij_idx)
-        inp_count = ao_pair_counts[batch_id]
 
         out_count = libpbc.PBCpair_recontraction_info(
-            out_idx.ctypes, out_offsets.ctypes, coef.ctypes,
+            inp_idx.ctypes, offsets.ctypes, coef.ctypes,
             pair_addresses.ctypes, output_lut.ctypes,
             ctypes.byref(cderi_npairs),
             bas_ij_idx.ctypes, ctypes.c_int(len(bas_ij_idx)),
@@ -984,34 +1066,48 @@ def _create_pair_recontractor(cell, bas_ij_batches, cart, bvk_ncells=1):
             recontract_bas.ctypes, recontract_coef.ctypes,
             ao_loc.ctypes,
             ctypes.c_int(cell.nbas), ctypes.c_int(bvk_ncells),
-            ctypes.c_int(nao), ctypes.c_int(cart))
+            ctypes.c_int(nao), ctypes.c_int(cart),
+            c2s_data.ctypes, c2s_offsets.ctypes, angular_nnz.ctypes)
 
+        pair_offsets.append(cderi_npairs.value)
+        # The native metadata uses the shared address table. Keep only pairs
+        # touched by this batch so recontraction always writes a local buffer.
+        counts = np.diff(offsets[:cderi_npairs.value+1])
+        output_ids = np.nonzero(counts)[0].astype(np.int32)
+        local_offsets = _counts_to_offsets(counts[output_ids])
         recontraction_params.append(
-            (out_idx[:out_count].copy(), out_offsets[:inp_count+1].copy(),
-             coef[:out_count].copy()))
+            (inp_idx[:out_count].copy(), local_offsets,
+             coef[:out_count].copy(), output_ids))
 
     pair_addresses = pair_addresses[:cderi_npairs.value].copy()
+    return recontraction_params, pair_addresses, np.asarray(pair_offsets, dtype=np.int32)
 
-    def recontract(batch_id, cderi, j3c, pair_start=0):
-        """Scatter a contiguous [primitive_pair, aux] slice into shared CDERI.
-        """
-        assert j3c.dtype == cderi.dtype
-        npair, naux = j3c.shape
-        out_idx, out_offsets, coef = recontraction_params[batch_id]
-        # Keep absolute offsets into out_idx/coef; only the input rows are sliced.
-        out_offsets = out_offsets[pair_start:pair_start+npair+1]
-        assert len(out_offsets) == npair + 1
-        if j3c.dtype == np.float64:
-            kern = libpbc.PBCrecontract_cderi
-        else:
-            kern = libpbc.PBCzrecontract_cderi
-        kern(cderi.ctypes, j3c.ctypes,
-             out_idx.ctypes, out_offsets.ctypes, coef.ctypes,
-             ctypes.c_int(naux), ctypes.c_int(cderi.shape[1]),
-             ctypes.c_int(npair))
-        return cderi
+def _recontract_cderi_cpu(cderi, j3c, inp_idx, offsets, coef, pair_start=0):
+    """Gather host [primitive_pair, aux] into batch-local [aux, contracted_pair].
 
-    return recontract, pair_addresses
+    inp_idx, offsets and coef use the same gather format as the GPU path.
+    pair_start locates the input slice within its full primitive-pair batch.
+    """
+    assert j3c.dtype == cderi.dtype
+    npair, naux = j3c.shape
+    assert len(offsets) == cderi.shape[1] + 1
+    assert cderi.shape[0] == naux
+    if j3c.dtype == np.float64:
+        kern = libpbc.PBCrecontract_cderi
+    else:
+        kern = libpbc.PBCzrecontract_cderi
+    kern(cderi.ctypes, j3c.ctypes,
+         inp_idx.ctypes, offsets.ctypes, coef.ctypes,
+         ctypes.c_int(naux), ctypes.c_int(cderi.shape[1]),
+         ctypes.c_int(npair), ctypes.c_int(pair_start))
+    return cderi
+
+def _cart_ao_pairs(cell, bas_ij_cache):
+    """Count Cartesian AO pairs in a compact or diffuse shell-pair cache."""
+    l = cell.uniq_l_ctr[:,0]
+    nf = (l + 1) * (l + 2) // 2
+    return sum(len(pairs) * int(nf[i]) * int(nf[j])
+               for (i, j), pairs in bas_ij_cache.items())
 
 def _count_ao_pairs(cell, bas_ij_batches, cart, ncells=1):
     l = cp.asarray(cell._bas[:,ANG_OF])
@@ -1022,7 +1118,7 @@ def _count_ao_pairs(cell, bas_ij_batches, cart, ncells=1):
     bvk_nbas = cell.nbas * ncells
     sizes = []
     for bas_ij_idx, _ in bas_ij_batches:
-        i, j = divmod(bas_ij_idx, bvk_nbas)
-        j = j % cell.nbas
-        sizes.append(nf[i].dot(nf[j]))
+        i = bas_ij_idx // bvk_nbas
+        j = bas_ij_idx % cell.nbas
+        sizes.append(int((nf[i]*nf[j]).sum()))
     return cp.array(sizes, dtype=np.int32).get()
