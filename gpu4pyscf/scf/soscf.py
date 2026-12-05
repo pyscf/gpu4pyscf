@@ -206,6 +206,7 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
             # With real Davidson coefficients, N complex rotations span up to 2N
             # real directions. Using N would stop at an incomplete subspace.
             problem_size *= 2
+        assert problem_size > 0
 
         ah_conv_tol = min(norm_gorb**2, mf.ah_conv_tol)
         # increase the AH accuracy when approach convergence
@@ -536,6 +537,7 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
             mf.dump_chk(locals())
     log.info('macro X = %d  E=%.15g  |g|= %g  total %d KF %d JK',
              imacro+1, e_tot, norm_gorb, kftot+1, jktot+1)
+    mf.cycles = imacro + 1
 
     if cp.any(mo_occ==0):
         homo = mo_energy[mo_occ>0].max()
@@ -726,6 +728,7 @@ def newton(mf):
         return mf
 
     assert isinstance(mf, hf.SCF)
+    assert not hasattr(mf, "sigma")
 
     if mf.istype('ROHF'):
         cls = _SecondOrderROHF
