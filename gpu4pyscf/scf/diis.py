@@ -46,6 +46,7 @@ class CDIIS(lib.diis.DIIS):
         self.rollback = False
         self.Corth = None
         self.space = 8
+        self.damp = 0
 
     def update(self, s, d, f, *args, **kwargs):
         if d.dtype == cp.complex128:
@@ -63,7 +64,16 @@ class CDIIS(lib.diis.DIIS):
             assert self.Corth.ndim == 2
             nao, nmo = self.Corth.shape
         errvec = pack_tril(errvec.reshape(-1,nmo,nmo))
-        f_tril = pack_tril(f.reshape(-1,nao,nao))
+        f_prev = kwargs.get('f_prev', None)
+        if not self.damp or abs(self.damp) < 1e-6 or f_prev is None:
+            f_in = f
+        else:
+            if isinstance(f_prev, (tuple, list)):
+                f_prev = cp.stack([asarray(x) for x in f_prev])
+            else:
+                f_prev = asarray(f_prev)
+            f_in = f * (1 - self.damp) + f_prev * self.damp
+        f_tril = pack_tril(f_in.reshape(-1,nao,nao))
         xnew = lib.diis.DIIS.update(self, f_tril, xerr=errvec)
         if self.rollback > 0 and len(self._bookkeep) == self.space:
             self._bookkeep = self._bookkeep[-self.rollback:]
