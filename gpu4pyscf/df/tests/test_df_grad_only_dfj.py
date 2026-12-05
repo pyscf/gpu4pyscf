@@ -61,9 +61,9 @@ def _vs_cpu(mf, tol):
     print('CPU - GPU:', err)
     assert err < tol
 
-def _ks(mol, xc, unrestricted=False):
+def _ks(mol, xc, unrestricted=False, auxbasis=auxbasis0):
     mf = mol.UKS(xc=xc) if unrestricted else mol.RKS(xc=xc)
-    mf = mf.to_gpu().density_fit(auxbasis=auxbasis0, only_dfj=True)
+    mf = mf.to_gpu().density_fit(auxbasis=auxbasis, only_dfj=True)
     mf.grids.level = 3
     mf.nlcgrids.level = 1
     return mf
@@ -100,8 +100,10 @@ class KnownValues(unittest.TestCase):
         _vs_cpu(_ks(mol_open, 'b3lyp', unrestricted=True), tol=1e-7)
 
     def test_rks_rsh_nlc_only_dfj_grad_matches_finite_difference(self):
-        # Runs on every PySCF version: no CPU reference needed.
-        mf = _ks(mol_closed, 'wb97m_v')
+        # Runs on every PySCF version: no CPU reference needed. The J-fitting
+        # basis makes a density-fitted K gradient visibly wrong (2.7e-5 Eh/bohr
+        # without the fix), which the JK-fitting basis would hide.
+        mf = _ks(mol_closed, 'wb97m_v', auxbasis='def2-universal-jfit')
         mf.conv_tol = 1e-12
         mf.direct_scf_tol = 1e-14
         mf.kernel()
