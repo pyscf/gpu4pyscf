@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+import contextlib
 import numpy as np
 import numpy
 import cupy
@@ -48,6 +49,28 @@ def cart2sph_cutensor(t, axis=0, ang=1, out=None):
         out = out.reshape([i0*nli, li_size[1], i3])
     t_sph = contract('min,ip->mpn', t_cart, c2s, out=out)
     return t_sph.reshape(out_shape)
+
+@contextlib.contextmanager
+def refusing_device(n_refusals, status=2):
+    '''
+    Replace the function that set_conditional_mempool_malloc calls for the
+    large chunks. Its first n_refusals calls raise CUDARuntimeError(status);
+    2 is cudaErrorMemoryAllocation. Yields the list of the requested sizes.
+    '''
+    cuda_malloc = cupy.cuda.memory._malloc
+    requests = []
+    def malloc(size):
+        requests.append(size)
+        if len(requests) <= n_refusals:
+            raise cupy.cuda.runtime.CUDARuntimeError(status)
+        return cuda_malloc(size)
+    cupy.cuda.memory._malloc = malloc
+    cupy_helper.set_conditional_mempool_malloc()
+    try:
+        yield requests
+    finally:
+        cupy.cuda.memory._malloc = cuda_malloc
+        cupy_helper.set_conditional_mempool_malloc()
 
 class KnownValues(unittest.TestCase):
     def test_take_last2d(self):
@@ -418,6 +441,38 @@ class KnownValues(unittest.TestCase):
         result = krylov(lambda x: .125 * x, rhs, x0=None, tol=1e-4)
         np.testing.assert_array_equal(result.get(), np.zeros(2))
         self.assertLess(float(cupy.linalg.norm(1.125 * result - rhs)), 1e-4)
+
+    def test_conditional_mempool_malloc_retry(self):
+        # The device refuses a large chunk while the memory pool holds a block
+        # that is not in use: the block is released to the device and the
+        # allocation is made again.
+        mempool = cupy.get_default_memory_pool()
+        a = cupy.zeros(1000)  # from the memory pool
+        del a
+        self.assertGreater(mempool.free_bytes(), 0)
+        with refusing_device(1) as requests:
+            b = cupy.zeros(cupy_helper.MEMPOOL_THRESHOLD // 8 + 16)
+            self.assertEqual(requests, [b.nbytes, b.nbytes])
+            self.assertEqual(mempool.free_bytes(), 0)
+            self.assertEqual(float(b.sum()), 0)
+
+    def test_conditional_mempool_malloc_out_of_memory(self):
+        # A device that has no such chunk: the error of the CuPy memory pool
+        # after three attempts. Allocations of the memory pool do not take
+        # this path.
+        with refusing_device(3) as requests:
+            with self.assertRaises(cupy.cuda.memory.OutOfMemoryError):
+                cupy.empty(cupy_helper.MEMPOOL_THRESHOLD // 8 + 16)
+            self.assertEqual(len(requests), 3)
+            cupy.zeros(1000)
+            self.assertEqual(len(requests), 3)
+
+    def test_conditional_mempool_malloc_other_errors(self):
+        # Errors other than out-of-memory are passed on at the first attempt
+        with refusing_device(3, status=1) as requests:  # cudaErrorInvalidValue
+            with self.assertRaises(cupy.cuda.runtime.CUDARuntimeError):
+                cupy.empty(cupy_helper.MEMPOOL_THRESHOLD // 8 + 16)
+            self.assertEqual(len(requests), 1)
 
 
 if __name__ == "__main__":
