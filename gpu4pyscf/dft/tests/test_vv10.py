@@ -17,6 +17,7 @@ import numpy as np
 import pyscf
 from gpu4pyscf.dft import rks, uks
 from gpu4pyscf.dft.numint import VV10EmulationMode
+from gpu4pyscf.lib.multi_gpu import num_devices
 
 def setUpModule():
     global mol, mol_unrestricted
