@@ -274,6 +274,20 @@ if(USE_HIP)
   # + the host effective-warp-size helper (force-included after the shim, so the
   # HIP runtime it uses is already available).
   set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Wno-register -include ${PROJECT_SOURCE_DIR}/compat/hip/gpu_runtime.h -include ${PROJECT_SOURCE_DIR}/compat/warp_size.h")
+  # Work around miscompiles of the Rys J/K kernels in the ROCm 10.1 and 10.2
+  # compilers (both report AMD clang 24.0.0). With 10.1, on gfx90a and gfx942 a
+  # load in the persistent loop overwrites the zero that machine LICM hoisted out
+  # of the loop as the atomicAdd offset, and every basis with d shells faults.
+  # 10.2 fixes that (LLVM 8c6e07731faf) but still miscompiles these kernels: the
+  # nuclear gradient J/K is silently wrong on gfx942 and hangs on gfx90a, and the
+  # exchange kernels fault on gfx1201. Disabling machine LICM avoids all of
+  # these, so the flag is applied to every HIP build. Under -fgpu-rdc the device
+  # code is generated at link time, and CMake's HIP link rule passes
+  # CMAKE_HIP_FLAGS there too.
+  option(HIP_DISABLE_MACHINE_LICM "Pass -mllvm -disable-machine-licm (ROCm 10.1 and 10.2 compiler workaround)" ON)
+  if(HIP_DISABLE_MACHINE_LICM)
+    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -mllvm -disable-machine-licm")
+  endif()
 
   # Wavefront width is derived per device sub-compilation from the target
   # __gfxNNN__ macro in the force-included warp_size.h (64 on GCN/CDNA, 32 on
