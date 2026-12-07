@@ -282,7 +282,7 @@ class KSCFSmearing(unittest.TestCase):
             mf.kernel(dm0=dm0)
             return np.array(hist)
 
-        mf_c = pbc_cpu_scf.RHF(crystal).smearing(0.05, 'gauss')
+        mf_c = cpu_addons.smearing(pbc_cpu_scf.RHF(crystal), 0.05, 'gauss')
         mf_g = pbc_gpu_scf.RHF(crystal).smearing(0.05, 'gauss')
         mf_0 = pbc_gpu_scf.RHF(crystal).smearing(0.05, 'gauss')
         for mf in (mf_c, mf_g, mf_0):
