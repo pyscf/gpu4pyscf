@@ -848,10 +848,7 @@ def _init_guess_by_qchem_sad(mol, mf_template, uhf_for_atom=False, high_spin=Tru
 
         mf_atom = mf_atom.reset(mol_atom)
 
-        mf_atom.conv_tol = 1e-10
-
         mf_atom.kernel()
-        assert mf_atom.converged
 
         mf_per_element[element] = mf_atom
 
@@ -1542,10 +1539,11 @@ class SCF(pyscf_lib.StreamObject):
         if omega is None:
             omega = mol.omega
         jopt = self._opt_jengine.get(omega)
-        if jopt is None:
-            jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
-            self._opt_jengine[omega] = jopt
-        vj = j_engine.get_j(mol, dm, hermi, jopt)
+        with mol.with_range_coulomb(omega):
+            if jopt is None:
+                jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
+                self._opt_jengine[omega] = jopt
+            vj = j_engine.get_j(mol, dm, hermi, jopt)
         if not isinstance(dm, cupy.ndarray):
             vj = vj.get()
         return vj

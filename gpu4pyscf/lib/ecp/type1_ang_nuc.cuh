@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#pragma once
+
 template <int l> __device__
-double type1_ang_nuc_l(const int i, const int j, const int k,
+static double type1_ang_nuc_l(const int i, const int j, const int k,
                     double * __restrict__ unitr){
 return 0.0;
 }

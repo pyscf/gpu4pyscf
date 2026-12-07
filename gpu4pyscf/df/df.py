@@ -606,7 +606,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     current_device = cp.cuda.device.get_device_id()
     eval_j3c, aux_sorting, ao_pair_offsets, _, clone_context = intopt.int3c2e_evaluator(
         ao_pair_batch_size=batch_size, reorder_aux=True,
-        pair_batch_by_l=needs_recontraction, return_clone_context=True,
+        return_clone_context=True,
         omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
     cderi_batch_size = int(max(ao_pair_offsets[1:] - ao_pair_offsets[:-1]))
     batch_size = cderi_batch_size

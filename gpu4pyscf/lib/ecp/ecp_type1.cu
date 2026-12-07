@@ -14,198 +14,16 @@
  * limitations under the License.
  */
 
-__device__
-void type1_rad_part(double* __restrict__ rad_all, const int LIJ, double k, double aij, double ur)
-{
-    setup_context();
-    const double kaij = k / (2*aij);
-    const double fac = kaij * kaij * aij;
-    double r = 0.0;
-    if (threadIdx_x < NGAUSS){
-        r = r128[threadIdx_x];
-    }
-    double tmp = r - kaij;
-    tmp = fac - aij*tmp*tmp;
-    double bval[AO_LIJMAX+1];
-    const int LIJ1 = LIJ + 1;
-    double rur;
-    if (ur == 0 || tmp > CUTOFF || tmp < -(EXPCUTOFF+6.+30.)) {
-        rur = 0;
-        for (int i = 0; i < LIJ1; i++){
-            bval[i] = 0;
-        }
-    } else {
-        rur = ur * exp(tmp);
-        _ine(bval, LIJ, k*r);
-    }
-
-    for (int i = threadIdx_x; i < LIJ1*LIJ1; i+=blockDim_x){
-        rad_all[i] = 0.0;
-    }
-    __syncthreads();
-    for (int lab = 0; lab <= LIJ; lab++){
-        if (lab > 0){
-            rur *= r;
-        }
-        for (int i = lab%2; i <= LIJ; i+=2){
-            block_reduce(rur*bval[i], rad_all+lab*LIJ1+i);
-        }
-    }
-}
-/*
-template <int l> __device__
-double type1_ang_nuc_l(const int i, const int j, const int k, double *unitr){
-    double rxPow[l+1], ryPow[l+1], rzPow[l+1];
-    rxPow[0] = ryPow[0] = rzPow[0] = 1.0;
-    for (int li = 1; li <= l; li++) {
-        rxPow[li] = rxPow[li - 1] * unitr[0];
-        ryPow[li] = ryPow[li - 1] * unitr[1];
-        rzPow[li] = rzPow[li - 1] * unitr[2];
-    }
-
-    double g[(l+1)*(l+2)/2];
-    int index = 0;
-    for (int li = l; li >= 0; li--) {
-        for (int lj = l - li; lj >= 0; lj--) {
-            int lk = l - li - lj;
-            g[index++] = rxPow[li] * ryPow[lj] * rzPow[lk];
-        }
-    }
-
-    double c[2*l+1];
-    cart2sph<l>(c, g);
-    double nuc[(l+1)*(l+2)/2];
-    sph2cart<l>(nuc, c);
-
-    double tmp = 0.0;
-    for (int n = 0; n < (l+1)*(l+2)/2; n++){
-        const int ps = _cart_pow_y[n];
-        const int pt = _cart_pow_z[n];
-        const int pr = l - ps - pt;
-        if ((i+pr)%2 || (j+ps)%2 || (k+pt)%2){
-            continue;
-        }
-        tmp += nuc[n] * int_unit_xyz(i+pr, j+ps, k+pt);
-    }
-    return tmp;
-}
-*/
-
-__device__
-void type1_rad_ang(double *rad_ang, const int LIJ, double *r, double *rad_all, const double fac)
-{
-    setup_context();
-    double unitr[3];
-    if (r[0]*r[0] + r[1]*r[1] + r[2]*r[2] < 1e-16){
-        unitr[0] = 0;
-        unitr[1] = 0;
-        unitr[2] = 0;
-    } else {
-        double norm_r = -rnorm3d(r[0], r[1], r[2]);
-        unitr[0] = r[0] * norm_r;
-        unitr[1] = r[1] * norm_r;
-        unitr[2] = r[2] * norm_r;
-    }
-
-    // loop over i+j+k<=LIJ
-    // TODO: find a closed form?
-    for (int n = threadIdx_x; n < (LIJ+1)*(LIJ+1)*(LIJ+1); n+=blockDim_x){
-        const int i = n/(LIJ+1)/(LIJ+1);
-        const int j = n/(LIJ+1)%(LIJ+1);
-        const int k = n%(LIJ+1);
-        if (i+j+k > LIJ || (i+j+k)%2 == 1){
-            continue;
-        }
-        // need_even to ensure (i+j+k+lmb) is even
-        double s = 0.0;
-        double *prad = rad_all + (i+j+k)*(LIJ+1);
-        if (LIJ >= 0) s += prad[0] * type1_ang_nuc_l<0>(i, j, k, unitr);
-        if (LIJ >= 2) s += prad[2] * type1_ang_nuc_l<2>(i, j, k, unitr);
-        if (LIJ >= 4) s += prad[4] * type1_ang_nuc_l<4>(i, j, k, unitr);
-        if (LIJ >= 6) s += prad[6] * type1_ang_nuc_l<6>(i, j, k, unitr);
-        if (LIJ >= 8) s += prad[8] * type1_ang_nuc_l<8>(i, j, k, unitr);
-        if (LIJ >= 10)s += prad[10]* type1_ang_nuc_l<10>(i, j, k, unitr);
-        rad_ang[i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k] += fac*s;
-        //atomicAdd(rad_ang + i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k, fac*s);
-    }
-
-    for (int n = threadIdx_x; n < (LIJ+1)*(LIJ+1)*(LIJ+1); n+=blockDim_x){
-        const int i = n/(LIJ+1)/(LIJ+1);
-        const int j = n/(LIJ+1)%(LIJ+1);
-        const int k = n%(LIJ+1);
-        if (i+j+k > LIJ || (i+j+k)%2 == 0){
-            continue;
-        }
-        // need_even to ensure (i+j+k+lmb) is even
-        double s = 0.0;
-        double *prad = rad_all + (i+j+k)*(LIJ+1);
-        if (LIJ >= 1) s += prad[1] * type1_ang_nuc_l<1>(i, j, k, unitr);
-        if (LIJ >= 3) s += prad[3] * type1_ang_nuc_l<3>(i, j, k, unitr);
-        if (LIJ >= 5) s += prad[5] * type1_ang_nuc_l<5>(i, j, k, unitr);
-        if (LIJ >= 7) s += prad[7] * type1_ang_nuc_l<7>(i, j, k, unitr);
-        if (LIJ >= 9) s += prad[9] * type1_ang_nuc_l<9>(i, j, k, unitr);
-        rad_ang[i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k] += fac*s;
-        //atomicAdd(rad_ang + i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k, fac*s);
-    }
-}
-
-template <int LIJ> __device__
-void type1_rad_ang(double *rad_ang, double *r, double *rad_all, const double fac)
-{
-    setup_context();
-    double unitr[3];
-    if (r[0]*r[0] + r[1]*r[1] + r[2]*r[2] < 1e-16){
-        unitr[0] = 0;
-        unitr[1] = 0;
-        unitr[2] = 0;
-    } else {
-        double norm_r = -rnorm3d(r[0], r[1], r[2]);
-        unitr[0] = r[0] * norm_r;
-        unitr[1] = r[1] * norm_r;
-        unitr[2] = r[2] * norm_r;
-    }
-
-    // loop over i+j+k<=LIJ
-    // TODO: find a closed form?
-    for (int n = threadIdx_x; n < (LIJ+1)*(LIJ+1)*(LIJ+1); n+=blockDim_x){
-        const int i = n/(LIJ+1)/(LIJ+1);
-        const int j = n/(LIJ+1)%(LIJ+1);
-        const int k = n%(LIJ+1);
-        if (i+j+k > LIJ || (i+j+k)%2 == 1){
-            continue;
-        }
-        // need_even to ensure (i+j+k+lmb) is even
-        double s = 0.0;
-        double *prad = rad_all + (i+j+k)*(LIJ+1);
-        if constexpr (LIJ >= 0) s += prad[0] * type1_ang_nuc_l<0>(i, j, k, unitr);
-        if constexpr (LIJ >= 2) s += prad[2] * type1_ang_nuc_l<2>(i, j, k, unitr);
-        if constexpr (LIJ >= 4) s += prad[4] * type1_ang_nuc_l<4>(i, j, k, unitr);
-        if constexpr (LIJ >= 6) s += prad[6] * type1_ang_nuc_l<6>(i, j, k, unitr);
-        if constexpr (LIJ >= 8) s += prad[8] * type1_ang_nuc_l<8>(i, j, k, unitr);
-        if constexpr (LIJ >= 10)s += prad[10]* type1_ang_nuc_l<10>(i, j, k, unitr);
-        rad_ang[i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k] += fac*s;
-        //atomicAdd(rad_ang + i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k, fac*s);
-    }
-
-    for (int n = threadIdx_x; n < (LIJ+1)*(LIJ+1)*(LIJ+1); n+=blockDim_x){
-        const int i = n/(LIJ+1)/(LIJ+1);
-        const int j = n/(LIJ+1)%(LIJ+1);
-        const int k = n%(LIJ+1);
-        if (i+j+k > LIJ || (i+j+k)%2 == 0){
-            continue;
-        }
-        // need_even to ensure (i+j+k+lmb) is even
-        double s = 0.0;
-        double *prad = rad_all + (i+j+k)*(LIJ+1);
-        if constexpr (LIJ >= 1) s += prad[1] * type1_ang_nuc_l<1>(i, j, k, unitr);
-        if constexpr (LIJ >= 3) s += prad[3] * type1_ang_nuc_l<3>(i, j, k, unitr);
-        if constexpr (LIJ >= 5) s += prad[5] * type1_ang_nuc_l<5>(i, j, k, unitr);
-        if constexpr (LIJ >= 7) s += prad[7] * type1_ang_nuc_l<7>(i, j, k, unitr);
-        if constexpr (LIJ >= 9) s += prad[9] * type1_ang_nuc_l<9>(i, j, k, unitr);
-        rad_ang[i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k] += fac*s;
-        //atomicAdd(rad_ang + i*(LIJ+1)*(LIJ+1) + j*(LIJ+1) + k, fac*s);
-    }
-}
+#include <stdio.h>
+#include "gpu_compat.h"
+#include "ecp.h"
+#include "ecp_launchers.h"
+#include "bessel.cuh"
+#include "cart2sph.cuh"
+#include "gauss_chebyshev.cuh"
+#include "common.cuh"
+#include "type1_ang_nuc.cuh"
+#include "ecp_type1.cuh"
 
 template <int LI, int LJ> __global__
 void type1_cart(double *gctr,
@@ -243,8 +61,10 @@ void type1_cart(double *gctr,
     rcb[0] = rc[0] - rj[0];
     rcb[1] = rc[1] - rj[1];
     rcb[2] = rc[2] - rj[2];
-    const double r2ca = rca[0]*rca[0] + rca[1]*rca[1] + rca[2]*rca[2];
-    const double r2cb = rcb[0]*rcb[0] + rcb[1]*rcb[1] + rcb[2]*rcb[2];
+    const double dx = ri[0] - rj[0];
+    const double dy = ri[1] - rj[1];
+    const double dz = ri[2] - rj[2];
+    const double r2ab = dx*dx + dy*dy + dz*dz;
 
     double ur = 0.0;
     for (int kbas = ecploc[ksh]; kbas < ecploc[ksh+1]; kbas++){
@@ -269,7 +89,7 @@ void type1_cart(double *gctr,
             type1_rad_part(rad_all, LI+LJ, k, aij, ur);
             __syncthreads();
 
-            const double eij = exp(-ai[ip]*r2ca - aj[jp]*r2cb);
+            const double eij = exp(-ai[ip]*(aj[jp]/aij)*r2ab);
             const double ceij = eij * ci[ip] * cj[jp];
             type1_rad_ang<LI+LJ>(rad_ang, rij, rad_all, fac*ceij);
             //type1_rad_ang(rad_ang, LI+LJ, rij, rad_all, fac*ceij);
@@ -368,8 +188,10 @@ void type1_cart_general(double *gctr,
     rcb[0] = rc[0] - rj[0];
     rcb[1] = rc[1] - rj[1];
     rcb[2] = rc[2] - rj[2];
-    const double r2ca = rca[0]*rca[0] + rca[1]*rca[1] + rca[2]*rca[2];
-    const double r2cb = rcb[0]*rcb[0] + rcb[1]*rcb[1] + rcb[2]*rcb[2];
+    const double dx = ri[0] - rj[0];
+    const double dy = ri[1] - rj[1];
+    const double dz = ri[2] - rj[2];
+    const double r2ab = dx*dx + dy*dy + dz*dz;
 
     double ur = 0.0;
     for (int kbas = ecploc[ksh]; kbas < ecploc[ksh+1]; kbas++){
@@ -394,7 +216,7 @@ void type1_cart_general(double *gctr,
             type1_rad_part(rad_all, LI+LJ, k, aij, ur);
             __syncthreads();
 
-            const double eij = exp(-ai_prim*r2ca - aj_prim*r2cb);
+            const double eij = exp(-ai_prim*(aj_prim/aij)*r2ab);
             const double ceij = eij * ci[ip] * cj[jp];
             type1_rad_ang(rad_ang, LI+LJ, rij, rad_all, fac*ceij);
             __syncthreads();
@@ -464,3 +286,42 @@ void type1_cart_general(double *gctr,
     return;
 }
 
+int ECP_type1_cart(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream)
+{
+    // one task per thread block
+    auto threads = make_block(THREADS);
+    auto blocks = make_grid(ntasks);
+    int task_type = li * 10 + lj;
+    switch (task_type)
+    {
+    case 0:  LAUNCH_KERNEL((type1_cart<0,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 1:  LAUNCH_KERNEL((type1_cart<0,1>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 11: LAUNCH_KERNEL((type1_cart<1,1>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 2:  LAUNCH_KERNEL((type1_cart<0,2>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 3:  LAUNCH_KERNEL((type1_cart<0,3>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 12: LAUNCH_KERNEL((type1_cart<1,2>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 4:  LAUNCH_KERNEL((type1_cart<0,4>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 13: LAUNCH_KERNEL((type1_cart<1,3>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 22: LAUNCH_KERNEL((type1_cart<2,2>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    default: {
+        const int lij1 = li+lj+1;
+        const int lij3 = lij1*lij1*lij1;
+
+        int smem_size = 0;
+        smem_size += lij3;      // rad_ang
+        smem_size += lij1*lij1; // rad_all
+        LAUNCH_KERNEL(type1_cart_general, blocks, threads, smem_size*sizeof(double), stream,
+            gctr, li, lj,
+            ao_loc, nao,
+            tasks, ntasks,
+            ecpbas, ecploc,
+            atm, bas, env);
+    }
+    }
+    return 0;
+}

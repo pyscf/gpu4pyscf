@@ -119,11 +119,6 @@ while (1) {
         nst_per_block = THREADS / gout_stride;
     }
     __syncthreads();
-    int ish_cell0 = ish;
-    int jsh_cell0 = jsh % envs.nbas;
-    if (ish_cell0 < jsh_cell0) {
-        continue;
-    }
     int gout_id = thread_id / nst_per_block;
     int st_id = thread_id - gout_id * nst_per_block;
 

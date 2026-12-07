@@ -55,6 +55,26 @@ def test_j_engine():
     assert abs(vj1 - ref).max() < 5e-9
     assert abs(lib.fp(vj1) - -3491.404124194866) < 1e-9
 
+def test_scf_get_j_omega():
+    mol = pyscf.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+    mf = mol.RHF().to_gpu()
+    dm = np.eye(mol.nao)
+    for omega in (.3, -.3, .3):
+        ref = get_jk(mol, dm, with_k=False, omega=omega)[0]
+        vj = mf.get_j(mol, dm, omega=omega)
+        assert mol.omega == 0
+        assert isinstance(vj, np.ndarray)
+        assert abs(vj - ref).max() < 1e-9
+
+    mol.omega = .4
+    dm_gpu = cp.asarray(dm)
+    for omega in (None, 0.):
+        ref = get_jk(mol, dm, with_k=False, omega=omega)[0]
+        vj = mf.get_j(mol, dm_gpu, omega=omega)
+        assert mol.omega == .4
+        assert isinstance(vj, cp.ndarray)
+        assert abs(vj.get() - ref).max() < 1e-9
+
 def test_j_engine_one_density_tail():
     """Exercise the one-DM (fd|ps) tail with 2 pairs and 8 ij threads.
 

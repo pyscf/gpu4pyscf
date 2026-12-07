@@ -189,7 +189,7 @@ void orth_lda_mat_kernel(double *out, cuDoubleComplex *vxcG,
                 }
             }
             for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
-                s += __shfl_down_sync(__activemask(), s, offset, MGRID_SUBGROUP_SIZE);
+                s += __shfl_down_sync(MGRID_FULL_MASK, s, offset, MGRID_SUBGROUP_SIZE);
             }
             int lane = thread_id % MGRID_SUBGROUP_SIZE;
             int warp = thread_id / MGRID_SUBGROUP_SIZE;

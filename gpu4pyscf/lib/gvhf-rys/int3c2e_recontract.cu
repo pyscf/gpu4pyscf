@@ -39,33 +39,23 @@ void recontract_kernel(double *out, double *input, int *out_idx, int *inp_idx,
     }
 }
 
-// Gather a destination's primitive contributions in [pair, aux] layout.
-// Each block owns an output pair; its warps loop over auxiliary components.
+// threadIdx_y selects an output pair; threadIdx_x reads auxiliary components
+// and independently sum all primitive contributions, then write once.
 static __global__
 void recontract_gather_kernel(double *out, double *input, int *inp_idx,
-                              double *coef, int *offsets, size_t naux)
+                              double *coef, int *offsets, size_t naux, int npair)
 {
     setup_context();
-    int lane = threadIdx_x % warpSize;
-    int warp = threadIdx_x / warpSize;
-    int warps = blockDim_x / warpSize;
-    int row_id = blockIdx_x;
-    int start = offsets[row_id] + lane;
-    int stop = offsets[row_id+1];
-    const auto mask = __activemask();
-    for (size_t col = warp; col < naux; col += warps) {
-        double real = 0.;
-        for (int k = start; k < stop; k += warpSize) {
-            size_t address = inp_idx[k] * naux + col;
-            double c = coef[k];
-            real += c * input[address];
-        }
-        for (int d = warpSize / 2; d > 0; d /= 2) {
-            real += __shfl_down_sync(mask, real, d, warpSize);
-        }
-        if (lane == 0) {
-            size_t address = row_id * naux + col;
-            out[address] = real;
+    for (int row = blockIdx_x * blockDim_y + threadIdx_y; row < npair;
+         row += gridDim_x * blockDim_y) {
+        int start = offsets[row];
+        int stop = offsets[row+1];
+        for (size_t col = threadIdx_x; col < naux; col += blockDim_x) {
+            double value = 0.;
+            for (int k = start; k < stop; ++k) {
+                value += coef[k] * input[(size_t)inp_idx[k] * naux + col];
+            }
+            out[(size_t)row * naux + col] = value;
         }
     }
 }
@@ -78,12 +68,12 @@ int recontract_ao_pair_gather(double *out, double *input,
     if (naux == 0 || npair == 0) {
         return 0;
     }
-    int threads = 16 * WARP_SIZE;
-    // One block per output pair; the kernel loops over all auxiliary columns.
-    auto blocks = make_grid(npair);
-    auto block = make_block(threads);
-    LAUNCH_KERNEL(recontract_gather_kernel, blocks, block, 0, stream,
-        out, input, inp_idx, coef, offsets, naux);
+    size_t nblocks = ((size_t)npair + 7) / 8;
+    if (nblocks > 65535) nblocks = 65535;
+    auto blocks = make_grid(nblocks);
+    auto threads = make_block(32, 8);
+    LAUNCH_KERNEL(recontract_gather_kernel, blocks, threads, 0, stream,
+        out, input, inp_idx, coef, offsets, naux, npair);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "recontract_ao_pair_gather error %s\n", cudaGetErrorString(err));

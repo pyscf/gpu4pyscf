@@ -5,7 +5,7 @@
 
 #define BLOCK_SIZE      16
 
-// Add the exchanged tensor in place. ki_idx is an involution: exchanging
+// Add exchanged entries of [k, i, j, aux] in place. ki_idx is an involution: exchanging
 // twice returns to the original momentum. A NULL map leaves momentum fixed.
 // naux counts doubles, so complex data uses twice the auxiliary dimension.
 __global__ static
@@ -29,6 +29,33 @@ void symmetrize_cderi_kernel(double *out, const int *ki_idx,
         if (i == j && k > partner_k) continue;
         size_t p = k * k_stride + ij + aux;
         size_t partner = partner_k * k_stride + ji + aux;
+        double sum = out[p] + out[partner];
+        out[p] = sum;
+        if (p != partner) out[partner] = sum;
+    }
+}
+
+// Add exchanged entries of [i, L, j, G] in place. image_conj maps L to -L.
+// nG counts doubles, including both components of complex Fourier integrals.
+__global__ static
+void symmetrize_ft_bvk_kernel(double *out, const int *image_conj,
+                              int ncells, int nao, int nG)
+{
+    setup_context();
+    int i = blockIdx_x;
+    int j = blockIdx_y;
+    if (i < j) return;
+    // One block owns both AO orientations across all images and G components.
+    size_t size = (size_t)ncells * nG;
+    size_t ij = (size_t)i * ncells * nao + j;
+    size_t ji = (size_t)j * ncells * nao + i;
+    for (size_t Lg = threadIdx_x; Lg < size; Lg += blockDim_x) {
+        int L = Lg / nG;
+        int g = Lg % nG;
+        int partner_L = image_conj[L];
+        if (i == j && L > partner_L) continue;
+        size_t p = (ij + (size_t)L * nao) * nG + g;
+        size_t partner = (ji + (size_t)partner_L * nao) * nG + g;
         double sum = out[p] + out[partner];
         out[p] = sum;
         if (p != partner) out[partner] = sum;
@@ -116,7 +143,70 @@ void fill_bvk_triu_axis0_kernel(double *out, int *conj_mapping, int bvk_ncells, 
     }
 }
 
+// Contiguous [*, nao, nao] doubles.
+__global__ static
+void scale_matrix_diagonal_kernel(double *a, const int *shell_ids, int nao,
+                                  size_t size)
+{
+    setup_context();
+    size_t p = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (p >= size) return;
+    int i = p / nao % nao;
+    int j = p % nao;
+    if (shell_ids[i] == shell_ids[j]) a[p] *= .5;
+}
+
+// Contiguous [*, nao, nao, naux] doubles; naux includes complex components.
+// Each block handles one AO pair, with adjacent threads on adjacent auxiliaries.
+__global__ static
+void scale_tensor_diagonal_kernel(double *a, const int *shell_ids, int nao,
+                                  int naux, size_t nbatch)
+{
+    setup_context();
+    size_t pair = blockIdx_x;
+    int i = pair / nao;
+    int j = pair % nao;
+    if (shell_ids[i] != shell_ids[j]) return;
+    size_t offset = pair * naux;
+    size_t stride = (size_t)nao * nao * naux;
+    for (size_t b = 0; b < nbatch; ++b) {
+        for (size_t k = threadIdx_x; k < naux; k += blockDim_x) {
+            a[b * stride + offset + k] *= .5;
+        }
+    }
+}
+
 extern "C" {
+int scale_matrix_diagonal(double *a, const int *shell_ids, int nao,
+                           size_t size, cudaStream_t stream)
+{
+    auto threads = make_block(256);
+    auto blocks = make_grid((size + 255) / 256);
+    LAUNCH_KERNEL(scale_matrix_diagonal_kernel, blocks, threads, 0, stream,
+        a, shell_ids, nao, size);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in scale_matrix_diagonal: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int scale_tensor_diagonal(double *a, const int *shell_ids, int nao,
+                           int naux, size_t nbatch, cudaStream_t stream)
+{
+    auto threads = make_block(256);
+    auto blocks = make_grid((size_t)nao * nao);
+    LAUNCH_KERNEL(scale_tensor_diagonal_kernel, blocks, threads, 0, stream,
+        a, shell_ids, nao, naux, nbatch);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in scale_tensor_diagonal: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
 int symmetrize_cderi(double *out, const int *ki_idx,
                      int nkpts, int nao, int naux, cudaStream_t stream)
 {
@@ -128,6 +218,22 @@ int symmetrize_cderi(double *out, const int *ki_idx,
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in symmetrize_cderi: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int symmetrize_ft_bvk(double *out, const int *image_conj,
+                     int ncells, int nao, int nG, cudaStream_t stream)
+{
+    if (ncells == 0 || nao == 0 || nG == 0) return 0;
+    auto blocks = make_grid(nao, nao);
+    auto threads = make_block(256);
+    LAUNCH_KERNEL(symmetrize_ft_bvk_kernel, blocks, threads, 0, stream,
+        out, image_conj, ncells, nao, nG);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in symmetrize_ft_bvk: %s\n", cudaGetErrorString(err));
         return 1;
     }
     return 0;

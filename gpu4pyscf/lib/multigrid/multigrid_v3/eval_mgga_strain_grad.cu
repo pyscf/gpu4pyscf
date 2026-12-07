@@ -370,11 +370,11 @@ void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
 
     for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
         for (int n = 0; n < 3; ++n) {
-            grad_i[n] += __shfl_down_sync(__activemask(), grad_i[n], offset, MGRID_SUBGROUP_SIZE);
-            grad_j[n] += __shfl_down_sync(__activemask(), grad_j[n], offset, MGRID_SUBGROUP_SIZE);
+            grad_i[n] += __shfl_down_sync(MGRID_FULL_MASK, grad_i[n], offset, MGRID_SUBGROUP_SIZE);
+            grad_j[n] += __shfl_down_sync(MGRID_FULL_MASK, grad_j[n], offset, MGRID_SUBGROUP_SIZE);
         }
         for (int n = 0; n < 9; ++n) {
-            sigma[n] += __shfl_down_sync(__activemask(), sigma[n], offset, MGRID_SUBGROUP_SIZE);
+            sigma[n] += __shfl_down_sync(MGRID_FULL_MASK, sigma[n], offset, MGRID_SUBGROUP_SIZE);
         }
     }
     int lane = thread_id % MGRID_SUBGROUP_SIZE;

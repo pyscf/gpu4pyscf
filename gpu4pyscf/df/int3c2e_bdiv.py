@@ -29,7 +29,7 @@ from pyscf.gto.mole import (
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     load_library, contract, dist_matrix, asarray, hermi_triu, transpose_sum,
-    ndarray)
+    ndarray, get_avail_mem)
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.gto.mole import (
@@ -50,8 +50,8 @@ GOUT_WIDTH = 54
 THREADS = 256
 POOL_SIZE = 25600
 
-libvhf_rys.pair_recontraction_info.restype = ctypes.c_int
-libvhf_rys.recontract_ao_pair.restype = ctypes.c_int
+libvhf_rys.pair_recontraction_gather_info.restype = ctypes.c_int
+libvhf_rys.recontract_ao_pair_gather.restype = ctypes.c_int
 
 def aux_e2(mol, auxmol, omega=None, lr_factor=None, sr_factor=None):
     r'''
@@ -123,8 +123,22 @@ class Int3c2eOpt:
         self.bas_ij_cache = None
 
     def build(self, cutoff=1e-14, tril=True):
-        mol = self.mol = SortedMole.from_cell(self.mol)
         auxmol = self.auxmol = SortedMole.from_cell(self.auxmol)
+        mol = SortedMole.from_cell(self.mol)
+        assert mol.uniq_l_ctr[:,0].max() <= LMAX
+        assert auxmol.uniq_l_ctr[:,0].max() <= L_AUX_MAX
+
+        # If a l_ctr group has too many shells, the ao_pair batching in
+        # evaluator method may fail.
+        group_size = int((get_avail_mem() * .2 / (8 * auxmol.nao))**.5)
+        ls = mol.uniq_l_ctr[:,0]
+        nf = (ls + 1) * (ls + 2) // 2
+        group_nao = np.bincount(mol.contraction_group_ids,
+                                weights=mol.l_ctr_counts * nf)
+        if group_nao.max() > group_size:
+            mol = SortedMole.from_mol(mol.mol, group_size=group_size)
+        self.mol = mol
+
         _atm, _bas, _env = conc_env(
             mol._atm, mol._bas, _scale_sp_ctr_coeff(mol),
             auxmol._atm, auxmol._bas, _scale_sp_ctr_coeff(auxmol))
@@ -140,7 +154,7 @@ class Int3c2eOpt:
         bas_pair_cache = _cache_q_cond_and_non0pairs(
             mol, self._int3c2e_envs, cutoff, tril=tril)
         self.bas_ij_cache = {
-            k: cp.sort(v[0]) for k, v in mol.iter_pair_by_l(bas_pair_cache)}
+            k: cp.sort(v[0]) for k, v in mol.iter_pair_by_contraction_group(bas_pair_cache)}
         return self
 
     @property
@@ -151,9 +165,14 @@ class Int3c2eOpt:
         return _int3c2e_envs.copy()
 
     def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
-                          reorder_aux=False, cart=None, pair_batch_by_l=False,
+                          reorder_aux=False, cart=None,
                           return_clone_context=False, clone_context=None,
                           omega=None, lr_factor=None, sr_factor=None):
+        """Create an evaluator with contraction-group pair boundaries.
+
+        ao_pair_batch_size is a target; a complete contraction-group pair may
+        exceed it. Without a limit, all pairs are evaluated in one batch.
+        """
         if self._int3c2e_envs is None:
             self.build()
         mol = self.mol
@@ -171,10 +190,7 @@ class Int3c2eOpt:
             if cart is None:
                 cart = mol.mol.cart
 
-            if pair_batch_by_l:
-                bas_ij_cache = {k: v for k, v in mol.iter_pair_by_l(self.bas_ij_cache)}
-            else:
-                bas_ij_cache = self.bas_ij_cache
+            bas_ij_cache = self.bas_ij_cache
             # Bound pair work alongside the auxiliary-shell task subdivision.
             pair_batch_size = np.minimum(nsp_per_block[0]*4,
                                          np.maximum(nsp_per_block[0]//4, 16))
@@ -187,26 +203,13 @@ class Int3c2eOpt:
                 pair_splits = np.array([0, len(shl_pair_offsets)-1])
                 ao_pair_offsets = np.array([0, nao_pair])
 
-            elif pair_batch_by_l:
-                uniq_l = mol.uniq_l_ctr[:,0].tolist()
-                pair_batch_sizes = []
-                last_key = None
-                for (i, j), bas_ij in bas_ij_cache.items():
-                    key = (uniq_l[i], uniq_l[j])
-                    if key != last_key:
-                        last_key = key
-                        pair_batch_sizes.append(bas_ij.size)
-                    else:
-                        pair_batch_sizes[-1] += bas_ij.size
-                ao_pair_offsets = ao_pair_loc[shl_pair_offsets].get()
-                pair_splits = np.append(0, np.searchsorted(
-                    shl_pair_offsets.get(), np.cumsum(pair_batch_sizes), side='left'))
-                ao_pair_offsets = ao_pair_offsets[pair_splits]
-                assert max(ao_pair_offsets[1:]-ao_pair_offsets[:-1]) < ao_pair_batch_size
-
             else:
+                # A batch contains a complete contraction-group pair, so its
+                # AO pairs can be recontracted without another batch's data.
+                batch_offsets = contraction_group_pair_offsets(
+                    bas_ij_cache, mol.contraction_group_ids)
                 ao_pair_offsets = ao_pair_loc[shl_pair_offsets].get()
-                pair_splits = splits_by_blocksize(ao_pair_offsets, ao_pair_batch_size)
+                pair_splits = np.searchsorted(shl_pair_offsets.get(), batch_offsets)
                 ao_pair_offsets = ao_pair_offsets[pair_splits]
 
             l_ctr_aux_offsets = np.append(0, np.cumsum(auxmol.l_ctr_counts))
@@ -456,7 +459,7 @@ class Int3c2eOpt:
         '''Transforms the AO of the compressed eri3c from Cartesian to spherical basis'''
         mol = self.mol
         uniq_l = mol.uniq_l_ctr[:,0]
-        bas_ij_cache = {k: v for k, v in mol.iter_pair_by_l(self.bas_ij_cache)}
+        bas_ij_cache = self.bas_ij_cache
         bas_ij_idx = mol.aggregate_shl_pairs(bas_ij_cache, 1000000000)[0]
         cart_pair_loc = get_ao_pair_loc(uniq_l, bas_ij_cache, cart=True)
         assert compressed_eri3c.shape[0] == cart_pair_loc[-1].get(), \
@@ -507,7 +510,7 @@ class Int3c2eOpt:
         offset = 0
         diag = []
         ao_pair_addresses = []
-        for (i, j), bas_ij in mol.iter_pair_by_l(self.bas_ij_cache):
+        for (i, j), bas_ij in self.bas_ij_cache.items():
             ish, jsh = divmod(bas_ij, nbas)
             iaddr = ao_loc[ish,None] + carts[i]
             jaddr = ao_loc[jsh,None] + carts[j]
@@ -646,6 +649,33 @@ def argsort_aux(l_ctr_aux_offsets, uniq_l_ctr_aux):
         aux_sorting.append(np.arange(aux0, aux1).reshape(nf[k], nksh[k]).T.ravel())
     return cp.asarray(np.hstack(aux_sorting))
 
+def contraction_group_pair_offsets(bas_ij_cache, contraction_group_ids):
+    """Return shell-pair offsets delimiting nonempty contraction-group pairs.
+
+    bas_ij_cache maps shell-pattern pairs (i, j) to shell-pair arrays. Its
+    entries must already be ordered by contraction-group pairs, as returned by
+    iter_pair_by_contraction_group. The cache is not reordered: its order may
+    already determine integral rows and lattice-image offsets.
+
+    The returned NumPy array starts at zero and ends at the total number of
+    shell pairs. Empty groups are skipped; an empty cache returns [0]. These
+    are shell-pair offsets, not AO-pair offsets or kernel block indices.
+    """
+    ids = contraction_group_ids
+    offsets = [0]
+    count = 0
+    last_key = None
+    for (i, j), pairs in bas_ij_cache.items():
+        key = (ids[i], ids[j])
+        if key != last_key:
+            if count != offsets[-1]:
+                offsets.append(count)
+            last_key = key
+        count += len(pairs)
+    if count != offsets[-1]:
+        offsets.append(count)
+    return np.asarray(offsets, dtype=np.int64)
+
 def get_ao_pair_loc(uniq_l, bas_ij_cache, cart=True):
     '''
     For each primitive shell-pair in bas_ij_idx, ao_pair_loc points to the
@@ -733,11 +763,11 @@ def _create_pair_recontractor(mol, int3c2e_context):
         # *2 to ensure sufficient buffer size.
         size = np.dot(nf[i], nf[j]) * 2
         inp_idx = np.empty(size, dtype=np.int32)
-        out_idx = np.empty(size, dtype=np.int32)
+        offsets = np.empty(size+1, dtype=np.int32)
         coef = np.empty(size, dtype=np.float64)
         count = ctypes.c_int(0)
-        cderi_npairs = libvhf_rys.pair_recontraction_info(
-            inp_idx.ctypes, out_idx.ctypes, coef.ctypes, ctypes.byref(count),
+        cderi_npairs = libvhf_rys.pair_recontraction_gather_info(
+            inp_idx.ctypes, offsets.ctypes, coef.ctypes, ctypes.byref(count),
             pair_addresses[offset:].ctypes,
             bas_ij_idx.ctypes, ctypes.c_int(len(bas_ij_idx)),
             orig_shell_for_sorted_bas.ctypes, prim_id_within_shell.ctypes,
@@ -748,34 +778,57 @@ def _create_pair_recontractor(mol, int3c2e_context):
         ao_pair_counts.append(count)
         contracted_ao_pair_counts.append(cderi_npairs)
         recontraction_params.append(
-            (inp_idx[:count].copy(), out_idx[:count].copy(), coef[:count].copy()))
+            (inp_idx[:count].copy(), offsets[:cderi_npairs+1].copy(), coef[:count].copy()))
         offset += cderi_npairs
     pair_addresses = pair_addresses[:offset]
 
     def recontract(batch_id, j3c, out=None):
-        naux = j3c.shape[1]
         out_count = contracted_ao_pair_counts[batch_id]
-        out = ndarray((out_count, naux), buffer=out)
-        if out_count == 0:
-            return out
-        out[:] = 0.
-        inp_idx, out_idx, coef = recontraction_params[batch_id]
-        inp_idx = asarray(inp_idx)
-        out_idx = asarray(out_idx)
-        coef = asarray(coef)
-        count = len(inp_idx)
-        err = libvhf_rys.recontract_ao_pair(
-            ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.cast(j3c.data.ptr, ctypes.c_void_p),
-            ctypes.cast(out_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(inp_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(coef.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(naux), ctypes.c_int(count),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        if err != 0:
-            raise RuntimeError('recontract_ao_pair kernel failed')
-        return out
+        out = ndarray((out_count, j3c.shape[1]), dtype=j3c.dtype, buffer=out)
+        inp_idx, offsets, coef = (
+            asarray(x) for x in recontraction_params[batch_id])
+        return _recontract_cderi_gpu(out, j3c, inp_idx, offsets, coef)
     return recontract, ao_pair_counts, contracted_ao_pair_counts, pair_addresses
+
+def _recontract_cderi_gpu(cderi, j3c, inp_idx, offsets, coef):
+    """Recontract a complete primitive-pair batch on the GPU.
+
+    Args:
+        cderi: C-contiguous output array of shape (contracted_pair, aux).
+        j3c: C-contiguous input array of shape (primitive_pair, aux), with
+            the same float64 or complex128 dtype as cderi.
+        inp_idx: Primitive-pair row indices into j3c.
+        offsets: Gather offsets of length cderi.shape[0] + 1. For output
+            pair p, offsets[p]:offsets[p+1] selects its entries in inp_idx
+            and coef.
+        coef: Real recontraction coefficients for the gather entries.
+
+    Returns:
+        cderi, overwritten by the recontraction on the current CUDA stream.
+
+    Note:
+        All arrays must reside on the same device. Gather metadata can be reused
+        for inputs with the same primitive-pair ordering.
+
+        Batches must preserve contraction-group boundaries: all primitive
+        contributions to a contracted pair must belong to a single batch.
+        Output-pair ranges must not overlap between batches, since this
+        function overwrites the output rather than accumulating into it.
+    """
+    assert j3c.dtype == cderi.dtype
+    assert j3c.flags.c_contiguous and cderi.flags.c_contiguous
+    naux = j3c.shape[1]
+    if j3c.dtype == np.complex128:
+        naux *= 2
+    err = libvhf_rys.recontract_ao_pair_gather(
+        ctypes.c_void_p(cderi.data.ptr), ctypes.c_void_p(j3c.data.ptr),
+        ctypes.c_void_p(inp_idx.data.ptr), ctypes.c_void_p(coef.data.ptr),
+        ctypes.c_void_p(offsets.data.ptr), ctypes.c_int(naux),
+        ctypes.c_int(cderi.shape[0]),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err != 0:
+        raise RuntimeError('recontract_ao_pair_gather kernel failed')
+    return cderi
 
 def int3c2e_scheme_ip1(omega=0, gout_width=None):
     if omega is None:
