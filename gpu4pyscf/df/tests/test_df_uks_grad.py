@@ -90,6 +90,35 @@ def _check_grad(mol, grid_response=False, xc=xc0, disp=disp0, tol=1e-5):
 
 # FIXME: Why is the difference between CPU and GPU so large?
 # tol=1e-5 is not acceptable
+# CPU PySCF applies exact K in DF gradients with only_dfj from 2.13 on.
+cpu_has_only_dfj_grad = int(pyscf.__version__.split('.')[1]) >= 13
+
+def _only_dfj_vs_cpu(mf, tol):
+    """only_dfj (J fitted, K exact) gradient against the PySCF CPU gradient."""
+    mf.conv_tol = 1e-12
+    mf.direct_scf_tol = 1e-14
+    mf.kernel()
+    assert mf.converged
+    assert mf.only_dfj
+
+    g = mf.nuc_grad_method()
+    g.auxbasis_response = True
+    g_gpu = g.kernel()
+
+    g_cpu = g.to_cpu()
+    assert g_cpu.base.only_dfj
+    ref = g_cpu.kernel()
+    err = abs(g_gpu - ref).max()
+    print('CPU - GPU:', err)
+    assert err < tol
+
+def _only_dfj_ks(mol, xc, unrestricted=False, auxbasis='def2-universal-jkfit'):
+    mf = mol.UKS(xc=xc) if unrestricted else mol.RKS(xc=xc)
+    mf = mf.to_gpu().density_fit(auxbasis=auxbasis, only_dfj=True)
+    mf.grids.level = 3
+    mf.nlcgrids.level = 1
+    return mf
+
 def _vs_cpu(mol, grid_response=False, xc=xc0, disp=disp0, tol=1e-5,
             grid_level=grids_level, nlcgrid_level=nlcgrids_level):
     mf = mol.UKS(xc=xc).to_gpu().density_fit(auxbasis=auxbasis0)
@@ -166,6 +195,18 @@ class KnownValues(unittest.TestCase):
     def test_grad_wb97m_d3bj(self):
         print('------ wB97m-d3bj --------')
         _vs_cpu(mol_sph, xc='wb97m-d3bj')
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_grad_only_dfj_hybrid(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', charge=1, spin=1,
+                      output='/dev/null', verbose=1)
+        _only_dfj_vs_cpu(_only_dfj_ks(mol, 'b3lyp', unrestricted=True), tol=1e-7)
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_grad_only_dfj_rsh(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', charge=1, spin=1,
+                      output='/dev/null', verbose=1)
+        _only_dfj_vs_cpu(_only_dfj_ks(mol, 'wb97x', unrestricted=True), tol=1e-7)
 
 if __name__ == "__main__":
     print("Full Tests for UKS DF Gradient")

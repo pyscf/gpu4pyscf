@@ -148,6 +148,28 @@ def _check_grad(mol, grid_response=False, tol=1e-6):
     print('difference between analytical and finite difference gradient:', np.linalg.norm(g_analy - grad_fd))
     assert(np.linalg.norm(g_analy - grad_fd) < tol)
 
+# CPU PySCF applies exact K in DF gradients with only_dfj from 2.13 on.
+cpu_has_only_dfj_grad = int(pyscf.__version__.split('.')[1]) >= 13
+
+def _only_dfj_vs_cpu(mf, tol):
+    """only_dfj (J fitted, K exact) gradient against the PySCF CPU gradient."""
+    mf.conv_tol = 1e-12
+    mf.direct_scf_tol = 1e-14
+    mf.kernel()
+    assert mf.converged
+    assert mf.only_dfj
+
+    g = mf.nuc_grad_method()
+    g.auxbasis_response = True
+    g_gpu = g.kernel()
+
+    g_cpu = g.to_cpu()
+    assert g_cpu.base.only_dfj
+    ref = g_cpu.kernel()
+    err = abs(g_gpu - ref).max()
+    print('CPU - GPU:', err)
+    assert err < tol
+
 def _vs_cpu(mol, grid_response=False, tol=1e-9):
     mf = mol.RHF().to_gpu().density_fit(auxbasis=auxbasis0)
     mf.verbose = 1
@@ -369,6 +391,19 @@ class KnownValues(unittest.TestCase):
         ref = df_uhf_grad._jk_energy_per_atom(opt_ref, dm_uhf, hermi=1)
         grad = df_uhf_grad._jk_energy_per_atom(opt, dm_uhf, hermi=1)
         assert abs(grad - ref).max() < 1e-8
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_rhf_only_dfj_grad(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', output='/dev/null', verbose=1)
+        mf = mol.RHF().to_gpu().density_fit(auxbasis='def2-universal-jkfit', only_dfj=True)
+        _only_dfj_vs_cpu(mf, tol=1e-7)
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_uhf_only_dfj_grad(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', charge=1, spin=1,
+                      output='/dev/null', verbose=1)
+        mf = mol.UHF().to_gpu().density_fit(auxbasis='def2-universal-jkfit', only_dfj=True)
+        _only_dfj_vs_cpu(mf, tol=1e-7)
 
 if __name__ == "__main__":
     print("Full Tests for DF RHF Gradient")
