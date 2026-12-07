@@ -263,6 +263,43 @@ class KSCFSmearing(unittest.TestCase):
             gpu_base.get_grad(cp.asarray(coefficients), zero_occ, cp.asarray(fock)).get(), atol=1e-13)
 
 
+    def test_gamma_smearing_diis_damp(self):
+        from pyscf.pbc import scf as pbc_cpu_scf
+        from gpu4pyscf.pbc import scf as pbc_gpu_scf
+        crystal = pyscf.M(
+            atom='H 0 0 0; H 0 0 1.4',
+            a=np.diag([3.0, 3.0, 3.0]),
+            unit='Bohr',
+            basis=[[0, [1.2, 1.0]], [0, [0.4, 1.0]]],
+            precision=1e-9,
+            verbose=0,
+        )
+        dm0 = pbc_cpu_scf.RHF(crystal).get_init_guess()
+
+        def run_hist(mf):
+            hist = []
+            mf.callback = lambda envs: hist.append(float(envs['e_tot']))
+            mf.kernel(dm0=dm0)
+            return np.array(hist)
+
+        mf_c = cpu_addons.smearing(pbc_cpu_scf.RHF(crystal), 0.05, 'gauss')
+        mf_g = pbc_gpu_scf.RHF(crystal).smearing(0.05, 'gauss')
+        mf_0 = pbc_gpu_scf.RHF(crystal).smearing(0.05, 'gauss')
+        for mf in (mf_c, mf_g, mf_0):
+            mf.conv_tol = 1e-8
+        mf_c.diis_damp = 0.8
+        mf_g.diis_damp = 0.8
+
+        e_cpu = run_hist(mf_c)
+        e_gpu = run_hist(mf_g)
+        e_0 = run_hist(mf_0)
+        self.assertTrue(mf_c.converged and mf_g.converged)
+        n_common = min(len(e_gpu), len(e_0))
+        self.assertGreater(np.max(np.abs(e_gpu[:n_common] - e_0[:n_common])), 1e-4)
+        self.assertEqual(len(e_cpu), len(e_gpu))
+        np.testing.assert_allclose(e_gpu, e_cpu, atol=1e-8, rtol=0)
+
+
 if __name__ == "__main__":
     print("Basic Tests for GPU PBC-SCF Smearing")
     unittest.main()
