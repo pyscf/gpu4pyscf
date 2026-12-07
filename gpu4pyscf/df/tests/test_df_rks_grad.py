@@ -97,6 +97,35 @@ def _check_grad(mol, grid_response=False, xc=xc0, disp=disp0, tol=1e-6):
     print('difference between analytical and finite difference gradient:', np.linalg.norm(g_analy - grad_fd))
     assert(np.linalg.norm(g_analy - grad_fd) < tol)
 
+# CPU PySCF applies exact K in DF gradients with only_dfj from 2.13 on.
+cpu_has_only_dfj_grad = int(pyscf.__version__.split('.')[1]) >= 13
+
+def _only_dfj_vs_cpu(mf, tol):
+    """only_dfj (J fitted, K exact) gradient against the PySCF CPU gradient."""
+    mf.conv_tol = 1e-12
+    mf.direct_scf_tol = 1e-14
+    mf.kernel()
+    assert mf.converged
+    assert mf.only_dfj
+
+    g = mf.nuc_grad_method()
+    g.auxbasis_response = True
+    g_gpu = g.kernel()
+
+    g_cpu = g.to_cpu()
+    assert g_cpu.base.only_dfj
+    ref = g_cpu.kernel()
+    err = abs(g_gpu - ref).max()
+    print('CPU - GPU:', err)
+    assert err < tol
+
+def _only_dfj_ks(mol, xc, unrestricted=False, auxbasis='def2-universal-jkfit'):
+    mf = mol.UKS(xc=xc) if unrestricted else mol.RKS(xc=xc)
+    mf = mf.to_gpu().density_fit(auxbasis=auxbasis, only_dfj=True)
+    mf.grids.level = 3
+    mf.nlcgrids.level = 1
+    return mf
+
 def _vs_cpu(mol, grid_response=False, xc=xc0, disp=disp0, tol=1e-9):
     mf = rks.RKS(mol, xc=xc).density_fit(auxbasis=auxbasis0)
     mf.disp = disp
@@ -163,6 +192,51 @@ class KnownValues(unittest.TestCase):
     def test_grad_wb97m_d3bj(self):
         print('------ wB97m-d3bj --------')
         _vs_cpu(mol_sph, xc='wb97m-d3bj', tol=1e-8)
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_grad_only_dfj_hybrid(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', output='/dev/null', verbose=1)
+        _only_dfj_vs_cpu(_only_dfj_ks(mol, 'b3lyp'), tol=1e-7)
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_grad_only_dfj_rsh(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', output='/dev/null', verbose=1)
+        _only_dfj_vs_cpu(_only_dfj_ks(mol, 'wb97x'), tol=1e-7)
+
+    @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
+    def test_grad_only_dfj_nlc(self):
+        mol = pyscf.M(atom=atom, basis='def2-svp', output='/dev/null', verbose=1)
+        _only_dfj_vs_cpu(_only_dfj_ks(mol, 'wb97m_v'), tol=1e-6)
+
+    def test_grad_only_dfj_finite_difference(self):
+        # Needs no CPU reference, so it runs on every PySCF version. With the
+        # J-fitting basis a density-fitted K gradient is visibly wrong
+        # (2.7e-5 Eh/bohr); the JK-fitting basis would hide it.
+        mol = pyscf.M(atom=atom, basis='def2-svp', output='/dev/null', verbose=1)
+        mf = _only_dfj_ks(mol, 'wb97m_v', auxbasis='def2-universal-jfit')
+        mf.conv_tol = 1e-12
+        mf.direct_scf_tol = 1e-14
+        mf.kernel()
+        assert mf.converged
+        g = mf.nuc_grad_method()
+        g.auxbasis_response = True
+        g_analy = g.kernel()
+
+        h = 1e-3 / 0.52917721092  # 1e-3 Angstrom in bohr
+        scanner = mf.as_scanner()
+        mol = mol.copy()
+        coords = mol.atom_coords()
+        iatm, ixyz = 0, 2
+        energies = []
+        for sign in (1, -1):
+            c = coords.copy()
+            c[iatm, ixyz] += sign * h
+            mol.set_geom_(c, unit='Bohr')
+            energies.append(scanner(mol))
+        grad_fd = (energies[0] - energies[1]) / (2 * h)
+        err = abs(g_analy[iatm, ixyz] - grad_fd)
+        print('analytic - finite difference:', err)
+        assert err < 1e-5
 
 if __name__ == "__main__":
     print("Full Tests for DF Gradient")
