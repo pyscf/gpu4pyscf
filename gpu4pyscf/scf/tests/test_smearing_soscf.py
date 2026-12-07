@@ -608,7 +608,7 @@ class KnownValues(unittest.TestCase):
         ref_cycles = mf.cycles
 
         mf = get_mf()
-        mf = newton(mf)
+        mf = mf.newton()
         test_E = mf.kernel()
         assert mf.converged
 
@@ -644,13 +644,13 @@ class KnownValues(unittest.TestCase):
         ref_cycles = mf.cycles
 
         mf = get_mf()
-        mf = newton(mf)
+        mf = mf.soscf()
         test_E = mf.kernel()
         assert mf.converged
 
         assert mf._active_rotation_occupation_space.n_active_f == 0
 
-        mf = mf.undo_newton()
+        mf = mf.undo_soscf()
         test_S = mf.entropy
         test_A = mf.e_free
         test_occ = mf.mo_occ

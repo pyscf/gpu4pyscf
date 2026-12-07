@@ -363,12 +363,13 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
     # The diagonalization serves as canonicalization.
     mo_energy, U = cp.linalg.eigh(fock_mo)
     mo_energy = mo_energy.real
+    mo_energy_cpu = cp.asnumpy(mo_energy)
 
     if mf.istype('UHF') and mf.fix_spin:
         nocc = mf.nelec
         if mf.mu0 is None:
-            mu_a, occa = _smearing_optimize(f_occ, mo_energy[0], nocc[0], mf.sigma)
-            mu_b, occb = _smearing_optimize(f_occ, mo_energy[1], nocc[1], mf.sigma)
+            mu_a, occa = _smearing_optimize(f_occ, mo_energy_cpu[0], nocc[0], mf.sigma)
+            mu_b, occb = _smearing_optimize(f_occ, mo_energy_cpu[1], nocc[1], mf.sigma)
         else:
             if np.isscalar(mf.mu0):
                 mu_a = mu_b = mf.mu0
@@ -376,8 +377,8 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
                 mu_a, mu_b = mf.mu0
             else:
                 raise TypeError(f"Unsupported mu0: {mf.mu0}")
-            occa = f_occ(mu_a, mo_energy[0], mf.sigma)
-            occb = f_occ(mu_b, mo_energy[1], mf.sigma)
+            occa = f_occ(mu_a, mo_energy_cpu[0], mf.sigma)
+            occb = f_occ(mu_b, mo_energy_cpu[1], mf.sigma)
         mu = (mu_a, mu_b)
         f = cp.asarray((occa, occb))
     else:
@@ -386,13 +387,14 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
         assert isinstance(nelectron, float)
 
         if mf.mu0 is None:
-            mu, f = _smearing_optimize(f_occ, mo_energy.ravel(), nelectron, mf.sigma)
+            mu, f = _smearing_optimize(f_occ, mo_energy_cpu.ravel(), nelectron, mf.sigma)
         else:
             mu = mf.mu0
             assert np.isscalar(mu)
-            f = f_occ(mu, mo_energy.ravel(), mf.sigma)
+            f = f_occ(mu, mo_energy_cpu.ravel(), mf.sigma)
         if mf.istype('UHF'):
             f = f.reshape(2, -1)
+        f = cp.asarray(f)
 
     return mo_energy, U, f, mu
 
@@ -448,13 +450,11 @@ def gen_g_hop_rhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
     if mf.smearing_method.lower() == 'fermi':
         dSdf = cp.log(active_f) - cp.log1p(-active_f)
         d2Sdf2 = 1 / (active_f * (1.0 - active_f))
-    elif mf.smearing_method.lower() == 'gaussian':
+    else:
         # f = erfc(inv_erfc_f)/2, using ndtri to avoid cancellation in erfinv(1 - f).
         inv_erfc_f = ndtri(active_f) / np.sqrt(2.0)
         dSdf = inv_erfc_f
         d2Sdf2 = np.sqrt(np.pi) * cp.exp(inv_erfc_f**2)
-    else:
-        raise NotImplementedError
 
     g_f = fock_diag[active_rotation_occupation_space.occupation_idx] + mf.sigma * dSdf
     if mf.mu0 is not None:
@@ -545,12 +545,10 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
     if mf.smearing_method.lower() == 'fermi':
         dSdf = cp.log(active_f) - cp.log1p(-active_f)
         d2Sdf2 = 1 / (active_f * (1 - active_f))
-    elif mf.smearing_method.lower() == 'gaussian':
+    else:
         inv_erfc_f = ndtri(active_f) / np.sqrt(2.0)
         dSdf = inv_erfc_f
         d2Sdf2 = np.sqrt(np.pi) * cp.exp(inv_erfc_f**2)
-    else:
-        raise NotImplementedError
     n_f_a, n_f_b = active_rotation_occupation_space.n_full_f
     dSdf = (dSdf[:n_f_a], dSdf[n_f_a:])
     d2Sdf2 = (d2Sdf2[:n_f_a], d2Sdf2[n_f_a:])

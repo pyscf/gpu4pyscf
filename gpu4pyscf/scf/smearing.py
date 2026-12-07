@@ -266,6 +266,10 @@ class _SmearingSCF:
             )
         return e_tot
 
+    def newton(self):
+        from gpu4pyscf.scf.smearing_soscf import newton
+        return newton(self)
+
     def to_cpu(self):
         from pyscf.scf.addons import smearing
         obj = smearing(self.undo_smearing().to_cpu(), self.sigma,
