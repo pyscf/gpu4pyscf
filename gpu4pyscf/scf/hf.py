@@ -1539,10 +1539,11 @@ class SCF(pyscf_lib.StreamObject):
         if omega is None:
             omega = mol.omega
         jopt = self._opt_jengine.get(omega)
-        if jopt is None:
-            jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
-            self._opt_jengine[omega] = jopt
-        vj = j_engine.get_j(mol, dm, hermi, jopt)
+        with mol.with_range_coulomb(omega):
+            if jopt is None:
+                jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
+                self._opt_jengine[omega] = jopt
+            vj = j_engine.get_j(mol, dm, hermi, jopt)
         if not isinstance(dm, cupy.ndarray):
             vj = vj.get()
         return vj
