@@ -80,6 +80,15 @@ class _FixedNKRKS:
 
     __name_mixin__ = 'FixedN'
     _keys = {'fcp_nelec', 'fcp_eta'}
+    
+    def check_linear_dependency(self, s, verbose=None, time_reversal_symmetry=None):
+        x_kpts = super().check_linear_dependency(s, verbose, time_reversal_symmetry)
+        for k, x in enumerate(x_kpts):
+            nao, nretained = x.shape
+            if nretained < nao:
+                raise NotImplementedError(
+                    'FCP does not support linear-dependency removal')     
+        return x_kpts
 
     def get_occ(self, mo_energy=None, mo_coeff=None):
         if self.smearing_method != 'fermi' or self.mu0 is not None:
