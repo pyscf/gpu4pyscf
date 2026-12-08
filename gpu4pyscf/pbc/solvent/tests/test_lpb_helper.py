@@ -13,120 +13,112 @@
 # limitations under the License.
 
 import unittest
-import numpy as np
 import cupy as cp
 from gpu4pyscf.pbc.solvent import lpb_helper
-
-XP = cp if cp.cuda.is_available() else np
-
-
-def _to_numpy(arr):
-    return arr.get() if isinstance(arr, cp.ndarray) else np.asarray(arr)
 
 
 class KnownValues(unittest.TestCase):
     def test_operator_adjoint_symmetry(self):
-        a = np.array([[9.0, 1.5, 0.0],
+        a = cp.array([[9.0, 1.5, 0.0],
                       [0.0, 8.5, 1.0],
                       [0.0, 0.0, 10.0]])
         mesh = (20, 21, 22)
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh, xp=XP)
-        rng = np.random.default_rng(42)
-        eps = XP.asarray(1.0 + 77.3 * rng.uniform(0.0, 1.0, size=mesh))
-        kappa_sq = XP.asarray(2.0 * rng.uniform(0.0, 1.0, size=mesh))
-        u = XP.asarray(rng.standard_normal(mesh))
-        v = XP.asarray(rng.standard_normal(mesh))
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        rng = cp.random.RandomState(42)
+        eps = 1.0 + 77.3 * rng.uniform(0.0, 1.0, size=mesh)
+        u = rng.standard_normal(mesh)
+        v = rng.standard_normal(mesh)
 
-        for ksq in (None, kappa_sq):
-            au = lpb_helper.apply_lpb_operator(u, eps, gv1, kappa_sq=ksq)
-            av = lpb_helper.apply_lpb_operator(v, eps, gv1, kappa_sq=ksq)
-            lhs = float(XP.sum(u * av))
-            rhs = float(XP.sum(au * v))
-            self.assertLess(abs(lhs - rhs) / abs(lhs), 1e-14)
+        au = lpb_helper.apply_poisson_operator(u, eps, gv1)
+        av = lpb_helper.apply_poisson_operator(v, eps, gv1)
+        lhs = float(cp.sum(u * av))
+        rhs = float(cp.sum(au * v))
+        self.assertLess(abs(lhs - rhs) / abs(lhs), 1e-14)
 
     def test_vacuum_limit_and_neutrality_guard(self):
-        a = np.diag([10.0, 10.0, 10.0])
+        a = cp.diag([10.0, 10.0, 10.0])
         vol = 1000.0
         mesh = (25, 25, 25)
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh, xp=XP)
-        coords = lpb_helper.uniform_grid_coords(a, mesh, xp=XP)
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        coords = lpb_helper.uniform_grid_coords(a, mesh)
 
-        r1 = XP.linalg.norm(coords - XP.asarray([-0.8, 0.0, 0.0]), axis=-1)
-        r2 = XP.linalg.norm(coords - XP.asarray([0.8, 0.0, 0.0]), axis=-1)
-        rho = XP.exp(-2.0 * r1**2) - XP.exp(-2.0 * r2**2)
-        rho = rho - XP.mean(rho)
+        r1 = cp.linalg.norm(coords - cp.asarray([-0.8, 0.0, 0.0]), axis=-1)
+        r2 = cp.linalg.norm(coords - cp.asarray([0.8, 0.0, 0.0]), axis=-1)
+        rho = cp.exp(-2.0 * r1**2) - cp.exp(-2.0 * r2**2)
+        rho = rho - cp.mean(rho)
 
-        eps_vac = XP.ones(mesh, dtype=np.float64)
-        phi, info = lpb_helper.solve_lpb(rho, eps_vac, gv1, cell_vol=vol, tol=1e-13)
+        eps_vac = cp.ones(mesh, dtype=cp.float64)
+        phi, info = lpb_helper.solve_poisson(rho, eps_vac, gv1, cell_vol=vol, tol=1e-13)
         phi_vac = lpb_helper.solve_vacuum_poisson(rho, gv1, cell_vol=vol)
 
         self.assertTrue(info['converged'])
-        self.assertAlmostEqual(float(XP.mean(phi)), 0.0, delta=1e-14)
-        np.testing.assert_allclose(_to_numpy(phi), _to_numpy(phi_vac), atol=1e-13)
+        self.assertAlmostEqual(float(cp.mean(phi)), 0.0, delta=1e-14)
+        cp.testing.assert_allclose(phi, phi_vac, atol=1e-13)
 
         with self.assertRaises(ValueError):
-            lpb_helper.solve_lpb(rho + 0.05, eps_vac, gv1, cell_vol=vol)
+            lpb_helper.solve_poisson(rho + 0.05, eps_vac, gv1, cell_vol=vol)
 
     def test_1d_smooth_dielectric_analytic(self):
         lz = 12.0
-        a = np.diag([4.0, 4.0, lz])
-        vol = float(np.linalg.det(a))
+        a = cp.diag([4.0, 4.0, lz])
+        vol = float(cp.linalg.det(a))
         mesh = (7, 7, 45)
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh, xp=XP)
-        z = lpb_helper.uniform_grid_coords(a, mesh, xp=XP)[..., 2]
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        z = lpb_helper.uniform_grid_coords(a, mesh)[..., 2]
 
-        k = 2.0 * np.pi / lz
+        k = 2.0 * cp.pi / lz
         eps0, eps1 = 40.0, 38.0
-        eps = eps0 + eps1 * XP.cos(k * z)
-        phi_exact = XP.cos(k * z) + 0.5 * XP.sin(2.0 * k * z)
+        eps = eps0 + eps1 * cp.cos(k * z)
+        phi_exact = cp.cos(k * z) + 0.5 * cp.sin(2.0 * k * z)
 
-        dphi = -k * XP.sin(k * z) + k * XP.cos(2.0 * k * z)
-        d2phi = -k**2 * XP.cos(k * z) - 2.0 * k**2 * XP.sin(2.0 * k * z)
-        deps = -eps1 * k * XP.sin(k * z)
-        rho = -(deps * dphi + eps * d2phi) / (4.0 * np.pi)
+        dphi = -k * cp.sin(k * z) + k * cp.cos(2.0 * k * z)
+        d2phi = -k**2 * cp.cos(k * z) - 2.0 * k**2 * cp.sin(2.0 * k * z)
+        deps = -eps1 * k * cp.sin(k * z)
+        rho = -(deps * dphi + eps * d2phi) / (4.0 * cp.pi)
 
-        phi, info = lpb_helper.solve_lpb(rho, eps, gv1, cell_vol=vol, tol=1e-13)
+        phi, info = lpb_helper.solve_poisson(rho, eps, gv1, cell_vol=vol, tol=1e-13)
         self.assertTrue(info['converged'])
-        np.testing.assert_allclose(_to_numpy(phi), _to_numpy(phi_exact), atol=1e-11)
+        cp.testing.assert_allclose(phi, phi_exact, atol=1e-11)
 
-    def test_lpb_charged_analytic_and_neutrality(self):
-        a = np.diag([9.0, 9.0, 9.0])
-        vol = float(np.linalg.det(a))
-        mesh = (23, 23, 23)
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh, xp=XP)
-        coords = lpb_helper.uniform_grid_coords(a, mesh, xp=XP)
+    def test_uniform_dielectric_and_warm_start(self):
+        a = cp.diag([10.0, 10.0, 10.0])
+        vol = float(cp.linalg.det(a))
+        mesh = (25, 25, 25)
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        coords = lpb_helper.uniform_grid_coords(a, mesh)
 
-        # Uniform LPB Green's function check (including G=0 charged mode)
         eps_b = 78.3
-        kappa_d = 0.2
-        r2 = XP.sum(coords * coords, axis=-1)
-        rho = XP.exp(-1.5 * r2)
+        r1 = cp.linalg.norm(coords - cp.asarray([-0.8, 0.0, 0.0]), axis=-1)
+        r2 = cp.linalg.norm(coords - cp.asarray([0.8, 0.0, 0.0]), axis=-1)
+        rho = cp.exp(-1.8 * r1**2) - cp.exp(-1.8 * r2**2)
+        rho = rho - cp.mean(rho)
 
-        eps_uni = XP.full(mesh, eps_b, dtype=np.float64)
-        ksq_uni = XP.full(mesh, eps_b * kappa_d**2, dtype=np.float64)
-        phi_num, info = lpb_helper.solve_lpb(
-            rho, eps_uni, gv1, kappa_sq=ksq_uni, cell_vol=vol, tol=1e-13)
+        eps_uni = cp.full(mesh, eps_b, dtype=cp.float64)
+        phi_ref = lpb_helper.solve_vacuum_poisson(rho, gv1, vol) / eps_b
+        for preconditioner in lpb_helper.VALID_PRECONDITIONERS:
+            phi_num, info = lpb_helper.solve_poisson(
+                rho, eps_uni, gv1, vol, tol=1e-13,
+                preconditioner=preconditioner)
+            self.assertTrue(info['converged'])
+            cp.testing.assert_allclose(phi_num, phi_ref, atol=1e-12)
+            phi_warm, info = lpb_helper.solve_poisson(
+                rho, eps_uni, gv1, vol, phi0=phi_ref + 2.0, tol=1e-12,
+                preconditioner=preconditioner)
+            # Removing a constant offset can require one roundoff cleanup step.
+            self.assertTrue(info['converged'])
+            self.assertLessEqual(info['niter'], 1)
+            cp.testing.assert_allclose(phi_warm, phi_ref, atol=1e-12)
 
-        g1_sq = XP.sum(gv1 * gv1, axis=-1)
-        rho_hat = XP.fft.rfftn(rho, axes=(0, 1, 2))
-        phi_ref = XP.fft.irfftn(
-            4.0 * np.pi * rho_hat / (eps_b * (g1_sq + kappa_d**2)),
-            s=mesh, axes=(0, 1, 2))
-        self.assertTrue(info['converged'])
-        np.testing.assert_allclose(_to_numpy(phi_num), _to_numpy(phi_ref), atol=1e-12)
-
-        # Inhomogeneous cavity ionic screening neutrality: int(rho + rho_ion) dr = 0
-        s_ion = 0.5 * (1.0 + XP.tanh((XP.sqrt(r2) - 2.5) / 0.5))
-        eps_inhom = 1.0 + (eps_b - 1.0) * s_ion
-        ksq_inhom = (eps_b * kappa_d**2) * s_ion
-        phi_inhom, _ = lpb_helper.solve_lpb(
-            rho, eps_inhom, gv1, kappa_sq=ksq_inhom, cell_vol=vol, tol=1e-13)
-        rho_ion = -ksq_inhom * phi_inhom / (4.0 * np.pi)
-        dv = vol / rho.size
-        q_total = float(XP.sum(rho + rho_ion)) * dv
-        self.assertAlmostEqual(q_total, 0.0, delta=1e-11)
+        with self.assertRaises(ValueError):
+            lpb_helper.solve_vacuum_poisson(rho + 0.05, gv1, vol)
+        with self.assertRaises(ValueError):
+            lpb_helper.solve_poisson(rho + 0.05, eps_uni, gv1, vol)
+        phi_zero, info = lpb_helper.solve_poisson(
+            cp.zeros(mesh), eps_uni, gv1, vol)
+        self.assertEqual(info['niter'], 0)
+        cp.testing.assert_allclose(phi_zero, 0.0)
 
 
 if __name__ == '__main__':
-    print('Full test for periodic LPB / Poisson FFT-PCG helper.')
+    print('Full test for charge-neutral periodic salt-free Poisson FFT-PCG helper.')
     unittest.main()
