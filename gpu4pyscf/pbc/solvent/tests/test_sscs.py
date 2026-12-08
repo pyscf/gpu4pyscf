@@ -13,114 +13,102 @@
 # limitations under the License.
 
 import unittest
-import numpy as np
 import cupy as cp
-from gpu4pyscf.pbc.solvent import sscs
-
-XP = cp if cp.cuda.is_available() else np
-
-
-def _to_numpy(arr):
-    return arr.get() if isinstance(arr, cp.ndarray) else np.asarray(arr)
+from gpu4pyscf.pbc.solvent import lpb_helper, sscs
 
 
 class KnownValues(unittest.TestCase):
-    def test_soft_sphere_cavity_volume_and_shift(self):
-        length = 16.0
-        a = np.diag([length, length, length])
-        mesh = (63, 63, 63)
-        r0 = 3.5
-        delta = 0.5
+    def test_soft_sphere_cavity_geometry(self):
+        length = 14.0
+        a = cp.diag([length, length, length])
+        vol = length**3
+        mesh = (55, 55, 55)
+        r0 = 2.8
+        delta = 0.7
 
         s_center = sscs.build_soft_sphere_cavity(
-            a, [[0.0, 0.0, 0.0]], mesh=mesh, alpha=1.0, delta=delta,
-            radii_bohr=[r0], xp=XP)
+            a, [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            atom_symbols=['O', 'X-H'], mesh=mesh, alpha=1.0, delta=delta,
+            radii_bohr=[r0, 0.0])
         s_shifted = sscs.build_soft_sphere_cavity(
-            a, [[8.0, 8.0, 8.0]], mesh=mesh, alpha=1.0, delta=delta,
-            radii_bohr=[r0], xp=XP)
+            a, [[7.0, 7.0, 7.0]], mesh=mesh, alpha=1.0, delta=delta,
+            radii_bohr=[r0])
 
-        dv = length**3 / np.prod(mesh)
-        vol_center = float(XP.sum(1.0 - s_center)) * dv
-        vol_shifted = float(XP.sum(1.0 - s_shifted)) * dv
-        vol_exact = (4.0 / 3.0) * np.pi * r0**3 + 2.0 * np.pi * r0 * delta**2
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        surf_c, vol_c = sscs.quantum_surface_and_volume(s_center, gv1, vol)
+        surf_s, vol_s = sscs.quantum_surface_and_volume(s_shifted, gv1, vol)
 
-        self.assertGreaterEqual(float(XP.min(s_center)), 0.0)
-        self.assertLessEqual(float(XP.max(s_center)), 1.0)
-        self.assertAlmostEqual(vol_center, vol_exact, delta=1e-7)
-        self.assertAlmostEqual(vol_center, vol_shifted, delta=1e-11)
+        surf_exact = 4.0 * cp.pi * r0**2 + 2.0 * cp.pi * delta**2
+        vol_exact = (4.0 / 3.0) * cp.pi * r0**3 + 2.0 * cp.pi * r0 * delta**2
 
-    def test_operator_adjoint_symmetry(self):
-        a = np.array([[9.0, 1.5, 0.0],
-                      [0.0, 8.5, 1.0],
-                      [0.0, 0.0, 10.0]])
-        mesh = (24, 25, 28)
-        gv1 = sscs.get_rfft_gvectors(a, mesh, xp=XP)
-        s = sscs.build_soft_sphere_cavity(
-            a, [[4.5, 4.2, 5.0], [5.8, 4.2, 5.0]], atom_symbols=['O', 'H'],
-            mesh=mesh, xp=XP)
-        eps = sscs.dielectric_permittivity(s, eps_bulk=78.3)
+        self.assertAlmostEqual(surf_c, surf_exact, delta=1e-5)
+        self.assertAlmostEqual(vol_c, vol_exact, delta=1e-7)
+        self.assertAlmostEqual(surf_c, surf_s, delta=1e-6)
+        self.assertAlmostEqual(vol_c, vol_s, delta=1e-9)
 
-        rng = np.random.default_rng(42)
-        u = XP.asarray(rng.standard_normal(mesh))
-        v = XP.asarray(rng.standard_normal(mesh))
-        au = sscs.apply_generalized_poisson(u, eps, gv1)
-        av = sscs.apply_generalized_poisson(v, eps, gv1)
-
-        lhs = float(XP.sum(u * av))
-        rhs = float(XP.sum(au * v))
-        self.assertLess(abs(lhs - rhs) / abs(lhs), 1e-14)
-
-    def test_vacuum_limit_and_neutrality(self):
-        a = np.diag([10.0, 10.0, 10.0])
+    def test_sscs_vacuum_degeneracy(self):
+        a = cp.diag([10.0, 10.0, 10.0])
         vol = 1000.0
-        mesh = (27, 27, 27)
-        gv1 = sscs.get_rfft_gvectors(a, mesh, xp=XP)
-        coords = sscs.uniform_grid_coords(a, mesh, xp=XP)
+        mesh = (25, 25, 25)
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        coords = lpb_helper.uniform_grid_coords(a, mesh)
+        cavity = sscs.build_soft_sphere_cavity(
+            a, [[0.0, 0.0, 0.0], [1.8, 0.0, 0.0]],
+            atom_symbols=['O', 'H'], mesh=mesh)
 
-        r1 = XP.linalg.norm(coords - XP.asarray([-0.8, 0.0, 0.0]), axis=-1)
-        r2 = XP.linalg.norm(coords - XP.asarray([0.8, 0.0, 0.0]), axis=-1)
-        rho = XP.exp(-2.0 * r1**2) - XP.exp(-2.0 * r2**2)
-        rho = rho - XP.mean(rho)
+        r1 = cp.linalg.norm(coords - cp.asarray([0.0, 0.0, 0.0]), axis=-1)
+        r2 = cp.linalg.norm(coords - cp.asarray([1.8, 0.0, 0.0]), axis=-1)
+        rho = cp.exp(-2.0 * r1**2) - cp.exp(-2.0 * r2**2)
+        rho = rho - cp.mean(rho)
 
-        eps_vac = XP.ones(mesh, dtype=np.float64)
-        dg_el, v_solv, phi, info = sscs.electrostatic_solvation_energy(
-            rho, eps_vac, gv1, cell_vol=vol, tol=1e-13)
-        phi_vac = sscs.solve_vacuum_poisson(rho, gv1, cell_vol=vol)
-
+        e_solv, v_solv, _, info = sscs.evaluate_sscs(
+            rho, cavity, gv1, vol, eps_bulk=1.0,
+            gamma_eff=0.0, pressure=0.0, tol=1e-13)
         self.assertTrue(info['converged'])
-        self.assertAlmostEqual(dg_el, 0.0, delta=1e-14)
-        self.assertAlmostEqual(float(XP.mean(phi)), 0.0, delta=1e-14)
-        np.testing.assert_allclose(_to_numpy(phi), _to_numpy(phi_vac), atol=1e-13)
-        np.testing.assert_allclose(_to_numpy(v_solv), 0.0, atol=1e-13)
+        self.assertAlmostEqual(e_solv, 0.0, delta=1e-14)
+        cp.testing.assert_allclose(v_solv, 0.0, atol=1e-13)
+
+    def test_sscs_variational_potential(self):
+        a = cp.diag([10.0, 10.0, 10.0])
+        vol = 1000.0
+        mesh = (25, 25, 25)
+        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
+        coords = lpb_helper.uniform_grid_coords(a, mesh)
+        cavity = sscs.build_soft_sphere_cavity(
+            a, [[0.0, 0.0, 0.0], [1.8, 0.0, 0.0]],
+            atom_symbols=['O', 'H'], mesh=mesh)
+
+        r1 = cp.linalg.norm(coords - cp.asarray([0.0, 0.0, 0.0]), axis=-1)
+        r2 = cp.linalg.norm(coords - cp.asarray([1.8, 0.0, 0.0]), axis=-1)
+        rho_ion = cp.exp(-2.0 * r1**2)
+        n_elec = cp.exp(-1.4 * r2**2)
+        n_base = n_elec * (cp.sum(rho_ion) / cp.sum(n_elec))
+
+        rng = cp.random.RandomState(7)
+        dn = rng.standard_normal(mesh)
+        dn = dn - cp.mean(dn)
+        dv = vol / (mesh[0] * mesh[1] * mesh[2])
+
+        _, v_solv, _, _ = sscs.evaluate_sscs(
+            rho_ion - n_base, cavity, gv1, vol,
+            gamma_eff=3.2e-5, tol=1e-13)
+
+        step = 1e-4
+        ep, _, _, _ = sscs.evaluate_sscs(
+            rho_ion - (n_base + step * dn), cavity, gv1, vol,
+            gamma_eff=3.2e-5, tol=1e-13)
+        em, _, _, _ = sscs.evaluate_sscs(
+            rho_ion - (n_base - step * dn), cavity, gv1, vol,
+            gamma_eff=3.2e-5, tol=1e-13)
+
+        analytic = float(cp.sum(v_solv * dn)) * dv
+        fd = (ep - em) / (2.0 * step)
+        self.assertAlmostEqual(fd, analytic, delta=1e-10)
 
         with self.assertRaises(ValueError):
-            sscs.solve_generalized_poisson(rho + 0.05, eps_vac, gv1, cell_vol=vol)
-
-    def test_1d_smooth_dielectric_analytic(self):
-        lz = 12.0
-        a = np.diag([4.0, 4.0, lz])
-        vol = float(np.linalg.det(a))
-        mesh = (7, 7, 45)
-        gv1 = sscs.get_rfft_gvectors(a, mesh, xp=XP)
-        z = sscs.uniform_grid_coords(a, mesh, xp=XP)[..., 2]
-
-        k = 2.0 * np.pi / lz
-        eps0, eps1 = 40.0, 38.0
-        eps = eps0 + eps1 * XP.cos(k * z)
-        phi_exact = XP.cos(k * z) + 0.5 * XP.sin(2.0 * k * z)
-
-        dphi = -k * XP.sin(k * z) + k * XP.cos(2.0 * k * z)
-        d2phi = -k**2 * XP.cos(k * z) - 2.0 * k**2 * XP.sin(2.0 * k * z)
-        deps = -eps1 * k * XP.sin(k * z)
-        rho = -(deps * dphi + eps * d2phi) / (4.0 * np.pi)
-
-        phi, info = sscs.solve_generalized_poisson(
-            rho, eps, gv1, cell_vol=vol, tol=1e-13)
-
-        self.assertTrue(info['converged'])
-        np.testing.assert_allclose(_to_numpy(phi), _to_numpy(phi_exact), atol=1e-11)
+            sscs.evaluate_sscs(rho_ion - n_base + 0.01, cavity, gv1, vol)
 
 
 if __name__ == '__main__':
-    print('Full test for periodic SSCS M1 generalized Poisson solver.')
+    print('Full test for charge-neutral periodic SSCS solvation model.')
     unittest.main()

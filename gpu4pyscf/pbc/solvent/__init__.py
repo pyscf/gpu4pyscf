@@ -13,7 +13,8 @@
 # limitations under the License.
 
 '''
-Continuum solvation models for periodic boundary conditions.
+Charge-neutral, salt-free SSCS and periodic Poisson helpers.
 '''
 
+from gpu4pyscf.pbc.solvent import lpb_helper
 from gpu4pyscf.pbc.solvent import sscs
