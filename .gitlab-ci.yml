@@ -69,6 +69,8 @@ workflow:
     - '[ "$CI_JOB_STATUS" = canceled ] && [ -n "${PR_NUMBER:-}" ] && python3 .github/jlse/report_pr.py canceled || true'
   variables:
     # --jobname shows up in qstat, e.g. gpu4pyscf-sycl-build-p42.
+    # chiatta limits a job to 2 h of walltime. The GitLab timeouts below are
+    # larger on purpose: they also cover the time the job waits in the queue.
     JLSE_SCHEDULER_PARAMETERS: "-n 1 -t 120 -q chiatta --jobname gpu4pyscf-$CI_JOB_NAME-p$CI_PIPELINE_IID"
     # See every PVC tile as a level_zero:gpu device from the start (ci_sycl.sh
     # also defaults to this; set explicitly so it applies before anything runs).
@@ -113,7 +115,7 @@ pr-poller:
 sycl-build:
   stage: build
   extends: [.chiatta-runner, .sycl-rules]
-  timeout: 2h
+  timeout: 3h
   interruptible: true
   script:
     - .github/jlse/ci_sycl.sh build
@@ -127,7 +129,7 @@ sycl-test:
   stage: test
   extends: [.chiatta-runner, .sycl-rules]
   needs: [sycl-build]
-  timeout: 2h
+  timeout: 3h
   interruptible: true
   variables:
     # scf + df suites run by default, sharded over all GPU tiles (much faster than

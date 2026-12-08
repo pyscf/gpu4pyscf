@@ -9,8 +9,13 @@ $CI_ROOT/pr-state.json so a PR is built once per pushed commit.
 Environment:
   PR_REPO                 upstream repo to watch        (default pyscf/gpu4pyscf)
   PR_ALLOWED_ASSOCIATIONS author_association values that run automatically
-                          (default OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR; PRs
-                          from first-time contributors are held and listed)
+                          (default OWNER,MEMBER,COLLABORATOR; PRs from
+                          first-time contributors and other external authors
+                          are held and listed). Add CONTRIBUTOR explicitly to
+                          also run PRs from past contributors.
+  PR_BASE_BRANCHES        base branches whose PRs are tested (default master).
+                          PRs into other branches are ignored, as they cannot
+                          build SYCL.
   PR_MAX_TRIGGERS         pipelines started per poll    (default 2)
   GITLAB_TRIGGER_TOKEN    project trigger token (default: the job token)
   PR_POLL_BACKLOG=1       on the very first poll, also build the PRs already open
@@ -26,7 +31,8 @@ import urllib.request
 
 REPO = os.environ.get("PR_REPO", "pyscf/gpu4pyscf")
 ALLOWED = set(os.environ.get(
-    "PR_ALLOWED_ASSOCIATIONS", "OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR").split(","))
+    "PR_ALLOWED_ASSOCIATIONS", "OWNER,MEMBER,COLLABORATOR").split(","))
+BASES = set(b.strip() for b in os.environ.get("PR_BASE_BRANCHES", "master").split(",") if b.strip())
 MAX_TRIGGERS = int(os.environ.get("PR_MAX_TRIGGERS", "2"))
 DRY = os.environ.get("PR_POLL_DRY_RUN") == "1"
 # Draft PRs are built too, like upstream's CUDA CI (unittest.yml runs on every
@@ -110,6 +116,12 @@ def main():
         state = {}
 
     prs = github("/repos/%s/pulls?state=open&per_page=100" % REPO)
+    skipped = [p for p in prs if p["base"]["ref"] not in BASES]
+    prs = [p for p in prs if p["base"]["ref"] in BASES]
+    if skipped:
+        print("ignored %d open PRs not targeting %s: %s" % (
+            len(skipped), ",".join(sorted(BASES)),
+            ", ".join("#%s->%s" % (p["number"], p["base"]["ref"]) for p in skipped[:10])))
     if first_poll and os.environ.get("PR_POLL_BACKLOG") != "1":
         state = {str(p["number"]): p["head"]["sha"] for p in prs}
         print("first poll: recorded %d open PRs, none built (PR_POLL_BACKLOG=1 to build them)"
