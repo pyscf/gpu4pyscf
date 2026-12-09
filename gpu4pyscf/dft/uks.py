@@ -30,8 +30,6 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
     if dm is None: dm = ks.make_rdm1()
     if isinstance(dm, cupy.ndarray) and dm.ndim == 2:
         dm = cupy.repeat(dm[None]*.5, 2, axis=0)
-    else:
-        dm = asarray(dm)
     assert dm.ndim == 3
     log = logger.new_logger(ks)
     t0 = log.init_timer()
