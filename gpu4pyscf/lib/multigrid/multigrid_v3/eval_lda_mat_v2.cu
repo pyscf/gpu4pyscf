@@ -43,7 +43,7 @@ void eval_lda_mat_kernel_v2(double *out, double *vxc_weights,
     DECLARE_SHARED(int, b_stop);
     DECLARE_SHARED(int, c_start);
     DECLARE_SHARED(int, c_stop);
-    DECLARE_SHARED(uint32_t, ij_offset);
+    DECLARE_SHARED(size_t, ij_offset);
     DECLARE_SHARED(double, cc);
     DECLARE_SHARED(double, exp_da_squared);
     DECLARE_SHARED(float, e_cutoff);
@@ -74,9 +74,10 @@ void eval_lda_mat_kernel_v2(double *out, double *vxc_weights,
         int ish_cell0 = ish;
         int bvk_cell_id = jsh / nbas;
         int jsh_cell0 = jsh - nbas * bvk_cell_id;
-        uint32_t nao = envs.ao_loc[nbas];
-        uint32_t i0 = envs.ao_loc[ish_cell0];
-        uint32_t j0 = envs.ao_loc[jsh_cell0];
+        // Keep the shell-pair offset from wrapping at 2^32 elements.
+        size_t nao = envs.ao_loc[nbas];
+        size_t i0 = envs.ao_loc[ish_cell0];
+        size_t j0 = envs.ao_loc[jsh_cell0];
         ij_offset = bvk_cell_id * nao * nao + i0 * nao + j0;
 
         int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
@@ -181,14 +182,14 @@ void eval_lda_mat_kernel_v2(double *out, double *vxc_weights,
             int a_active_stop = min(a_stop, upper);
             if (a_active_start > a_active_stop) continue;
 
-            int mesh_bc = mesh_b * mesh_c;
-            int mesh_abc = mesh_a * mesh_bc;
+            int64_t mesh_bc = (int64_t)mesh_b * mesh_c;
+            int64_t mesh_abc = mesh_a * mesh_bc;
             // mod(negative_number, N) leads to a negative value. Adding a large
             // multiplier to a_index, b_index, c_index to avoid the negative modulo.
             // Images spreads in supmol are typically < 10. A shift of 100* images
             // should be enough.
-            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * (int64_t)mesh_bc +
-                (b_index + 100 * mesh_b) % mesh_b * mesh_c +
+            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * mesh_bc +
+                (b_index + 100 * mesh_b) % mesh_b * (int64_t)mesh_c +
                 (c_index + 100 * mesh_c) % mesh_c;
             // Initialize at the active start to avoid underflow, but traverse
             // from a_start to keep neighboring threads' grid accesses aligned.
@@ -233,7 +234,7 @@ void eval_lda_mat_kernel_v2(double *out, double *vxc_weights,
             }
         } }
 
-        uint32_t nao = envs.ao_loc[nbas];
+        size_t nao = envs.ao_loc[nbas];
         double *pout = out + ij_offset + dm_i0 * nao + dm_j0;
 #pragma unroll
         for (int i = 0; i < SLICE_SIZE_I; ++i) {
