@@ -675,6 +675,26 @@ def takebak(out, a, indices, axis=-1):
         out[...,indices] = dpnp.asarray(a)
     return out
 
+def transpose_copy(a, out):
+    """Copy a.T into out
+    """
+    assert a.ndim == out.ndim == 2
+    assert a.dtype == out.dtype
+    assert a.flags.c_contiguous
+    assert out.shape == a.shape[::-1]
+    if a.size == 0:
+        return out
+    itemsize = a.dtype.itemsize
+    err = libdpnp_helper.transpose_copy(
+        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(a.data.ptr),
+        ctypes.c_size_t(out.strides[0] // itemsize),
+        ctypes.c_size_t(a.shape[0]), ctypes.c_size_t(a.shape[1]),
+        ctypes.c_int(a.dtype == np.complex128),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('transpose_copy kernel failed')
+    return out
+
 def transpose_sum(a, stream=None, inplace=True, hermi=1):
     '''
     perform
@@ -1014,6 +1034,13 @@ def _gen_x0(v, xs):
         x0 = x0[0]
     return x0
 
+def zero_fill(a):
+    '''Fill a contiguous numeric NumPy array with zeros using CPU OpenMP threads.'''
+    assert isinstance(a, np.ndarray)
+    assert a.flags.c_contiguous or a.flags.f_contiguous
+    libdpnp_helper.zero_fill(ctypes.c_void_p(a.ctypes.data), ctypes.c_size_t(a.nbytes))
+    return a
+
 def empty_mapped(shape, dtype=float, order='C'):
     '''(experimental)
     Returns a new, uninitialized NumPy array with the given shape and dtype.
@@ -1055,6 +1082,31 @@ def empty_mapped(shape, dtype=float, order='C'):
     from gpu4pyscf.cupy.cuda import _deferred_release
     weakref.finalize(out, _deferred_release, mem)
     return out
+
+def mapped_view(a):
+    '''Return a dpnp view of an existing USM-host NumPy allocation, without copying.
+
+    The SYCL counterpart of cupy_helper.mapped_view: USM-host memory is
+    directly accessible by the device, so the view aliases the same allocation
+    instead of building a CuPy UnownedMemory wrapper.
+    '''
+    assert isinstance(a, np.ndarray)
+    assert a.flags.c_contiguous or a.flags.f_contiguous
+    assert a.flags.writeable
+    base = a
+    while isinstance(base, np.ndarray) and base.base is not None:
+        base = base.base
+    iface = getattr(base, '__sycl_usm_array_interface__', None)
+    if iface is None:
+        raise ValueError('Input must be USM-host memory (see empty_mapped)')
+    if a.ctypes.data != iface['data'][0]:
+        raise ValueError('mapped_view expects the start of the USM allocation; '
+                         'create the full view first, then slice it')
+    order = 'F' if a.flags.f_contiguous and not a.flags.c_contiguous else 'C'
+    view = dpnp.ndarray(a.shape, a.dtype, buffer=base, order=order)
+    # The view shares the USM allocation; make its release queue-ordered too.
+    from gpu4pyscf.cupy.cuda import _register_deferred_free
+    return _register_deferred_free(view)
 
 def ndarray(shape, dtype=np.float64, buffer=None):
     '''

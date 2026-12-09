@@ -25,8 +25,8 @@ void transpose_add_value(double *out, double value)
 static __device__ __forceinline__
 void transpose_add_value(double2 *out, double2 value)
 {
-    out->x += value.x;
-    out->y += value.y;
+    D2X(*out) += D2X(value);
+    D2Y(*out) += D2Y(value);
 }
 
 // Load and store contiguous rows, transposing through a padded shared tile.
