@@ -266,7 +266,7 @@ setup(
     include_package_data=True,  # include everything in source control
     packages=find_packages(exclude=['*test*', '*examples*', '*docker*']),
     tests_require=[
-        "pytest==7.2.0",
+        "pytest==9.0.3",
         "pytest-cov==4.0.0",
         "pytest-cover==3.0.0",
         "pytest-coverage==0.0",
