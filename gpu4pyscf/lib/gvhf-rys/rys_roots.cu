@@ -58,31 +58,30 @@ static void rys_roots(int nroots, double x, double *rw,
         return;
     }
 
-    const double *datax = ROOT_RW_DATA + DEGREE1*INTERVALS * nroots*(nroots-1);
     int it = (int)(x * .4);
     double u = (x - it * 2.5) * 0.8 - 1.;
     double u2 = u * 2.;
+    // Transposed [it][i][DEGREE1] layout with +1 double2 pad per interval:
+    // odd strides in double2 on both i (7) and it (14*nroots+1) avoid 128B L1 bank conflicts.
+    const int stride_it = (DEGREE1 / 2) * (2 * nroots) + 1;
+    const double2 *base_it = reinterpret_cast<const double2 *>(ROOT_RW_DATA)
+        + INTERVALS * ((DEGREE1 / 2) * nroots * (nroots - 1) + (nroots - 1))
+        + it * stride_it;
     for (int i = rt_id; i < nroots*2; i += stride) {
-        const double *c = datax + i * DEGREE1 * INTERVALS;
-        //for i in range(2, degree + 1):
-        //    c0, c1 = c[degree-i] - c1, c0 + c1*u2
-        double c0 = c[it + DEGREE   *INTERVALS];
-        double c1 = c[it +(DEGREE-1)*INTERVALS];
+        const double2 *c2p = base_it + i * (DEGREE1 / 2);
+        double2 p = rys_ldg_d2(&c2p[DEGREE1 / 2 - 1]);
+        double c0 = D2Y(p);
+        double c1 = D2X(p);
         double c2, c3;
 #pragma unroll
-        for (int n = DEGREE-2; n > 0; n-=2) {
-            c2 = c[it + n   *INTERVALS] - c1;
+        for (int k = DEGREE1 / 2 - 2; k >= 0; --k) {
+            p = rys_ldg_d2(&c2p[k]);
+            c2 = D2Y(p) - c1;
             c3 = c0 + c1*u2;
             c1 = c2 + c3*u2;
-            c0 = c[it +(n-1)*INTERVALS] - c3;
+            c0 = D2X(p) - c3;
         }
-        if (DEGREE % 2 == 0) {
-            c2 = c[it] - c1;
-            c3 = c0 + c1*u2;
-            rw[i*block_size] = c2 + c3*u;
-        } else {
-            rw[i*block_size] = c0 + c1*u;
-        }
+        rw[i*block_size] = c0 + c1*u;
     }
 }
 
