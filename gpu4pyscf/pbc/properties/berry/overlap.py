@@ -115,10 +115,14 @@ class KPointMesh(KPointSampling):
         self = cls.__new__(cls)
         self.__dict__.update(kpts.__dict__)
         if kmesh is None:
-            kmesh, _ = _get_kmesh(cell, kpts)
+            kmesh, with_gamma_point = _get_kmesh(cell, kpts)
+        else:
+            kpts, _ = _normalize_kpts(cell, kpts)
+            with_gamma_point = is_zero(kpts.kpts_scaled[0])
         if kmesh is None:
             raise NotImplementedError('requires an explicit kmesh')
         self.kmesh = kmesh
+        self.with_gamma_point = with_gamma_point
         nkpts = len(self)
         if np.prod(kmesh) != nkpts:
             raise ValueError(

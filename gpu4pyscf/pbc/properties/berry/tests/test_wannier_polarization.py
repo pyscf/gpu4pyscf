@@ -91,6 +91,7 @@ class KnownValues(unittest.TestCase):
         permutation = [2, 0, 3, 1]
         reordered = berry.KPointMesh.from_ksampling(
             cell, KPointSampling.from_kpts(cell, topology.kpts[permutation]), topology.kmesh)
+        self.assertIsNone(reordered.with_gamma_point)
         gamma = berry.KPointMesh.from_ksampling(cell, KPointSampling.gamma_point(cell))
         for direction in range(3):
             neighbors, shifts = reordered.neighbors(direction)
