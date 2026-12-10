@@ -96,14 +96,16 @@ class UHF(pbchf.SCF):
         fock = self.get_veff(cell, dm, kpt=kpt, kpts_band=kpts_band)
         fock += self.get_hcore(cell, kpts_band)
         s1e = self.get_ovlp(cell, kpts_band)
-        nkpts = len(kpts_band)
-        nao = fock.shape[-1]
-        mo_energy = cp.empty((2, nkpts, nao))
-        mo_coeff = cp.empty((2, nkpts, nao, nao), dtype=fock.dtype)
+        nkpts, nao = s1e.shape[:2]
+        # Pad discarded orbitals since the overlap rank can vary with k.
+        mo_energy = cp.full((2, nkpts, nao), 1e9)
+        mo_coeff = cp.zeros((2, nkpts, nao, nao), dtype=fock.dtype)
         for k in range(nkpts):
-            e, c = self.eig(fock[:,k], s1e[k])
-            mo_energy[:,k] = e
-            mo_coeff[:,k] = c
+            x = self.check_linear_dependency(s1e[k])
+            e, c = self.eig(fock[:,k], s1e[k], x=x)
+            nmo = x.shape[1]
+            mo_energy[:,k,:nmo] = e
+            mo_coeff[:,k,:,:nmo] = c
 
         if single_kpt_band:
             mo_energy = mo_energy[:,0]
