@@ -122,9 +122,6 @@ class PBCJKMatrixOpt:
         self.supmol = None
         self.exclude_dd_block = True
 
-        # Attributes required by AFTDF functions
-        self.time_reversal_symmetry = True
-
         # Hold cache on GPU devices
         self._rys_envs = {}
         self.dd_bas_idx = None
@@ -245,6 +242,7 @@ class PBCJKMatrixOpt:
         dms = cell.apply_C_mat_CT(dm.reshape(-1,nao_orig,nao_orig))
 
         kpts, is_single_kpt = _normalize_kpts(self.cell, kpts)
+        mesh_symmetry = kpts.time_reversal
         is_gamma_point = kpts.is_gamma_only()
         kpts = kpts.kpts
         bvkmesh = kpts_to_bvkmesh(cell, kpts, rcut=cell.rcut+10)
@@ -252,8 +250,12 @@ class PBCJKMatrixOpt:
         img_conj_mapping = slice(None, None, -1)
         is_real = True
         if is_gamma_point:
+            n_dm = len(dms)
             if is_single_kpt:
                 assert dms.dtype == np.float64
+            elif not mesh_symmetry and cp.iscomplexobj(dms):
+                is_real = False
+                dms = cp.vstack((dms.real, dms.imag))
             else:
                 dms = dms.real
             nkpts = 1
@@ -265,7 +267,6 @@ class PBCJKMatrixOpt:
                 dm_cond = dm_cond + dm_cond.T
             # Additional dimension for kpts
             dms = dms[:,None,:,:]
-            n_dm = len(dms)
             nimgs = nimgs_uniq_pair = 1
             Ts_ji_lookup = cp.zeros((nimgs, nimgs))
             sup_bas_idx = cp.asarray(supmol.bas_mask_idx, dtype=np.int32) % cell.nbas
@@ -443,6 +444,7 @@ class PBCJKMatrixOpt:
         omega = abs(omega)
 
         kpts, _ = _normalize_kpts(self.cell, kpts)
+        time_reversal_symmetry = kpts.time_reversal
         is_gamma_point = kpts.is_gamma_only()
         kpts = kpts.kpts
         bvkmesh = kpts_to_bvkmesh(cell, kpts, rcut=cell.rcut+10)
@@ -498,10 +500,9 @@ class PBCJKMatrixOpt:
         t_rev_pairs = conj_kpts(kmesh, with_gamma_point, return_pair=True)
         log.debug1('Num time-reversal pairs %d', len(t_rev_pairs))
 
-        time_reversal_symmetry = self.time_reversal_symmetry
         if time_reversal_symmetry:
             for k, k_conj in t_rev_pairs:
-                if (k != k_conj and abs(dms[:,k_conj] - dms[:,k].conj()).max() > cell.precision*5e2):
+                if abs(dms[:,k_conj] - dms[:,k].conj()).max() > cell.precision*5e2:
                     time_reversal_symmetry = False
                     log.debug2('Disable time_reversal_symmetry')
                     break
@@ -942,7 +943,7 @@ class PBCJKMatrixOpt:
             nimgs_uniq_pair, nkpts = expLk.shape
             dms = dms.reshape(-1, nkpts, nao, nao)
             dms = contract('skpq,Lk->sLpq', dms, expLk)
-            # dm must be real if dm is obtained with KSCF.time_reversal_symmetry = True
+            # Mesh conjugation symmetry gives a real supercell density.
             if absmax(dms.imag) > cell.precision*5e2:
                 raise RuntimeError(
                     'The density matrix in the BvK supercell is expected to be real for '
