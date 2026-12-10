@@ -52,8 +52,8 @@ __global__ void evaluate_xc_kernel(
   constexpr int n_dimensions = 3;
 
   const int xc_weights_stride = mesh_a * mesh_b * mesh_c;
-  const int density_matrix_stride = n_i_functions * n_j_functions;
-  const int density_matrix_channel_stride =
+  const int64_t density_matrix_stride = (int64_t)n_i_functions * n_j_functions;
+  const int64_t density_matrix_channel_stride =
       density_matrix_stride * n_difference_images;
 
   const int block_index = sorted_block_index[blockIdx.x];
@@ -140,7 +140,7 @@ __global__ void evaluate_xc_kernel(
     const int image_index = image_indices[i_pair];
     const int image_index_i = image_index / n_images;
     const int image_index_j = image_index % n_images;
-    const int image_difference_index = image_pair_difference_index[image_index];
+    const int64_t image_difference_index = (int64_t)image_pair_difference_index[image_index];
 
     const int i_shell = i_shells[i_shell_index];
     const int i_function = shell_to_ao_indices[i_shell];
@@ -497,8 +497,8 @@ __global__ void evaluate_xc_with_tau_kernel(
   constexpr int n_dimensions = 3;
 
   const int xc_weights_stride = mesh_a * mesh_b * mesh_c;
-  const int density_matrix_stride = n_i_functions * n_j_functions;
-  const int density_matrix_channel_stride =
+  const int64_t density_matrix_stride = (int64_t)n_i_functions * n_j_functions;
+  const int64_t density_matrix_channel_stride =
       density_matrix_stride * n_difference_images;
 
   const int block_index = sorted_block_index[blockIdx.x];
@@ -590,7 +590,7 @@ __global__ void evaluate_xc_with_tau_kernel(
     const int image_index = image_indices[i_pair];
     const int image_index_i = image_index / n_images;
     const int image_index_j = image_index % n_images;
-    const int image_difference_index = image_pair_difference_index[image_index];
+    const int64_t image_difference_index = (int64_t)image_pair_difference_index[image_index];
 
     const int i_shell = i_shells[i_shell_index];
     const int i_function = shell_to_ao_indices[i_shell];

@@ -185,6 +185,7 @@ void int1e_ovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
             int jshp = jsh % nbas;
             int i0 = ao_loc[ish];
             int j0 = ao_loc[jshp];
+            // Promote to size_t before multiplying to prevent 32-bit signed overflow.
             double *out_subblock = out + ((size_t)cell_id*naoi+i0) * naoj + j0 - ij_offset;
 #pragma unroll
             for (int n = 0; n < GOUT_WIDTH; ++n) {
@@ -333,6 +334,7 @@ void int1e_kin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
             int jshp = jsh % nbas;
             int i0 = ao_loc[ish];
             int j0 = ao_loc[jshp];
+            // Promote to size_t before multiplying to prevent 32-bit signed overflow.
             double *out_subblock = out + ((size_t)cell_id*naoi+i0) * naoj + j0 - ij_offset;
 #pragma unroll
             for (int n = 0; n < GOUT_WIDTH; ++n) {

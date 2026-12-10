@@ -198,14 +198,14 @@ void eval_lda_grad_kernel(double *grad, double *strain, double *dm,
             int a_active_stop = min(a_stop, upper);
             if (a_active_start > a_active_stop) continue;
 
-            int mesh_bc = mesh_b * mesh_c;
-            int mesh_abc = mesh_a * mesh_bc;
+            int64_t mesh_bc = (int64_t)mesh_b * mesh_c;
+            int64_t mesh_abc = mesh_a * mesh_bc;
             // mod(negative_number, N) leads to a negative value. Adding a large
             // multiplier to a_index, b_index, c_index to avoid the negative modulo.
             // Images spreads in supmol are typically < 10. A shift of 100* images
             // should be enough.
-            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * (int64_t)mesh_bc +
-                (b_index + 100 * mesh_b) % mesh_b * mesh_c +
+            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * mesh_bc +
+                (b_index + 100 * mesh_b) % mesh_b * (int64_t)mesh_c +
                 (c_index + 100 * mesh_c) % mesh_c;
             // Initialize at the active start to avoid underflow, but traverse
             // from a_start to keep neighboring threads' grid accesses aligned.
