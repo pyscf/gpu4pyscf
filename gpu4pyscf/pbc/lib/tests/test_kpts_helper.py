@@ -47,6 +47,7 @@ def test_sampling_object_normalization():
         sampling = KPointSampling.from_mesh(cell, mesh)
         normalized, single = kpts_helper._normalize_kpts(cell, sampling)
         assert normalized is sampling
+        assert sampling.time_reversal
         assert not single
 
     for value, single in ((None, True), (np.zeros(3), True),

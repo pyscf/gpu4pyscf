@@ -14,12 +14,13 @@
 
 from functools import reduce
 from fractions import Fraction
+from itertools import zip_longest
 import numpy as np
 import cupy as cp
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc.gto.cell import make_kpts
-from pyscf.pbc.lib.kpts_helper import is_zero
+from pyscf.pbc.lib.kpts_helper import group_by_conj_pairs, is_zero
 from pyscf.pbc.lib.kpts import KPoints
 from pyscf.pbc.tools import k2gamma
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
@@ -148,6 +149,46 @@ def conj_kpts(kmesh, with_gamma_point=True, return_pair=False):
     idx = np.arange(len(mapping))
     mask = idx <= mapping
     return np.stack((idx[mask], mapping[mask])).T
+
+def iter_kpt_pairs(cell, kpts, time_reversal_symmetry=None):
+    '''Pair k and -k modulo reciprocal lattice vectors.
+
+    Args:
+        cell : Cell
+            Provides the reciprocal lattice.
+        kpts : KPointSampling, KPoints, array_like, or None
+            A sampling object supplies its full set of points. Cartesian
+            coordinates in Bohr^-1 can have shape (3,) or (nkpts, 3).
+            None selects Gamma.
+        time_reversal_symmetry : bool or None
+            Enable or disable pairing explicitly. None uses the sampling
+            object's time_reversal flag and defaults to True for raw input.
+
+    Returns:
+        Iterable of (i, j)
+            Indices refer to the input order. Each distinct k/-k pair appears
+            once. A self-conjugate point gives (i, i), and a point without a
+            partner gives (i, None). With pairing disabled, every point gives
+            (i, None).
+    '''
+    kpts, _ = _normalize_kpts(cell, kpts)
+    if time_reversal_symmetry is None:
+        time_reversal_symmetry = kpts.time_reversal
+    if not time_reversal_symmetry:
+        return zip_longest(range(kpts.nkpts), ())
+
+    # The generator metadata gives the point ordering on a standard mesh.
+    if kpts.kmesh is not None and kpts.scaled_center is None:
+        assert kpts.with_gamma_point is not None
+        return conj_kpts(kpts.kmesh, kpts.with_gamma_point, return_pair=True)
+
+    # Check the actual coordinates to account for arbitrary mesh shifts.
+    points = kpts.kpts
+    bvkmesh = kpts_to_bvkmesh(cell, points, rcut=cell.rcut+10, bound_by_supmol=True)
+    kmesh, with_gamma_point = _get_kmesh(cell, points, bvkmesh)
+    if kmesh is not None:
+        return conj_kpts(kmesh, with_gamma_point, return_pair=True)
+    return group_by_conj_pairs(cell, points, return_kpts_pairs=False)
 
 def kk_adapted_iter(kmesh, with_gamma_point=True, return_pair_index=True):
     '''Group orbital k-point pairs by momentum transfer q = kj - ki.
