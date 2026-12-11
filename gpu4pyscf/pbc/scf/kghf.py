@@ -24,7 +24,8 @@ from pyscf.data import nist
 from pyscf.pbc.scf import kghf as kghf_cpu
 from pyscf.pbc.scf import addons, chkfile as chkfile_cpu, kuhf as kuhf_cpu
 from gpu4pyscf.lib import logger, utils
-from gpu4pyscf.lib.cupy_helper import tag_array
+from gpu4pyscf.lib.cupy_helper import eigh, tag_array
+from gpu4pyscf.lib.cusolver import eigh_std
 from gpu4pyscf.scf import hf as mol_hf
 from gpu4pyscf.scf import ghf as mol_ghf
 from gpu4pyscf.pbc.scf import khf, ghf
@@ -45,22 +46,27 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
     This is a k-point version of scf.hf.SCF.get_occ
     '''
     if mo_energy_kpts is None: mo_energy_kpts = mf.mo_energy
+    assert isinstance(mo_energy_kpts, cp.ndarray)
 
-    mo_energy_kpts = [cp.asarray(e) for e in mo_energy_kpts]
     nkpts = len(mo_energy_kpts)
-    nocc = mf.cell.nelectron * nkpts
+    nocc = mf.cell.tot_electrons(nkpts)
+    nmo = mo_energy_kpts.size
+    if nocc == 0:
+        return cp.zeros_like(mo_energy_kpts)
 
-    mo_energy = cp.sort(cp.hstack(mo_energy_kpts))
-    nmo = mo_energy.size
     if nocc > nmo:
         raise RuntimeError('Failed to assign occupancies. '
                            f'Nocc ({nocc}) > Nmo ({nmo})')
-    if nocc == 0:
-        return cp.stack([cp.zeros_like(e) for e in mo_energy_kpts])
+
+    mo_energy = cp.sort(cp.hstack(mo_energy_kpts))
     fermi = mo_energy[nocc-1]
-    mo_occ_kpts = []
-    for mo_e in mo_energy_kpts:
-        mo_occ_kpts.append((mo_e <= fermi).astype(cp.double))
+    mo_occ_kpts = (mo_energy_kpts <= fermi).astype(cp.float64)
+
+    if int(mo_occ_kpts.sum()) != nocc:
+        excess = int(mo_occ_kpts.sum()) - nocc
+        k, orb = cp.where(mo_energy_kpts == fermi)
+        mo_occ_kpts[k[-excess:], orb[-excess:]] = 0
+        logger.warn(mf, 'Degenerate Fermi level. Removed %d excess occupations.', excess)
 
     if nocc < nmo:
         homo, lumo = mo_energy[nocc-1:nocc+1].get()
@@ -72,6 +78,20 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
             else:
                 logger.info(mf, '  HOMO = %.12g  LUMO = %.12g  gap/eV = %.5f',
                             homo, lumo, gap)
+
+        if mf.kpts.time_reversal and homo+1e-5 > lumo:
+            idx = np.array([(k, k_conj) for k, k_conj in mf.iter_kpt_pairs()
+                            if k_conj is not None])
+            if not cp.array_equal(mo_occ_kpts[idx[:,0]], mo_occ_kpts[idx[:,1]]):
+                logger.warn(mf, 'Time-reversal symmetry in the k-sampling is broken. '
+                            'k/-k pairs have unequal occupations.')
+        if mf.time_reversal_symmetry and homo+1e-5 > lumo:
+            # Kramers pairs are degenerated, must be both occupied or unoccupied
+            for k, (energies, occ) in enumerate(zip(mo_energy_kpts, mo_occ_kpts)):
+                occupied = energies[occ > 0]
+                virtual = energies[occ == 0]
+                if occupied.size and virtual.size and virtual.min() - occupied.max() < 1e-5:
+                    logger.warn(mf, f'Degenerate HOMO and LUMO at k-point {k}')
     else:
         logger.info(mf, 'HOMO = %.12g (no LUMO)', mo_energy[nocc-1])
 
@@ -86,7 +106,7 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
         np.set_printoptions(threshold=1000)
 
     # GPU KSCF stores occupations as a dense CuPy array.
-    return cp.stack(mo_occ_kpts)
+    return mo_occ_kpts
 
 
 def _cast_mol_init_guess(fn):
@@ -105,13 +125,20 @@ def _cast_mol_init_guess(fn):
     return fn_init_guess
 
 
+def _time_reversal_rotation(c):
+    """Apply operator T = i sigma_y K to MO coefficents."""
+    nao = c.shape[0] // 2
+    a = c[:nao]
+    b = c[nao:]
+    return cp.vstack((b, -a)).conj()
+
+
 class KGHF(khf.KSCF):
 
-    with_soc = None
-    _keys = {'with_soc'}
-
-    # Complex spinors at -k are not simply the conjugates of spinors at k.
     time_reversal_symmetry = False
+    with_soc = None
+
+    _keys = {'with_soc'}
 
     def __init__(self, cell, kpts=None,
                  exxdiv=getattr(__config__, 'pbc_scf_SCF_exxdiv', 'ewald')):
@@ -219,9 +246,59 @@ class KGHF(khf.KSCF):
     def get_ovlp(self, cell=None, kpts=None):
         return ghf._block_diag(khf.KSCF.get_ovlp(self, cell, kpts))
 
-    def eig(self, h_kpts, s_kpts, overwrite=False, x=None,
-            time_reversal_symmetry=None):
-        return khf.KSCF.eig(self, h_kpts, s_kpts, overwrite, x, False)
+    def eig(self, h_kpts, s_kpts, overwrite=False, x=None, time_reversal_symmetry=None):
+        # If time_reversal_symmetry is disabled, handle every k-point separately
+        if time_reversal_symmetry is False:
+            return super().eig(h_kpts, s_kpts, overwrite, x, False)
+
+        # when mesh_symmetry is available, k/-k symmetry should always hold
+        mesh_symmetry = self.kpts.time_reversal
+        if mesh_symmetry:
+            return super().eig(h_kpts, s_kpts, overwrite, x, mesh_symmetry)
+
+        if time_reversal_symmetry is None:
+            time_reversal_symmetry = self.time_reversal_symmetry
+
+        # Neither physical TRS nor k-mesh TRS is available, handle every k-point separately
+        if not time_reversal_symmetry and not mesh_symmetry:
+            return super().eig(h_kpts, s_kpts, overwrite, x, False)
+
+        # The remaining case: physical_TRS=True, k-mesh_TRS=False
+        nkpts, nao = h_kpts.shape[:2]
+        eig_kpts = cp.empty((nkpts, nao))
+        mo_coeff_kpts = cp.empty((nkpts, nao, nao), dtype=h_kpts.dtype)
+
+        count = 0
+        if x is None:
+            for k, k_conj in self.iter_kpt_pairs(time_reversal_symmetry=True):
+                h_k = h_kpts[k]
+                s_k = s_kpts[k]
+                e, c = eigh(h_k, s_k, overwrite)
+                eig_kpts[k] = e
+                mo_coeff_kpts[k] = c
+                count += 1
+                if k_conj is not None and k != k_conj:
+                    eig_kpts[k_conj] = e
+                    mo_coeff_kpts[k_conj] = _time_reversal_rotation(c)
+                    count += 1
+        else:
+            for k, k_conj in self.iter_kpt_pairs(time_reversal_symmetry=True):
+                h_k = h_kpts[k]
+                xk = x[k]
+                e, c = eigh_std(xk.conj().T @ h_k @ xk)
+                nmo = len(e)
+                eig_kpts[k, :nmo] = e
+                mo_coeff_kpts[k, :, :nmo] = xk @ c
+                if nmo < nao:
+                    eig_kpts[k, nmo:] = abs(e.max()) * 2 + khf.PBC_LINDEP_MO_ENERGY_OFFSET
+                    mo_coeff_kpts[k, :, nmo:] = 0
+                count += 1
+                if k_conj is not None and k != k_conj:
+                    eig_kpts[k_conj] = eig_kpts[k]
+                    mo_coeff_kpts[k_conj] = _time_reversal_rotation(mo_coeff_kpts[k])
+                    count += 1
+        assert count == nkpts, 'mf.kpts and the input h matrices are inconsistent'
+        return eig_kpts, mo_coeff_kpts
 
     def get_j(self, cell=None, dm_kpts=None, hermi=0, kpts=None, kpts_band=None,
               omega=None):

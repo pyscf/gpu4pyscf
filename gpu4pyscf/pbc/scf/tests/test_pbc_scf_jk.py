@@ -1325,6 +1325,8 @@ def test_lr_jk_contracted_basis():
     assert abs(dat - ref).max() < 1e-8
 
 def test_get_ek_lr_off_gamma():
+    from gpu4pyscf.pbc.lib.kpts import KPointSampling
+
     cell = pyscf.M(
         atom='He .2 .3 .4; He 1.2 1.5 1.8',
         a=np.diag([5., 5.5, 6.]), unit='Bohr',
@@ -1338,12 +1340,15 @@ def test_get_ek_lr_off_gamma():
     opt.exclude_dd_block = False
     opt.build(kpts)
 
-    vk = opt._get_k_lr(dm, hermi=1, kpts=kpts, exxdiv='ewald',
-                      omega=omega, lr_factor=1., sr_factor=0.)
     with cell.with_range_coulomb(omega):
         ref = aft_cpu.AFTDF(cell, kpts).get_jk(
             dm, kpts=kpts, with_j=False, exxdiv='ewald')[1]
-    np.testing.assert_allclose(vk.get(), ref, atol=1e-8, rtol=0)
+    sampling = KPointSampling.from_kpts(cell, kpts)
+    for time_reversal in (True, False):
+        sampling.time_reversal = time_reversal
+        vk = opt._get_k_lr(dm, hermi=1, kpts=sampling, exxdiv='ewald',
+                          omega=omega, lr_factor=1., sr_factor=0.)
+        np.testing.assert_allclose(vk.get(), ref, atol=1e-8, rtol=0)
 
 def test_get_ejk_lr_derivatives_off_gamma():
     cell = pyscf.M(
@@ -1456,3 +1461,17 @@ def test_kscf_jk_stored_sampling_density_layout(factory):
     assert abs(vj - refj).max() < 1e-11
     assert abs(vk - refk).max() < 1e-11
     assert mf.get_veff(dm_kpts=dm).shape == dm.shape
+
+
+def test_k_sr_gamma_without_mesh_symmetry():
+    from gpu4pyscf.pbc.lib.kpts import KPointSampling
+    cell = pyscf.M(atom='He 0 0 0; He 1.2 .3 .1', a=np.eye(3)*5,
+                   basis='gth-szv', pseudo='gth-pade', verbose=0)
+    mesh = KPointSampling.from_mesh(cell, [1, 1, 1], time_reversal_symmetry=False)
+    opt = rsjk.PBCJKMatrixOpt(cell).build(kpts=mesh)
+    dm = cp.asarray([[[1., .5j], [-.5j, 1.]]])
+    vk = opt._get_k_sr(dm, hermi=1, kpts=mesh)
+    real = opt._get_k_sr(dm.real.copy(), hermi=1, kpts=mesh)
+    imag = opt._get_k_sr(dm.imag.copy(), hermi=0, kpts=mesh)
+    assert float(abs(imag).max()) > 1e-5
+    cp.testing.assert_allclose(vk, real + 1j*imag, atol=1e-10)

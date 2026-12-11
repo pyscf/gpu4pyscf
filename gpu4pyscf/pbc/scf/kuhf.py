@@ -34,7 +34,8 @@ from gpu4pyscf.pbc.scf.j_engine import PBCJMatrixOpt
 from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.lib.cupy_helper import (
     return_cupy_array, contract, tag_array, sandwich_dot, asarray)
-from gpu4pyscf.pbc.lib.kpts_helper import _as_kpts_array, _normalize_kpts
+from gpu4pyscf.pbc.lib.kpts_helper import (
+    _as_kpts_array, conjugate_kpt_indices, _normalize_kpts)
 
 
 def make_rdm1(mo_coeff_kpts, mo_occ_kpts, **kwargs):
@@ -131,18 +132,45 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
     assert isinstance(mo_energy_kpts, cp.ndarray)
 
     nocc_a, nocc_b = mf.nelec
+    if mf.time_reversal_symmetry and nocc_a != nocc_b:
+        raise ValueError('time_reversal_symmetry requires equal alpha and beta electron numbers')
+
     mo_energy_a = cp.sort(mo_energy_kpts[0].ravel())
     nmo = mo_energy_a.size
     if nocc_a > nmo or nocc_b > nmo:
         raise RuntimeError('Failed to assign mo_occ. '
                            f'Nocc ({nocc_a}, {nocc_b}) > Nmo ({nmo})')
-    fermi_a = mo_energy_a[nocc_a-1]
     mo_occ_kpts = cp.zeros_like(mo_energy_kpts)
-    mo_occ_kpts[0] = (mo_energy_kpts[0] <= fermi_a).astype(np.float64)
-    mo_energy_b = cp.sort(mo_energy_kpts[1].ravel())
-    if nocc_b > 0:
-        fermi_b = mo_energy_b[nocc_b-1]
-        mo_occ_kpts[1] = (mo_energy_kpts[1] <= fermi_b).astype(np.float64)
+    fermi_a = fermi_b = 0
+    if nocc_a > 0:
+        fermi_a = mo_energy_a[nocc_a-1]
+        mo_occ_kpts[0] = (mo_energy_kpts[0] <= fermi_a).astype(np.float64)
+
+    if mf.time_reversal_symmetry:
+        mo_energy_b = mo_energy_a
+        fermi_b = fermi_a
+    else:
+        mo_energy_b = cp.sort(mo_energy_kpts[1].ravel())
+        if nocc_b > 0:
+            fermi_b = mo_energy_b[nocc_b-1]
+            mo_occ_kpts[1] = (mo_energy_kpts[1] <= fermi_b).astype(np.float64)
+
+    if nocc_a == 0 and nocc_b == 0:
+        return mo_occ_kpts
+
+    if int(mo_occ_kpts[0].sum()) != nocc_a:
+        excess = int(mo_occ_kpts[0].sum()) - nocc_a
+        k, orb = cp.where(mo_energy_kpts[0] == fermi_a)
+        mo_occ_kpts[0][k[-excess:], orb[-excess:]] = 0
+        logger.warn(mf, 'Degenerate Fermi level for spin alpha. Removed %d excess occupations.', excess)
+    if mf.time_reversal_symmetry:
+        partners = conjugate_kpt_indices(mf.cell, mf.kpts)
+        mo_occ_kpts[1] = mo_occ_kpts[0, partners]
+    elif int(mo_occ_kpts[1].sum()) != nocc_b:
+        excess = int(mo_occ_kpts[1].sum()) - nocc_b
+        k, orb = cp.where(mo_energy_kpts[1] == fermi_b)
+        mo_occ_kpts[1][k[-excess:], orb[-excess:]] = 0
+        logger.warn(mf, 'Degenerate Fermi level for spin beta. Removed %d excess occupations.', excess)
 
     if nocc_a < nmo and nocc_b < nmo:
         homo = homo_a = fermi_a
@@ -172,7 +200,7 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
                 logger.info(mf, '  HOMO = %.12g  LUMO = %.12g  gap/eV = %.5f',
                             homo, lumo, gap)
 
-        if (mf.time_reversal_symmetry and
+        if (mf.kpts.time_reversal and
             (lumo_a is not None and homo_a+1e-5 > lumo_a) and
             (homo_b is not None and homo_b+1e-5 > lumo_b)):
             idx = np.array([(k, k_conj) for k, k_conj in mf.iter_kpt_pairs()
@@ -247,6 +275,7 @@ def _cast_mol_init_guess(fn):
 class KUHF(khf.KSCF):
     '''UHF class with k-point sampling.
     '''
+    time_reversal_symmetry = False
     conv_tol_grad = kuhf_cpu.KUHF.conv_tol_grad
     init_guess_breaksym = kuhf_cpu.KUHF.init_guess_breaksym
 
@@ -343,8 +372,21 @@ class KUHF(khf.KSCF):
             grad(mo_coeff_kpts[1], mo_occ_kpts[1], fock[1])])
 
     def eig(self, h_kpts, s_kpts, overwrite=False, x=None, time_reversal_symmetry=None):
-        e_a, c_a = khf.KSCF.eig(self, h_kpts[0], s_kpts, False, x, time_reversal_symmetry)
-        e_b, c_b = khf.KSCF.eig(self, h_kpts[1], s_kpts, overwrite, x, time_reversal_symmetry)
+        if time_reversal_symmetry is False:
+            e_a, c_a = khf.KSCF.eig(self, h_kpts[0], s_kpts, False, x, False)
+            e_b, c_b = khf.KSCF.eig(self, h_kpts[1], s_kpts, overwrite, x, False)
+            return cp.asarray((e_a,e_b)), cp.asarray((c_a,c_b))
+
+        mesh_symmetry = self.kpts.time_reversal
+        if time_reversal_symmetry is None:
+            time_reversal_symmetry = self.time_reversal_symmetry
+        e_a, c_a = khf.KSCF.eig(self, h_kpts[0], s_kpts, False, x, mesh_symmetry)
+        if time_reversal_symmetry:
+            # c_b = i sigma_y K on c_a, also conjugates the Bloch phase exp(ikr)
+            partners = conjugate_kpt_indices(self.cell, self.kpts)
+            e_b, c_b = e_a[partners], -c_a[partners].conj()
+        else:
+            e_b, c_b = khf.KSCF.eig(self, h_kpts[1], s_kpts, overwrite, x, mesh_symmetry)
         return cp.asarray((e_a,e_b)), cp.asarray((c_a,c_b))
 
     def make_rdm1(self, mo_coeff_kpts=None, mo_occ_kpts=None, **kwargs):

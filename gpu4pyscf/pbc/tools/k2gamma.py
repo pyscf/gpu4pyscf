@@ -15,7 +15,7 @@
 import numpy as np
 import cupy as cp
 from pyscf.pbc.tools.k2gamma import translation_map
-from gpu4pyscf.pbc.lib.kpts_helper import fft_matrix, conj_kpts
+from gpu4pyscf.pbc.lib.kpts_helper import fft_matrix, conjugate_kmesh_indices
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh as kpts_to_kmesh
 from gpu4pyscf.lib.cupy_helper import asarray
 
@@ -65,7 +65,7 @@ def gamma2k_phase(kmesh, with_gamma_point=True):
     Nk = np.prod(kmesh)
     k_phase = np.eye(Nk, dtype=np.complex128)
     r2x2 = np.array([[1., 1j], [1., -1j]]) * .5**.5
-    pairs = conj_kpts(kmesh, with_gamma_point, return_pair=True)
+    pairs = conjugate_kmesh_indices(kmesh, with_gamma_point, return_pair=True)
     for idx in pairs:
         if idx[0] != idx[1]:
             k_phase[idx[:,None],idx] = r2x2

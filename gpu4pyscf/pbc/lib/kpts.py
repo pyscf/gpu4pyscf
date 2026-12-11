@@ -43,6 +43,9 @@ class KPointSampling:
             Cartesian k-points in Bohr^-1, in input order.
         kpts_scaled : numpy.ndarray, shape (nkpts, 3)
             Fractional reciprocal coordinates.
+        time_reversal : bool
+            Enable complex conjugation symmetry between k and -k.
+            Defaults to True.
         weights : numpy.ndarray, shape (nkpts,)
             Equal integration weights, normalized to sum to one.
         kmesh : numpy.ndarray, shape (3,), or None
@@ -57,6 +60,7 @@ class KPointSampling:
             Also None when the generation parameters are unknown.
     '''
 
+    time_reversal = True
     kmesh = None
     wrap_around = None
     with_gamma_point = None
@@ -69,19 +73,20 @@ class KPointSampling:
     @classmethod
     def from_mesh(cls, cell, kmesh, wrap_around=WRAP_AROUND,
                   with_gamma_point=WITH_GAMMA, scaled_center=None,
-                  space_group_symmetry=False, time_reversal_symmetry=False):
+                  space_group_symmetry=False, time_reversal_symmetry=True):
         '''Generate a full MP mesh and retain its generation parameters.
 
         Options follow pyscf.pbc.gto.cell.make_kpts. The returned object's
         kmesh stores the sampling dimensions, including for shifted meshes.
-        Symmetry reduction is unsupported.
+        time_reversal_symmetry sets the time_reversal attribute on the full mesh.
         '''
-        if space_group_symmetry or time_reversal_symmetry:
+        if space_group_symmetry:
             raise NotImplementedError('K-point symmetry reduction is not supported')
         # Call the make_kpts function from pyscf module. cell may be an instance
         # of GPU Cell, which overrides make_kpts method.
         kpts = make_kpts(cell, kmesh, wrap_around, with_gamma_point, scaled_center)
         self = cls(cell.lattice_vectors(), cell.get_scaled_kpts(kpts))
+        self.time_reversal = time_reversal_symmetry
         self.kmesh = np.asarray(kmesh)
         self.wrap_around = wrap_around
         self.with_gamma_point = with_gamma_point
@@ -164,7 +169,7 @@ class KPointSampling:
     def dumps(self):
         state = {key: getattr(self, key) for key in (
             'lattice_vectors', 'kpts_scaled', 'kmesh', 'wrap_around',
-            'with_gamma_point', 'scaled_center')}
+            'with_gamma_point', 'scaled_center', 'time_reversal')}
         for key, value in state.items():
             if isinstance(value, np.ndarray):
                 state[key] = value.tolist()
@@ -181,6 +186,8 @@ class KPointSampling:
             setattr(self, key, value)
         self.wrap_around = state['wrap_around']
         self.with_gamma_point = state['with_gamma_point']
+        self.time_reversal = state.get(
+            'time_reversal', state.get('time_reversal_symmetry', cls.time_reversal))
         return self
 
     def to_cpu(self):
