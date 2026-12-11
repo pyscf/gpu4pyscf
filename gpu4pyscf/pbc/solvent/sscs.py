@@ -18,9 +18,9 @@ solvation free energy for charge-neutral, salt-free periodic systems.
 All numerical arrays use CuPy; a CUDA device is required.
 
 Current physical scope: GTH smooth ionic charge minus valence electron
-density on a converged uniform grid. These array-level routines do not
-construct that source or attach to SCF. All-electron sources, electrolytes,
-and counter charges are outside the current scope.
+density on a converged uniform grid. SSCS supplies the density-matrix/grid
+bridge; the method-independent SCF wrapper lives in _attach_solvent.py.
+All-electron sources, electrolytes and counter charges are not supported.
 
 References:
     G. Fisicaro et al., J. Chem. Theory Comput. 2017, 13, 3829-3845.
@@ -29,14 +29,15 @@ References:
 
 import cupy as cp
 from cupyx.scipy.special import erfc
+from pyscf import lib
 from pyscf.data import radii
 from pyscf.gto import mole
 from gpu4pyscf.pbc.solvent import lpb_helper
 
 DEFAULT_EPS_BULK = 78.3     # epsilon of bulk water
-DEFAULT_ALPHA = 1.12        # 
-DEFAULT_DELTA = 0.5         # 
-CUTOFF_SIGMA = 6.0          #
+DEFAULT_ALPHA = 1.12        # prefactor for radii
+DEFAULT_DELTA = 0.5         # soft-sphere width
+CUTOFF_SIGMA = 6.0          # cutoff radius
 
 
 def _resolve_uff_radii(natm, atom_symbols=None, atomic_numbers=None,
@@ -202,3 +203,169 @@ def evaluate_sscs(rho, cavity, gv1, cell_vol, eps_bulk=DEFAULT_EPS_BULK,
         'volume': volume,
     })
     return e_solv, v_solv, phi, out_info
+
+
+def _check_cell(cell):
+    if cell.dimension != 3 or cell.charge != 0 or cell.spin != 0:
+        raise NotImplementedError('SSCS requires a neutral, spin-zero 3D cell.')
+    if cell._ecp:
+        raise NotImplementedError('SSCS supports GTH pseudopotentials, not ECPs.')
+    for ia in range(cell.natm):
+        if cell.atom_charge(ia) == 0:
+            continue
+        pp = cell._pseudo.get(cell.atom_symbol(ia))
+        if pp is None or len(pp) < 5 or pp[1] <= 0:
+            raise NotImplementedError('SSCS requires GTH on every non-ghost atom.')
+    if abs(sum(cell.atom_charges()) - cell.nelectron) > 1e-8:
+        raise ValueError('SSCS requires the neutral valence electron count.')
+
+
+def build_gth_charge(cell, mesh):
+    """
+    Positive GTH long-range ionic charge on an odd periodic FFT mesh.
+
+    The Fourier coefficient is Z exp(-rloc^2 G^2/2) exp(-i G.R).
+    Short-range local and nonlocal pseudopotentials remain in hcore.
+    Odd meshes avoid ambiguous Nyquist phases for off-grid atom positions.
+    """
+    _check_cell(cell)
+    mesh = tuple(int(n) for n in mesh)
+    gv = lpb_helper.get_rfft_gvectors(cell.lattice_vectors(), mesh)
+    g2 = cp.sum(gv * gv, axis=-1)
+    rho_hat = cp.zeros(g2.shape, dtype=cp.complex128)
+    coords = cp.asarray(cell.atom_coords())
+    for ia in range(cell.natm):
+        z = cell.atom_charge(ia)
+        if z == 0:
+            continue
+        rloc = cell._pseudo[cell.atom_symbol(ia)][1]
+        rho_hat += z * cp.exp(-0.5 * rloc**2 * g2 - 1j * (gv @ coords[ia]))
+    ngrids = mesh[0] * mesh[1] * mesh[2]
+    return cp.fft.irfftn(rho_hat, s=mesh, axes=(0, 1, 2)) * (ngrids / cell.vol)
+
+
+class SSCS(lib.StreamObject):
+    """
+    Neutral, salt-free GTH SSCS on a separate uniform solvent grid.
+
+    Set mesh (odd in every direction) and converge the grid explicitly.
+    None uses cell.mesh rounded up to odd sizes. No density rescaling or
+    compensating charge is applied. Energies are per primitive cell in Ha.
+    Parameters may be changed between kernel calls; geometric caches are
+    rebuilt when the cell, mesh, alpha or delta changes.
+    """
+    method = 'SSCS'
+    _keys = {'cell', 'mesh', 'eps', 'alpha', 'delta', 'gamma_eff', 'pressure',
+             'tol', 'max_iter', 'preconditioner', 'charge_tol', 'e', 'v', 'info'}
+
+    def __init__(self, cell):
+        self.cell = cell
+        self.stdout = cell.stdout
+        self.verbose = cell.verbose
+        self.mesh = None
+        self.eps = DEFAULT_EPS_BULK
+        self.alpha = DEFAULT_ALPHA
+        self.delta = DEFAULT_DELTA
+        self.gamma_eff = 0.0
+        self.pressure = 0.0
+        self.tol = 1e-11
+        self.max_iter = 200
+        self.preconditioner = 'flux_inv'
+        self.charge_tol = 1e-6
+        self.reset()
+
+    @property
+    def mesh(self):
+        return self._mesh
+
+    @mesh.setter
+    def mesh(self, value):
+        # Immutable configuration is safe to share in shallow SCF copies.
+        self._mesh = None if value is None else tuple(value)
+
+    def reset(self, cell=None):
+        if cell is not None:
+            self.cell = cell
+        self._cache_key = None
+        self._grids = self._gv = self._rho_ion = self._cavity = None
+        self._phi = None
+        self.e = self.v = self.info = None
+        return self
+
+    def build(self):
+        from gpu4pyscf.pbc.dft.gen_grid import UniformGrids
+        cell = self.cell
+        _check_cell(cell)
+        if self.method != 'SSCS':
+            raise NotImplementedError('This solvent object implements SSCS only.')
+        mesh = (tuple(int(n) + (int(n) % 2 == 0) for n in cell.mesh)
+                if self.mesh is None else tuple(self.mesh))
+        if len(mesh) != 3 or any(int(n) != n or n < 3 or n % 2 == 0 for n in mesh):
+            raise ValueError('The SSCS bridge requires three odd mesh sizes >= 3.')
+        mesh = tuple(int(n) for n in mesh)
+        key = (mesh, cell.lattice_vectors().tobytes(), cell.atom_coords().tobytes(),
+               repr(cell._pseudo), tuple(cell.atom_charges()), self.alpha, self.delta)
+        if key != self._cache_key:
+            self.reset()
+            self._gv = lpb_helper.get_rfft_gvectors(cell.lattice_vectors(), mesh)
+            self._rho_ion = build_gth_charge(cell, mesh)
+            self._cavity = build_soft_sphere_cavity(
+                cell.lattice_vectors(), cell.atom_coords(),
+                atom_symbols=[cell.atom_symbol(i) for i in range(cell.natm)],
+                mesh=mesh, alpha=self.alpha, delta=self.delta)
+            self._grids = UniformGrids(cell)
+            self._grids.mesh = mesh
+            self._cache_key = key
+        return self
+
+    def kernel(self, dm, kpts):
+        """Return (e_solv, v_solv_AO), using equal k-point weights.
+
+        dm has shape (nao,nao) or (nk,nao,nao); kpts uses the host SCF
+        convention. AO density and potential use the same unsorted grid,
+        so delta E = sum_k Tr(V_solv[k] delta D[k]) / nk.
+        """
+        from gpu4pyscf.pbc.dft.numint import KNumInt
+        self.build()
+        cell = self.cell
+        dm = cp.asarray(dm)
+        single = dm.ndim == 2
+        kpts = kpts.reshape(-1, 3)
+        dms = dm[None] if single else dm
+        if dms.shape != (len(kpts), cell.nao, cell.nao):
+            raise ValueError('Expected restricted density matrices matching kpts.')
+        ni = KNumInt()
+        density = cp.empty(self._rho_ion.size)
+        p1 = 0
+        for ao, weight, coords in ni.block_loop(
+                cell, self._grids, kpts=kpts, sort_grids=False):
+            p0, p1 = p1, p1 + len(weight)
+            density[p0:p1] = ni.eval_rho(cell, ao, dms, xctype='LDA', hermi=1)
+        rho = self._rho_ion - density.reshape(self._rho_ion.shape)
+        q_net = float(rho.sum()) * cell.vol / rho.size
+        if abs(q_net) > self.charge_tol:
+            raise ValueError(f'SSCS grid is not neutral (Q={q_net:.3e}); check '
+                             'DM electron count and refine with_solvent.mesh. '
+                             'No compensating charge is added.')
+        e, potential, phi, info = evaluate_sscs(
+            rho, self._cavity, self._gv, cell.vol, eps_bulk=self.eps,
+            gamma_eff=self.gamma_eff, pressure=self.pressure, phi0=self._phi,
+            tol=self.tol, max_iter=self.max_iter,
+            preconditioner=self.preconditioner, charge_tol=self.charge_tol)
+        potential = potential.ravel()
+        v = cp.zeros(dms.shape, dtype=cp.complex128)
+        p1 = 0
+        for ao_kpts, weight, coords in ni.block_loop(
+                cell, self._grids, kpts=kpts, sort_grids=False):
+            p0, p1 = p1, p1 + len(weight)
+            wv = weight * potential[p0:p1]
+            for k, ao in enumerate(ao_kpts):
+                v[k] += ao.conj().T @ (wv[:, None] * ao)
+        v = (v + v.conj().transpose(0, 2, 1)) * 0.5
+        # A real DM does not imply a real AO potential at general Bloch k.
+        if not bool(cp.any(cp.asarray(kpts) != 0)):
+            v = v.real
+        self.e, self.v = e, (v[0] if single else v)
+        self._phi = phi
+        self.info = dict(info, q_net=q_net)
+        return self.e, self.v

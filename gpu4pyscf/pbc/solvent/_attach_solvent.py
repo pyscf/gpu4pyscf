@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Method-independent periodic solvent SCF attachment (RKS/KRKS only)."""
+"""
+Method-independent periodic solvent SCF attachment (RKS/KRKS only).
+"""
 
 import copy
 from pyscf import lib
