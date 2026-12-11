@@ -297,7 +297,7 @@ class KnowValues(unittest.TestCase):
             atom='H 0 0 0; H 0 0 1.4', unit='B', a=np.eye(3)*6,
             basis='sto-3g', precision=1e-7, mesh=[19]*3, verbose=0)
         mf = scf.KRHF(test_cell, test_cell.make_kpts([3,1,1])).density_fit()
-        mf.time_reversal_symmetry = False
+        mf.kpts.time_reversal = False
         mf.exxdiv = None
         hcore = mf.get_hcore()
         energy, mo = mf.eig(hcore, mf.get_ovlp())

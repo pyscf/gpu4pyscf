@@ -34,7 +34,8 @@ from gpu4pyscf.pbc.scf.j_engine import PBCJMatrixOpt
 from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.lib.cupy_helper import (
     return_cupy_array, contract, tag_array, sandwich_dot, asarray)
-from gpu4pyscf.pbc.lib.kpts_helper import _as_kpts_array, _normalize_kpts
+from gpu4pyscf.pbc.lib.kpts_helper import (
+    _as_kpts_array, conjugate_kpt_indices, _normalize_kpts)
 
 
 def make_rdm1(mo_coeff_kpts, mo_occ_kpts, **kwargs):
@@ -148,7 +149,6 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
     if mf.time_reversal_symmetry:
         mo_energy_b = mo_energy_a
         fermi_b = fermi_a
-        mo_occ_kpts[1] = mo_occ_kpts[0]
     else:
         mo_energy_b = cp.sort(mo_energy_kpts[1].ravel())
         if nocc_b > 0:
@@ -163,7 +163,10 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
         k, orb = cp.where(mo_energy_kpts[0] == fermi_a)
         mo_occ_kpts[0][k[-excess:], orb[-excess:]] = 0
         logger.warn(mf, 'Degenerate Fermi level for spin alpha. Removed %d excess occupations.', excess)
-    if int(mo_occ_kpts[1].sum()) != nocc_b:
+    if mf.time_reversal_symmetry:
+        partners = conjugate_kpt_indices(mf.cell, mf.kpts)
+        mo_occ_kpts[1] = mo_occ_kpts[0, partners]
+    elif int(mo_occ_kpts[1].sum()) != nocc_b:
         excess = int(mo_occ_kpts[1].sum()) - nocc_b
         k, orb = cp.where(mo_energy_kpts[1] == fermi_b)
         mo_occ_kpts[1][k[-excess:], orb[-excess:]] = 0
@@ -379,8 +382,9 @@ class KUHF(khf.KSCF):
             time_reversal_symmetry = self.time_reversal_symmetry
         e_a, c_a = khf.KSCF.eig(self, h_kpts[0], s_kpts, False, x, mesh_symmetry)
         if time_reversal_symmetry:
-            # c_b = i sigma_y K on c_a
-            e_b, c_b = e_a, -c_a.conj()
+            # c_b = i sigma_y K on c_a, also conjugates the Bloch phase exp(ikr)
+            partners = conjugate_kpt_indices(self.cell, self.kpts)
+            e_b, c_b = e_a[partners], -c_a[partners].conj()
         else:
             e_b, c_b = khf.KSCF.eig(self, h_kpts[1], s_kpts, overwrite, x, mesh_symmetry)
         return cp.asarray((e_a,e_b)), cp.asarray((c_a,c_b))

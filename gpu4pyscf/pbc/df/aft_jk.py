@@ -37,7 +37,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.gto.mole import SortedCell
 from gpu4pyscf.scf.jk import SHM_SIZE, _check_rsh_factors
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, kk_adapted_iter, conj_kpts, _normalize_kpts, _get_kmesh,
+    kpts_to_bvkmesh, kk_adapted_iter, conjugate_kmesh_indices, _normalize_kpts, _get_kmesh,
     _as_kpts_array)
 from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
@@ -158,7 +158,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None, *
     kk_iters = ((qpts[q], ki_idx, kj_idx, q == q_conj)
                  for q, q_conj, ki_idx, kj_idx in
                  kk_adapted_iter(kmesh, with_gamma_point))
-    t_rev_pairs = conj_kpts(kmesh, with_gamma_point, return_pair=True)
+    t_rev_pairs = conjugate_kmesh_indices(kmesh, with_gamma_point, return_pair=True)
     log.debug1('Num time-reversal pairs %d', len(t_rev_pairs))
 
     if mesh_trs:

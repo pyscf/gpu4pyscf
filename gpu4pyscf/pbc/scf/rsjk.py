@@ -45,7 +45,7 @@ from gpu4pyscf.pbc.df import aft, aft_jk
 from gpu4pyscf.pbc.df.df_jk import _factorize_dm
 from gpu4pyscf.pbc.tools.k2gamma import double_translation_indices
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, kk_adapted_iter, conj_images_in_bvk_cell, conj_kpts,
+    kpts_to_bvkmesh, kk_adapted_iter, conj_images_in_bvk_cell, conjugate_kmesh_indices,
     _normalize_kpts, _get_kmesh, _as_kpts_array)
 from gpu4pyscf.pbc.tools.pbc import get_coulG, mesh_to_ke, madelung
 from gpu4pyscf.grad.rhf import _ejk_quartets_scheme
@@ -497,7 +497,7 @@ class PBCJKMatrixOpt:
         kpt_iters = ((qpts[q], ki_idx, kj_idx, q == q_conj)
                      for q, q_conj, ki_idx, kj_idx in
                      kk_adapted_iter(kmesh, with_gamma_point))
-        t_rev_pairs = conj_kpts(kmesh, with_gamma_point, return_pair=True)
+        t_rev_pairs = conjugate_kmesh_indices(kmesh, with_gamma_point, return_pair=True)
         log.debug1('Num time-reversal pairs %d', len(t_rev_pairs))
 
         if time_reversal_symmetry:

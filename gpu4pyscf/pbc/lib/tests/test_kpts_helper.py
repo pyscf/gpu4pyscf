@@ -208,17 +208,28 @@ def test_fft_matrix_off_gamma():
     np.testing.assert_allclose(dat.conj().T.dot(dat), 12*np.eye(6),
                                atol=1e-14, rtol=0)
 
-def test_conj_kpts():
+def test_conjugate_kmesh_indices():
     kmesh = [2, 3, 1]
-    mapping = kpts_helper.conj_kpts(kmesh, with_gamma_point=True)
+    mapping = kpts_helper.conjugate_kmesh_indices(kmesh, with_gamma_point=True)
     np.testing.assert_array_equal(mapping, [0, 2, 1, 3, 5, 4])
-    pairs = kpts_helper.conj_kpts(kmesh, with_gamma_point=True, return_pair=True)
+    pairs = kpts_helper.conjugate_kmesh_indices(kmesh, with_gamma_point=True, return_pair=True)
     np.testing.assert_array_equal(pairs, [[0, 0], [1, 2], [3, 3], [4, 5]])
 
-    mapping = kpts_helper.conj_kpts(kmesh, with_gamma_point=False)
+    mapping = kpts_helper.conjugate_kmesh_indices(kmesh, with_gamma_point=False)
     np.testing.assert_array_equal(mapping, [5, 4, 3, 2, 1, 0])
-    pairs = kpts_helper.conj_kpts(kmesh, with_gamma_point=False, return_pair=True)
+    pairs = kpts_helper.conjugate_kmesh_indices(kmesh, with_gamma_point=False, return_pair=True)
     np.testing.assert_array_equal(pairs, [[0, 5], [1, 4], [2, 3]])
+
+def test_conjugate_kpt_indices():
+    cell = pyscf.M(atom='He', basis=[[0, [1, 1]]], a=np.eye(3)*5)
+    sampling = KPointSampling.from_mesh(cell, [2, 3, 1])
+    sampling.time_reversal = False
+    indices = kpts_helper.conjugate_kpt_indices(cell, sampling)
+    np.testing.assert_array_equal(indices, [0, 2, 1, 3, 5, 4])
+
+    reordered = sampling.kpts[[0, 2, 4, 1, 3, 5]]
+    indices = kpts_helper.conjugate_kpt_indices(cell, reordered)
+    np.testing.assert_array_equal(indices, [0, 3, 5, 1, 4, 2])
 
 def test_get_kmesh():
     cell = pyscf.M(atom='He', basis=[[0, [1, 1]]], a=np.eye(3)*5)
