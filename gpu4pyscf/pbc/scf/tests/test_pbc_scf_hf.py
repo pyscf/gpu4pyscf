@@ -121,6 +121,22 @@ class KnownValues(unittest.TestCase):
         e_ref = kmf_cpu.get_bands(kpts_bands)[0]
         self.assertAlmostEqual(abs(e.get()-e_ref).max(), 0, delta=1e-5)
 
+    def test_frontier_pair_occupations(self):
+        # Five orbitals per spin lie below the tied frontier at k and -k.
+        kpts = self.cell.make_kpts([3, 1, 1])
+        energies = cp.asarray([[0., 1., 2., 9.], [0., 3., 4., 9.], [0., 3., 4., 9.]])
+        mf = dft.KUKS(self.cell, kpts)
+        e = cp.stack((energies, energies))
+        mf.time_reversal_symmetry = False
+        occ = mf.get_occ(e)
+        assert float(occ.sum()) == 12
+        cp.testing.assert_array_equal(occ[:,1,1], 1.)
+        cp.testing.assert_array_equal(occ[:,2,1], 0.)
+        mf.kpts.time_reversal = False
+        occ = mf.get_occ(e)
+        assert float(occ.sum()) == 12
+        assert not cp.array_equal(occ[:,1,1], occ[:,2,1])
+
     def test_eig_self_conjugate_kpts(self):
         cell = self.cell
         kpts = cell.make_kpts(

@@ -47,6 +47,8 @@ def make_kpoint_pair(cell, backend):
     center = [.25, 0, 0] if backend == 'fft' else [0, 0, 0]
     kpts = cell.make_kpts([2, 1, 1], scaled_center=center, wrap_around=True)
     gpu = kghf.KGHF(cell, kpts, exxdiv=None)
+    # The complex spin rotation and Zeeman field break both symmetries.
+    gpu.kpts.time_reversal = gpu.time_reversal_symmetry = False
     cpu = scf.KGHF(cell, kpts, exxdiv=None)
     if backend == 'gdf':
         gpu = gpu.density_fit(auxbasis='weigend')
@@ -529,3 +531,34 @@ def test_ghf_stored_nonzero_single_point(cell):
     assert result.shape == (2*cell.nao, 2*cell.nao)
     assert result.dtype == np.complex128
     assert abs(result - mf.get_hcore(kpt=kpt)).max() < 1e-14
+
+
+@pytest.mark.parametrize('mesh_symmetry,scf_symmetry',
+                         [(True, True), (True, False), (False, True), (False, False)])
+def test_spinor_time_reversal(cell, mesh_symmetry, scf_symmetry):
+    mf = kghf.KGHF(cell, cell.make_kpts([3, 1, 1]))
+    mf.kpts.time_reversal, mf.time_reversal_symmetry = mesh_symmetry, scf_symmetry
+    rng = np.random.default_rng(9)
+    h = rng.random((3, 4, 4)) + 1j*rng.random((3, 4, 4))
+    h += h.conj().transpose(0, 2, 1).copy()
+    u = np.kron([[0., 1.], [-1., 0.]], np.eye(2))
+    if mesh_symmetry:
+        h[0] = h[0].real
+        h[2] = h[1].conj()
+    elif scf_symmetry:
+        h[0] = (h[0] + u @ h[0].conj() @ u.T) * .5
+        h[2] = u @ h[1].conj() @ u.T
+    h = cp.asarray(h)
+    s = cp.tile(cp.eye(4, dtype=h.dtype), (3, 1, 1))
+    for x in (None, mf.check_linear_dependency(s)):
+        e, c = mf.eig(h, s, x=x)
+        cp.testing.assert_allclose(h @ c, c * e[:,None,:], atol=1e-12)
+        if mesh_symmetry:
+            cp.testing.assert_allclose(c[2], c[1].conj())
+        elif scf_symmetry:
+            cp.testing.assert_allclose(c[2], cp.asarray(u) @ c[1].conj())
+            cp.testing.assert_array_equal(e[0,::2], e[0,1::2])
+        occ = mf.get_occ(e)
+        assert float(occ.sum()) == cell.nelectron * 3
+        if mesh_symmetry or scf_symmetry:
+            cp.testing.assert_array_equal(occ[1], occ[2])

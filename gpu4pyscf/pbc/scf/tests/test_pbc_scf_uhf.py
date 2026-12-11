@@ -362,6 +362,22 @@ class UnrestrictedSCFProperties(unittest.TestCase):
                 self.assertTrue(ref.converged and mf.converged)
                 self.assertAlmostEqual(mf.e_tot, ref.e_tot, delta=1e-7)
 
+    def test_collinear_spin_time_reversal(self):
+        mf = pscf.KUHF(cell, cell.make_kpts([3, 1, 1]))
+        mf.kpts.time_reversal = False
+        mf.time_reversal_symmetry = True
+        h = cp.asarray([[[k, 1j], [-1j, k+5.]] for k in (0., 1., 2.)])
+        fock = cp.stack((h, h.conj()))
+        s = cp.tile(cp.eye(2, dtype=h.dtype), (3, 1, 1))
+        e, c = mf.eig(fock, s)
+        cp.testing.assert_array_equal(e[1], e[0])
+        cp.testing.assert_array_equal(c[1], -c[0].conj())
+        with self.assertRaisesRegex(ValueError, 'equal alpha and beta'):
+            mf.get_occ(e)
+        mf.nelec = (2, 2)
+        occ = mf.get_occ(e)
+        cp.testing.assert_array_equal(occ[1], occ[0])
+
 
 if __name__ == '__main__':
     print("Tests for PBC UHF and PBC KUHF")
