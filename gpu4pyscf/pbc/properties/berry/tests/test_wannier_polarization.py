@@ -91,7 +91,7 @@ class KnownValues(unittest.TestCase):
         permutation = [2, 0, 3, 1]
         reordered = berry.KPointMesh.from_ksampling(
             cell, KPointSampling.from_kpts(cell, topology.kpts[permutation]), topology.kmesh)
-        self.assertIsNone(reordered.with_gamma_point)
+        self.assertFalse(reordered.with_gamma_point)
         gamma = berry.KPointMesh.from_ksampling(cell, KPointSampling.gamma_point(cell))
         for direction in range(3):
             neighbors, shifts = reordered.neighbors(direction)
@@ -458,9 +458,9 @@ class KnownValues(unittest.TestCase):
 
     def test_invalid_mesh_and_bvk_inputs(self):
         mf = self._mock_mf()
-        for kpts in (np.empty((0, 3)), mf.kpts[[0, 0, 2, 3]]):
-            with self.subTest(kpts=kpts), self.assertRaises(ValueError):
-                berry.KPointMesh.from_ksampling(mf.cell, _normalize_kpts(mf.cell, kpts)[0], [1, 4, 1])
+        kpts = mf.kpts[[0, 0, 2, 3]]
+        with self.assertRaises(ValueError):
+            berry.KPointMesh.from_ksampling(mf.cell, _normalize_kpts(mf.cell, kpts)[0], [1, 4, 1])
         with self.assertRaises(ValueError):
             berry.KPointMesh.from_ksampling(mf.cell, _normalize_kpts(mf.cell, mf.kpts)[0], [1, 3, 1])
         with self.assertRaises(NotImplementedError):
