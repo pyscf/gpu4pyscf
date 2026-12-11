@@ -227,8 +227,10 @@ while (1) {
                                 double rr_ij = xjLxi * xjLxi + yjLyi * yjLyi + zjLzi * zjLzi;
                                 double theta_ij = ai * aj_aij;
                                 double Kab = theta_ij * rr_ij;
-                                double cicj = PI_FAC * env[ci+ip] * env[cj+jp];
-                                fac_ij = exp(-Kab) * cicj;
+                                if (omega >= 0 || Kab <= SR_RYS_KAB_CUTOFF) {
+                                    double cicj = PI_FAC * env[ci+ip] * env[cj+jp];
+                                    fac_ij = exp(-Kab) * cicj;
+                                }
                             }
                             double xij = xjLxi * aj_aij + xi;
                             double yij = yjLyi * aj_aij + yi;
@@ -260,8 +262,22 @@ while (1) {
                             if (omega < 0) {
                                 int r_used = 0;
                                 if (task_id < num_sub_tasks) {
-                                    r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
-                                                               rw, nst_per_block, gout_id, gout_stride);
+                                    if (gx[g_size * nst_per_block] != 0.0) {
+                                        double Kab_loc = 0.0;
+                                        if (sr_desc.allow_fallback || gout_id < nroots) {
+                                            double xjL = rjri[0*nst_per_block];
+                                            double yjL = rjri[1*nst_per_block];
+                                            double zjL = rjri[2*nst_per_block];
+                                            Kab_loc = (ai * aj_aij) * (xjL*xjL + yjL*yjL + zjL*zjL);
+                                        }
+                                        r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
+                                                                   rw, nst_per_block, gout_id, gout_stride, 1.0, Kab_loc);
+                                    } else {
+                                        for (int r = gout_id; r < nroots; r += gout_stride) {
+                                            rw[(2 * r) * nst_per_block] = 0.0;
+                                            rw[(2 * r + 1) * nst_per_block] = 0.0;
+                                        }
+                                    }
                                 } else {
                                     for (int r = gout_id; r < nroots; r += gout_stride) {
                                         rw[(2 * r) * nst_per_block] = 0.0;

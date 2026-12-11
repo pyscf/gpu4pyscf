@@ -642,36 +642,86 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
         }
     }
 
-    // 2D Chebyshev DCT-II onto 36 total-degree (a + b <= 7) simplex coefficients
+    // Exact integer Chebyshev-to-monomial matrix M7[k][j] = coeff of u^j in T_k(u)
+    const int M7[8][8] = {
+        { 1,   0,   0,    0,   0,    0,  0,  0},
+        { 0,   1,   0,    0,   0,    0,  0,  0},
+        {-1,   0,   2,    0,   0,    0,  0,  0},
+        { 0,  -3,   0,    4,   0,    0,  0,  0},
+        { 1,   0,  -8,    0,   8,    0,  0,  0},
+        { 0,   5,   0,  -20,   0,   16,  0,  0},
+        {-1,   0,  18,    0, -48,    0, 32,  0},
+        { 0,  -7,   0,   56,   0, -112,  0, 64}
+    };
+
+    // 2D Chebyshev DCT-II -> 106-bit DD projection to bivariate reverse-Horner monomials (a=7..0, b=(7-a)..0)
     // Transposed layout: [ord.patch_base + (r * ns + is_) * nt + it][36]
     for (int r = 0; r < n; ++r) {
-        double Gr[8][8];
-        double Gw[8][8];
+        sr_dd Gr[8][8];
+        sr_dd Gw[8][8];
         for (int ia = 0; ia < 8; ++ia) {
             for (int kb = 0; kb < 8; ++kb) {
-                double sr = 0.0, sw = 0.0;
+                sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
                 for (int ib = 0; ib < 8; ++ib) {
-                    double t_kb = c_sr_T8[kb * 8 + ib];
-                    sr = fma(t_kb, Fr[r][ia * 8 + ib], sr);
-                    sw = fma(t_kb, Fw[r][ia * 8 + ib], sw);
+                    sr_dd t_kb = sr_dd_make(c_sr_T8[kb * 8 + ib]);
+                    sr = sr_dd_add(sr, sr_dd_mul(t_kb, sr_dd_make(Fr[r][ia * 8 + ib])));
+                    sw = sr_dd_add(sw, sr_dd_mul(t_kb, sr_dd_make(Fw[r][ia * 8 + ib])));
                 }
                 Gr[ia][kb] = sr;
                 Gw[ia][kb] = sw;
             }
         }
+        sr_dd Cr[8][8];
+        sr_dd Cw[8][8];
+        for (int ka = 0; ka <= 7; ++ka) {
+            for (int kb = 0; kb <= 7; ++kb) {
+                if (ka + kb <= 7) {
+                    sr_dd cr = sr_dd_make(0.0), cw = sr_dd_make(0.0);
+                    for (int ia = 0; ia < 8; ++ia) {
+                        sr_dd t_ka = sr_dd_make(c_sr_T8[ka * 8 + ia]);
+                        cr = sr_dd_add(cr, sr_dd_mul(t_ka, Gr[ia][kb]));
+                        cw = sr_dd_add(cw, sr_dd_mul(t_ka, Gw[ia][kb]));
+                    }
+                    Cr[ka][kb] = cr;
+                    Cw[ka][kb] = cw;
+                } else {
+                    Cr[ka][kb] = sr_dd_make(0.0);
+                    Cw[ka][kb] = sr_dd_make(0.0);
+                }
+            }
+        }
+        // Transform H = M7^T * C * M7 in 106-bit sr_dd and store in reverse-Horner order: a=7..0, b=(7-a)..0
+        sr_dd Tr[8][8];
+        sr_dd Tw[8][8];
+        for (int ka = 0; ka <= 7; ++ka) {
+            for (int jb = 0; jb <= 7 - ka; ++jb) {
+                sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
+                for (int kb = jb; kb <= 7 - ka; ++kb) {
+                    int m = M7[kb][jb];
+                    if (m != 0) {
+                        sr = sr_dd_add(sr, sr_dd_mul(Cr[ka][kb], sr_dd_make((double)m)));
+                        sw = sr_dd_add(sw, sr_dd_mul(Cw[ka][kb], sr_dd_make((double)m)));
+                    }
+                }
+                Tr[ka][jb] = sr;
+                Tw[ka][jb] = sw;
+            }
+        }
         size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
         double *out_pair = table_2d + patch_idx * (SR_RYS_COEFFS_2D * 2);
         int c = 0;
-        for (int ka = 0; ka <= 7; ++ka) {
-            for (int kb = 0; kb <= 7 - ka; ++kb) {
-                double cr = 0.0, cw = 0.0;
-                for (int ia = 0; ia < 8; ++ia) {
-                    double t_ka = c_sr_T8[ka * 8 + ia];
-                    cr = fma(t_ka, Gr[ia][kb], cr);
-                    cw = fma(t_ka, Gw[ia][kb], cw);
+        for (int ja = 7; ja >= 0; --ja) {
+            for (int jb = 7 - ja; jb >= 0; --jb) {
+                sr_dd hr = sr_dd_make(0.0), hw = sr_dd_make(0.0);
+                for (int ka = ja; ka <= 7 - jb; ++ka) {
+                    int m = M7[ka][ja];
+                    if (m != 0) {
+                        hr = sr_dd_add(hr, sr_dd_mul(Tr[ka][jb], sr_dd_make((double)m)));
+                        hw = sr_dd_add(hw, sr_dd_mul(Tw[ka][jb], sr_dd_make((double)m)));
+                    }
                 }
-                out_pair[2 * c + 0] = cr;
-                out_pair[2 * c + 1] = cw;
+                out_pair[2 * c + 0] = hr.hi;
+                out_pair[2 * c + 1] = hw.hi;
                 ++c;
             }
         }
