@@ -117,7 +117,7 @@ def _estimate_sr_2c2e_rcut(cell, omega, precision=None):
     return rcut
 
 def int2c2e_scheme(omega=0, gout_width=None, shm_size=SHM_SIZE, deriv=None,
-                   cache_cart_idx=False):
+                   cache_cart_idx=False, sr_direct=False):
     if deriv is None:
         deriv = (0, 0)
     i_inc, j_inc = deriv
@@ -127,8 +127,8 @@ def int2c2e_scheme(omega=0, gout_width=None, shm_size=SHM_SIZE, deriv=None,
     nfj = (lj + 1) * (lj + 2) // 2
     order = li + lj + i_inc + j_inc
     nroots = order//2 + 1
-    if omega < 0:
-        nroots *= 2 # for short-range
+    if omega < 0 and not sr_direct:
+        nroots *= 2 # for short-range / general RSH
     g_size = (li+1+i_inc) * (lj+1+j_inc)
     unit = g_size*3 + nroots*2 + 4
     if cache_cart_idx:
@@ -207,14 +207,19 @@ class Int2c2eOpt:
                 omega=None, lr_factor=None, sr_factor=None):
         '''SR 2c2e Coulomb integrals for the auxiliary basis set'''
         kpts = _as_kpts_array(kpts)
-        from gpu4pyscf.pbc.df.int3c2e import fill_triu_bvk
+        from gpu4pyscf.pbc.df.int3c2e import fill_triu_bvk, _configure_sr_rys_bounds
         cell = self.cell
         bvkmesh = self.bvkmesh
         bvk_ncells = len(self.bvkmesh_Ls)
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
+        pure_sr = (omega < 0 and lr_factor == 0 and sr_factor != 0)
+        sr_direct = False
+        if pure_sr:
+            allow_fb = _configure_sr_rys_bounds(None, cell, omega)
+            sr_direct = not allow_fb
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
-            omega, gout_width=60, cache_cart_idx=True)
+            omega, gout_width=60, cache_cart_idx=True, sr_direct=sr_direct)
         lmax = cell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 

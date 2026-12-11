@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gvhf-rys/rys_roots.cu"
+#include "pbc/sr_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
 #include "int3c2e_create_tasks.cuh"
@@ -28,7 +29,7 @@
 
 // lattice sum over j and k for (ij|k)
 __global__ static
-void pbc_int3c2e_latsum23_kernel(double *out, double omega, PBCIntEnvVars envs, uint32_t *img_pool,
+void pbc_int3c2e_latsum23_kernel(double *out, double omega, SR_RysTableDesc sr_desc, PBCIntEnvVars envs, uint32_t *img_pool,
                                  ShellTripletTaskInfo *task_pool, int shm_size,
                                  uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
                                  int *img_idx, uint32_t *sp_img_offsets,
@@ -98,7 +99,7 @@ while (1) {
         lj = bas[jsh*BAS_SLOTS+ANG_OF];
         lk = bas[ksh*BAS_SLOTS+ANG_OF];
         int lij = li + lj;
-        nroots = ((lij + lk) / 2 + 1) * 2;
+        nroots = (omega < 0) ? ((lij + lk) / 2 + 1) : (((lij + lk) / 2 + 1) * 2);
         iprim = bas[ish*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh*BAS_SLOTS+NPRIM_OF];
@@ -157,7 +158,7 @@ while (1) {
         _select_sub_ijk(sub_task_idx, num_sub_tasks, img_not_processed, img_tile_size,
                         rem_task_idx, num_ijk_tasks, ijk_tasks_info, (int *)shared_memory);
         if (num_sub_tasks > 0) {
-        if (!int3c2e_unrolled(out, omega, envs, img_pool, sub_task_idx, num_sub_tasks,
+        if (!int3c2e_unrolled(out, omega, sr_desc, envs, img_pool, sub_task_idx, num_sub_tasks,
                               img_tile_size, ijk_tasks_info,
                               shm_size, iprim, jprim, kprim, li, lj, lk,
                               bas_ij_idx, ao_pair_loc, ao_pair_offset, aux_offset,
@@ -255,9 +256,35 @@ while (1) {
                             double ypq = Rpq[1*nst_per_block];
                             double zpq = Rpq[2*nst_per_block];
                             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                            rys_roots_rs(nroots, theta, rr, omega,
-                                         rw, nst_per_block, gout_id, gout_stride);
-                            for (int irys = 0; irys < nroots; ++irys) {
+                            int n_loop = nroots;
+                            if (omega < 0) {
+                                int r_used = 0;
+                                if (task_id < num_sub_tasks) {
+                                    r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
+                                                               rw, nst_per_block, gout_id, gout_stride);
+                                } else {
+                                    for (int r = gout_id; r < nroots; r += gout_stride) {
+                                        rw[(2 * r) * nst_per_block] = 0.0;
+                                        rw[(2 * r + 1) * nst_per_block] = 0.0;
+                                    }
+                                }
+                                if (!__syncthreads_or(r_used > 0)) {
+                                    continue;
+                                }
+                                if (sr_desc.allow_fallback && __syncthreads_or(r_used > nroots)) {
+                                    if (r_used <= nroots) {
+                                        for (int r = nroots + gout_id; r < 2 * nroots; r += gout_stride) {
+                                            rw[(2 * r) * nst_per_block] = 0.0;
+                                            rw[(2 * r + 1) * nst_per_block] = 0.0;
+                                        }
+                                    }
+                                    n_loop = 2 * nroots;
+                                }
+                            } else {
+                                rys_roots_rs(nroots, theta, rr, omega,
+                                             rw, nst_per_block, gout_id, gout_stride);
+                            }
+                            for (int irys = 0; irys < n_loop; ++irys) {
                                 int lij = li + lj;
                                 BUILD_3C_GXYZ(lj, lk, nst_per_block, task_id < num_sub_tasks);
                                 if (task_id < num_sub_tasks) {
@@ -478,15 +505,23 @@ int PBCsr_int3c2e_latsum23(double *out, double omega, PBCIntEnvVars *envs, uint3
     if (nbatches_shl_pair == 0 || nbatches_ksh == 0) {
         return 0;
     }
+    SR_RysTableDesc sr_desc = {};
+    if (omega < 0) {
+        if (PBC_get_sr_rys_desc(&sr_desc, stream) != 0) {
+            return 1;
+        }
+    }
     cudaFuncSetAttribute(pbc_int3c2e_latsum23_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
+    int dev = 0;
+    cudaGetDevice(&dev);
     cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
+    cudaGetDeviceProperties(&prop, dev);
     int workers = prop.multiProcessorCount;
     cudaMemsetAsync(head, 0, sizeof(int), stream);
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int3c2e_latsum23_kernel, blocks, threads, shm_size, stream,
-            out, omega, *envs, pool, task_pool, shm_size,
+            out, omega, sr_desc, *envs, pool, task_pool, shm_size,
             bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets,
             gout_stride_lookup, ao_pair_loc,
             ao_pair_offset, aux_offset, nauxbas, naux,
@@ -538,3 +573,5 @@ int bvk_ovlp_img_idx(int *img_idx, uint32_t *img_offsets, uint32_t *bas_ij_idx, 
     return 0;
 }
 }
+
+#include "pbc/sr_rys_roots.cu"

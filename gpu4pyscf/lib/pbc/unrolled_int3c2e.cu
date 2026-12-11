@@ -1,14 +1,13 @@
-
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include "gpu_compat.h"
-
+#include "pbc/sr_rys_roots.cuh"
 
 #define KERNEL_ARGS \
     double *out, PBCIntEnvVars& envs, uint32_t *img_pool, \
     uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size, \
-    ShellTripletTaskInfo *ijk_tasks_info, double omega, \
+    ShellTripletTaskInfo *ijk_tasks_info, double omega, const SR_RysTableDesc& sr_desc, \
     int shm_size, int iprim, int jprim, int kprim, uint32_t *bas_ij_idx, \
     int *ao_pair_loc, int ao_pair_offset, int aux_offset, \
     int nauxbas, int naux, \
@@ -16,13 +15,14 @@
 
 #define CALL_UNROLLED_KERNEL(KERNEL) \
     KERNEL(out, envs, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
-    ijk_tasks_info, omega, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
+    ijk_tasks_info, omega, sr_desc, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
     ao_pair_offset, aux_offset, nauxbas, naux, thread_id, worker_id, shared_memory)
 
 
 __device__ __forceinline__
 void int3c2e_000(KERNEL_ARGS)
 {
+    (void)sr_desc; (void)shm_size; (void)worker_id; (void)shared_memory;
     int st_id = thread_id;
     constexpr int nst_per_block = THREADS;
     int ncells = envs.bvk_ncells;
@@ -30,7 +30,7 @@ void int3c2e_000(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double *rw = shared_memory;
+    double omega2 = omega * omega;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
         ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
@@ -67,6 +67,12 @@ void int3c2e_000(KERNEL_ARGS)
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
+            double theta_ij = ai * aj_aij;
+            double theta = aij * ak / (aij + ak);
+            double inv_denom = 1.0 / (omega2 + theta);
+            double low2 = omega2 * inv_denom;
+            double one_m_low2 = theta * inv_denom;
+            double low = sqrt(low2);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -78,9 +84,7 @@ void int3c2e_000(KERNEL_ARGS)
                 double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
                 double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
-                double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
-                double fac1 = fac * exp(-Kab);
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
@@ -88,20 +92,9 @@ void int3c2e_000(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double theta = aij * ak / (aij + ak);
-                double theta_rr = theta * rr;
-                rys_roots(1, theta_rr, rw+st_id, nst_per_block, 0, 1);
-                double theta_fac = omega * omega / (omega * omega + theta);
-                double *rw1 = rw + 2*nst_per_block + st_id;
-                rys_roots(1, theta_fac*theta_rr, rw1, nst_per_block, 0, 1);
-                double sqrt_theta_fac = -sqrt(theta_fac);
-                for (int irys = 0; irys < 1; irys++) {
-                    rw1[ irys*2   *nst_per_block] *= theta_fac;
-                    rw1[(irys*2+1)*nst_per_block] *= sqrt_theta_fac;
-                }
-                for (int irys = 0; irys < 2; ++irys) {
-                    double wt = rw[st_id+(2*irys+1)*nst_per_block];
-                    gout[0] += 1 * fac1 * wt;
+                double rt, wt;
+                if (sr_rys_root1_pre(theta, rr, low2, one_m_low2, low, Kab, rt, wt)) {
+                    gout[0] += fac * wt;
                 }
             }
         }
@@ -123,6 +116,7 @@ void int3c2e_000(KERNEL_ARGS)
 __device__ __forceinline__
 void int3c2e_100(KERNEL_ARGS)
 {
+    (void)sr_desc; (void)shm_size; (void)worker_id; (void)shared_memory;
     int st_id = thread_id;
     constexpr int nst_per_block = THREADS;
     int ncells = envs.bvk_ncells;
@@ -130,7 +124,7 @@ void int3c2e_100(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double *rw = shared_memory;
+    double omega2 = omega * omega;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
         ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
@@ -164,9 +158,16 @@ void int3c2e_100(KERNEL_ARGS)
             double aj = env[expj+jp];
             double ak = env[expk+kp];
             double aij = ai + aj;
+            double inv_aa = 1.0 / (aij + ak);
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
+            double theta_ij = ai * aj_aij;
+            double theta = aij * ak * inv_aa;
+            double inv_denom = 1.0 / (omega2 + theta);
+            double low2 = omega2 * inv_denom;
+            double one_m_low2 = theta * inv_denom;
+            double low = sqrt(low2);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -178,9 +179,7 @@ void int3c2e_100(KERNEL_ARGS)
                 double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
                 double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
-                double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
-                double fac1 = fac * exp(-Kab);
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
@@ -188,31 +187,13 @@ void int3c2e_100(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double theta = aij * ak / (aij + ak);
-                double theta_rr = theta * rr;
-                rys_roots(1, theta_rr, rw+st_id, nst_per_block, 0, 1);
-                double theta_fac = omega * omega / (omega * omega + theta);
-                double *rw1 = rw + 2*nst_per_block + st_id;
-                rys_roots(1, theta_fac*theta_rr, rw1, nst_per_block, 0, 1);
-                double sqrt_theta_fac = -sqrt(theta_fac);
-                for (int irys = 0; irys < 1; irys++) {
-                    rw1[ irys*2   *nst_per_block] *= theta_fac;
-                    rw1[(irys*2+1)*nst_per_block] *= sqrt_theta_fac;
-                }
-                for (int irys = 0; irys < 2; ++irys) {
-                    double wt = rw[st_id+(2*irys+1)*nst_per_block];
-                    double rt = rw[st_id+ 2*irys   *nst_per_block];
-                    double rt_aa = rt / (aij + ak);
-                    double rt_aij = rt_aa * ak;
-                    double c0x = xjxi * aj_aij - xpq*rt_aij;
-                    double trr_10x = c0x * 1;
-                    gout[0] += trr_10x * fac1 * wt;
-                    double c0y = yjyi * aj_aij - ypq*rt_aij;
-                    double trr_10y = c0y * fac1;
-                    gout[1] += 1 * trr_10y * wt;
-                    double c0z = zjzi * aj_aij - zpq*rt_aij;
-                    double trr_10z = c0z * wt;
-                    gout[2] += 1 * fac1 * trr_10z;
+                double rt, wt;
+                if (sr_rys_root1_pre(theta, rr, low2, one_m_low2, low, Kab, rt, wt)) {
+                    double rt_aij = rt * inv_aa * ak;
+                    double fw = fac * wt;
+                    gout[0] += (xjxi * aj_aij - xpq * rt_aij) * fw;
+                    gout[1] += (yjyi * aj_aij - ypq * rt_aij) * fw;
+                    gout[2] += (zjzi * aj_aij - zpq * rt_aij) * fw;
                 }
             }
         }
@@ -234,6 +215,7 @@ void int3c2e_100(KERNEL_ARGS)
 __device__ __forceinline__
 void int3c2e_110(KERNEL_ARGS)
 {
+    (void)shm_size; (void)worker_id; (void)shared_memory;
     int st_id = thread_id;
     constexpr int nst_per_block = THREADS;
     int ncells = envs.bvk_ncells;
@@ -241,7 +223,7 @@ void int3c2e_110(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double *rw = shared_memory;
+    double omega2 = omega * omega;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
         ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
@@ -275,9 +257,15 @@ void int3c2e_110(KERNEL_ARGS)
             double aj = env[expj+jp];
             double ak = env[expk+kp];
             double aij = ai + aj;
+            double inv_aa = 1.0 / (aij + ak);
+            double inv_2aij = 0.5 / aij;
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
+            double theta_ij = ai * aj_aij;
+            double theta = aij * ak * inv_aa;
+            SR_RysPre2 pre;
+            sr_rys_precompute2(theta, omega2, sr_desc, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -289,9 +277,7 @@ void int3c2e_110(KERNEL_ARGS)
                 double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
                 double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
-                double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
-                double fac1 = fac * exp(-Kab);
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
@@ -299,23 +285,15 @@ void int3c2e_110(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double theta = aij * ak / (aij + ak);
-                double theta_rr = theta * rr;
-                rys_roots(2, theta_rr, rw+st_id, nst_per_block, 0, 1);
-                double theta_fac = omega * omega / (omega * omega + theta);
-                double *rw1 = rw + 4*nst_per_block + st_id;
-                rys_roots(2, theta_fac*theta_rr, rw1, nst_per_block, 0, 1);
-                double sqrt_theta_fac = -sqrt(theta_fac);
-                for (int irys = 0; irys < 2; irys++) {
-                    rw1[ irys*2   *nst_per_block] *= theta_fac;
-                    rw1[(irys*2+1)*nst_per_block] *= sqrt_theta_fac;
-                }
-                for (int irys = 0; irys < 4; ++irys) {
-                    double wt = rw[st_id+(2*irys+1)*nst_per_block];
-                    double rt = rw[st_id+ 2*irys   *nst_per_block];
-                    double rt_aa = rt / (aij + ak);
+                double r_arr[4], w_arr[4];
+                int nr = sr_rys_roots2_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
+                double fac1 = fac;
+                for (int irys = 0; irys < nr; ++irys) {
+                    double wt = w_arr[irys];
+                    double rt = r_arr[irys];
+                    double rt_aa = rt * inv_aa;
                     double rt_aij = rt_aa * ak;
-                    double b10 = .5/aij * (1 - rt_aij);
+                    double b10 = inv_2aij * (1.0 - rt_aij);
                     double c0x = xjxi * aj_aij - xpq*rt_aij;
                     double trr_10x = c0x * 1;
                     double trr_20x = c0x * trr_10x + 1*b10 * 1;
@@ -361,6 +339,7 @@ void int3c2e_110(KERNEL_ARGS)
 __device__ __forceinline__
 void int3c2e_001(KERNEL_ARGS)
 {
+    (void)sr_desc; (void)shm_size; (void)worker_id; (void)shared_memory;
     int st_id = thread_id;
     constexpr int nst_per_block = THREADS;
     int ncells = envs.bvk_ncells;
@@ -368,7 +347,7 @@ void int3c2e_001(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double *rw = shared_memory;
+    double omega2 = omega * omega;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
         ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
@@ -402,9 +381,16 @@ void int3c2e_001(KERNEL_ARGS)
             double aj = env[expj+jp];
             double ak = env[expk+kp];
             double aij = ai + aj;
+            double inv_aa = 1.0 / (aij + ak);
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
+            double theta_ij = ai * aj_aij;
+            double theta = aij * ak * inv_aa;
+            double inv_denom = 1.0 / (omega2 + theta);
+            double low2 = omega2 * inv_denom;
+            double one_m_low2 = theta * inv_denom;
+            double low = sqrt(low2);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -416,9 +402,7 @@ void int3c2e_001(KERNEL_ARGS)
                 double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
                 double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
-                double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
-                double fac1 = fac * exp(-Kab);
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
@@ -426,31 +410,13 @@ void int3c2e_001(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double theta = aij * ak / (aij + ak);
-                double theta_rr = theta * rr;
-                rys_roots(1, theta_rr, rw+st_id, nst_per_block, 0, 1);
-                double theta_fac = omega * omega / (omega * omega + theta);
-                double *rw1 = rw + 2*nst_per_block + st_id;
-                rys_roots(1, theta_fac*theta_rr, rw1, nst_per_block, 0, 1);
-                double sqrt_theta_fac = -sqrt(theta_fac);
-                for (int irys = 0; irys < 1; irys++) {
-                    rw1[ irys*2   *nst_per_block] *= theta_fac;
-                    rw1[(irys*2+1)*nst_per_block] *= sqrt_theta_fac;
-                }
-                for (int irys = 0; irys < 2; ++irys) {
-                    double wt = rw[st_id+(2*irys+1)*nst_per_block];
-                    double rt = rw[st_id+ 2*irys   *nst_per_block];
-                    double rt_aa = rt / (aij + ak);
-                    double rt_ak = rt_aa * aij;
-                    double cpx = xpq*rt_ak;
-                    double trr_01x = cpx * 1;
-                    gout[0] += trr_01x * fac1 * wt;
-                    double cpy = ypq*rt_ak;
-                    double trr_01y = cpy * fac1;
-                    gout[1] += 1 * trr_01y * wt;
-                    double cpz = zpq*rt_ak;
-                    double trr_01z = cpz * wt;
-                    gout[2] += 1 * fac1 * trr_01z;
+                double rt, wt;
+                if (sr_rys_root1_pre(theta, rr, low2, one_m_low2, low, Kab, rt, wt)) {
+                    double rt_ak = rt * inv_aa * aij;
+                    double fw = fac * wt;
+                    gout[0] += (xpq * rt_ak) * fw;
+                    gout[1] += (ypq * rt_ak) * fw;
+                    gout[2] += (zpq * rt_ak) * fw;
                 }
             }
         }
@@ -472,6 +438,7 @@ void int3c2e_001(KERNEL_ARGS)
 __device__ __forceinline__
 void int3c2e_101(KERNEL_ARGS)
 {
+    (void)shm_size; (void)worker_id; (void)shared_memory;
     int st_id = thread_id;
     constexpr int nst_per_block = THREADS;
     int ncells = envs.bvk_ncells;
@@ -479,7 +446,7 @@ void int3c2e_101(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double *rw = shared_memory;
+    double omega2 = omega * omega;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
         ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
@@ -513,9 +480,14 @@ void int3c2e_101(KERNEL_ARGS)
             double aj = env[expj+jp];
             double ak = env[expk+kp];
             double aij = ai + aj;
+            double inv_aa = 1.0 / (aij + ak);
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
+            double theta_ij = ai * aj_aij;
+            double theta = aij * ak * inv_aa;
+            SR_RysPre2 pre;
+            sr_rys_precompute2(theta, omega2, sr_desc, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -527,9 +499,7 @@ void int3c2e_101(KERNEL_ARGS)
                 double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
                 double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
-                double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
-                double fac1 = fac * exp(-Kab);
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
@@ -537,21 +507,13 @@ void int3c2e_101(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double theta = aij * ak / (aij + ak);
-                double theta_rr = theta * rr;
-                rys_roots(2, theta_rr, rw+st_id, nst_per_block, 0, 1);
-                double theta_fac = omega * omega / (omega * omega + theta);
-                double *rw1 = rw + 4*nst_per_block + st_id;
-                rys_roots(2, theta_fac*theta_rr, rw1, nst_per_block, 0, 1);
-                double sqrt_theta_fac = -sqrt(theta_fac);
-                for (int irys = 0; irys < 2; irys++) {
-                    rw1[ irys*2   *nst_per_block] *= theta_fac;
-                    rw1[(irys*2+1)*nst_per_block] *= sqrt_theta_fac;
-                }
-                for (int irys = 0; irys < 4; ++irys) {
-                    double wt = rw[st_id+(2*irys+1)*nst_per_block];
-                    double rt = rw[st_id+ 2*irys   *nst_per_block];
-                    double rt_aa = rt / (aij + ak);
+                double r_arr[4], w_arr[4];
+                int nr = sr_rys_roots2_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
+                double fac1 = fac;
+                for (int irys = 0; irys < nr; ++irys) {
+                    double wt = w_arr[irys];
+                    double rt = r_arr[irys];
+                    double rt_aa = rt * inv_aa;
                     double b00 = .5 * rt_aa;
                     double rt_ak = rt_aa * aij;
                     double cpx = xpq*rt_ak;
@@ -598,7 +560,8 @@ void int3c2e_101(KERNEL_ARGS)
 }
 
 __device__ inline
-int int3c2e_unrolled(double *out, double omega, PBCIntEnvVars& envs, uint32_t *img_pool,
+int int3c2e_unrolled(double *out, double omega, const SR_RysTableDesc& sr_desc,
+                     PBCIntEnvVars& envs, uint32_t *img_pool,
                      uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size,
                      ShellTripletTaskInfo *ijk_tasks_info,
                      int shm_size, int iprim, int jprim, int kprim, int li, int lj, int lk,
@@ -606,6 +569,9 @@ int int3c2e_unrolled(double *out, double omega, PBCIntEnvVars& envs, uint32_t *i
                      int ao_pair_offset, int aux_offset, int nauxbas, int naux,
                      int thread_id, int worker_id, double *shared_memory)
 {
+    if (omega >= 0) {
+        return 0;
+    }
     int kij_type = lk*25 + li*5 + lj;
     switch (kij_type) {
     case 0: // li=0 lj=0 lk=0
