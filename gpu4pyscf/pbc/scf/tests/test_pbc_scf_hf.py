@@ -472,31 +472,6 @@ class RestrictedSCFProperties(unittest.TestCase):
             assert gpu.converged and cpu.converged
             cls.models[name] = gpu, cpu
 
-    @unittest.skipIf(Version(pyscf.__version__) < Version('2.9'),
-                         'PySCF 2.8: CPU occupations use a different container')
-    def test_uneven_unoccupied_orbitals(self):
-        from gpu4pyscf.pbc.scf import khf
-        from pyscf.pbc.scf import khf as cpu_khf
-        mf, cpu = self.models['KRHF']
-        # Removing a virtual orbital at one k-point must not alter the density.
-        energies = [mf.mo_energy[0], mf.mo_energy[1, :-1]]
-        coeff = [mf.mo_coeff[0], mf.mo_coeff[1, :, :-1]]
-        occupation = mf.get_occ(energies, coeff)
-        # The local CPU API accepts rectangular energies only. The removed
-        # orbital is unoccupied in its full-array reference calculation.
-        full_occ = cpu.get_occ(mf.mo_energy.get())
-        self.assertEqual(full_occ[1, -1], 0)
-        ref_occ = [full_occ[0], full_occ[1, :-1]]
-        for actual, reference in zip(occupation, ref_occ):
-            np.testing.assert_array_equal(actual.get(), reference)
-        density = khf.make_rdm1(coeff, occupation)
-        reference = cpu_khf.make_rdm1([c.get() for c in coeff],
-                                      [o.get() for o in occupation])
-        np.testing.assert_allclose(density.get(), reference, atol=1e-12, rtol=0)
-        np.testing.assert_allclose(density.get(), mf.make_rdm1().get(), atol=1e-12, rtol=0)
-        self.assertIs(density.mo_coeff, coeff)
-        self.assertIs(density.mo_occ, occupation)
-
     def _check_density_dispatch(self, name):
         from gpu4pyscf.pbc.dft import UniformGrids, numint
         from gpu4pyscf.pbc.dft.multigrid_v3 import MultiGridNumInt

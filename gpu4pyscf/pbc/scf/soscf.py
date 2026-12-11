@@ -144,9 +144,9 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao, h1e=None):
                 orbvb[k].dot(x1b[k]).dot(orbob[k].conj().T, out=dm1[1,k])
 
         dm1 = transpose_sum(dm1.reshape(2*nkpts,nao,nao), inplace=True)
-        dm1 = dm1.reshape(2,1,nkpts,nao,nao)
+        dm1 = dm1.reshape(2,nkpts,nao,nao)
         dm1 = _time_reversal_symmetrize(dm1, k_pairs, spin_reverse_idx)
-        v1 = vind(dm1)[:,0]
+        v1 = vind(dm1[:,None])[:,0]
 
         if aligned:
             x2a = contract('kpq,kqj->kpj', v1[0], orboa)

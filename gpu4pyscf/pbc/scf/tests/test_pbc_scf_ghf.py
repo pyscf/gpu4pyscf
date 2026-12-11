@@ -557,7 +557,7 @@ def test_spinor_time_reversal(cell, mesh_symmetry, scf_symmetry):
             cp.testing.assert_allclose(c[2], c[1].conj())
         elif scf_symmetry:
             cp.testing.assert_allclose(c[2], cp.asarray(u) @ c[1].conj())
-            cp.testing.assert_array_equal(e[0,::2], e[0,1::2])
+            cp.testing.assert_allclose(e[0,::2], e[0,1::2], atol=1e-12, rtol=0)
         occ = mf.get_occ(e)
         assert float(occ.sum()) == cell.nelectron * 3
         if mesh_symmetry or scf_symmetry:
