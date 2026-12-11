@@ -152,6 +152,10 @@ class KohnShamDFT(mol_ks.KohnShamDFT):
         else:
             self._numint = numint.NumInt()
 
+    def PCM(self, solvent_obj=None, *, method='SSCS'):
+        from gpu4pyscf.pbc.solvent import PCM
+        return PCM(self, solvent_obj, method=method)
+
     def build(self, cell=None):
         # To handle the attribute kpt or kpts loaded from chkfile
         if 'kpts' in self.__dict__:

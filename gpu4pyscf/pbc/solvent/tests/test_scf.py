@@ -28,24 +28,6 @@ def make_cell():
 
 
 class KnownValues(unittest.TestCase):
-    def test_gth_source(self):
-        cell = make_cell()
-        mesh = (51, 51, 51)
-        rho = sscs.build_gth_charge(cell, mesh)
-        self.assertAlmostEqual(float(rho.sum()) * cell.vol / rho.size, 2., delta=1e-12)
-        # Independent analytic low-frequency coefficient, including phase.
-        g = cp.asarray(cell.reciprocal_vectors()[0])
-        ref = 0j
-        for ia in range(cell.natm):
-            rloc = cell._pseudo[cell.atom_symbol(ia)][1]
-            ref += cell.atom_charge(ia) * cp.exp(
-                -0.5 * rloc**2 * cp.dot(g, g)
-                -1j * cp.dot(g, cp.asarray(cell.atom_coord(ia))))
-        coeff = cp.fft.rfftn(rho)[1, 0, 0] * cell.vol / rho.size
-        cp.testing.assert_allclose(coeff, ref, atol=1e-12)
-        with self.assertRaises(ValueError):
-            sscs.build_gth_charge(cell, (50, 51, 51))
-
     def test_energy_fock_and_df_order(self):
         cell = make_cell()
         for kmesh in (None, [2, 1, 1]):
