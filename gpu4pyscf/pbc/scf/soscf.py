@@ -125,8 +125,9 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao, h1e=None):
     vind = mf.gen_response(mo_coeff, mo_occ, hermi=1)
 
     k_pairs = list(mf.iter_kpt_pairs())
-    spin_symmetry = mf.time_reversal_symmetry and not mf.kpts.time_reversal
-    spin_reverse = conjugate_kpt_indices(mf.cell, mf.kpts) if spin_symmetry else None
+    spin_reverse_idx = None
+    if mf.time_reversal_symmetry and not mf.kpts.time_reversal:
+        spin_reverse_idx = conjugate_kpt_indices(mf.cell, mf.kpts)
 
     def h_op(x1):
         x1a = _split_matrices(x1[:tot_vopair_a], nvira, nocca)
@@ -144,7 +145,7 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao, h1e=None):
 
         dm1 = transpose_sum(dm1.reshape(2*nkpts,nao,nao), inplace=True)
         dm1 = dm1.reshape(2,1,nkpts,nao,nao)
-        dm1 = _time_reversal_symmetrize(dm1, k_pairs, spin_reverse)
+        dm1 = _time_reversal_symmetrize(dm1, k_pairs, spin_reverse_idx)
         v1 = vind(dm1)[:,0]
 
         if aligned:
@@ -186,11 +187,12 @@ def _split_matrices(a, dim1_list, dim2_list=None):
         z.append(a[p0:p1].reshape(n1,n2))
     return z
 
-def _time_reversal_symmetrize(dm, k_pairs, spin_reverse=None):
+def _time_reversal_symmetrize(dm, k_pairs, spin_reverse_idx=None):
     '''Enforce conjugate pairing due to time reversal symmetry'''
     assert dm.ndim >= 3
-    if spin_reverse is not None:
-        dm[1] = dm[0].take(spin_reverse, axis=-3).conj()
+    if spin_reverse_idx is not None:
+        assert dm.ndim == 4
+        dm[1] = dm[0,spin_reverse_idx].conj()
         return dm
 
     for k, k_conj in k_pairs:
@@ -248,9 +250,11 @@ class _SecondOrderKUHF(_CIAH_SOSCF):
                 u[s,k] = mol_soscf.expm(dr[s,k])
 
         k_pairs = list(self.iter_kpt_pairs())
-        spin_symmetry = self.time_reversal_symmetry and not self.kpts.time_reversal
-        spin_reverse = conjugate_kpt_indices(self.cell, self.kpts) if spin_symmetry else None
-        u = _time_reversal_symmetrize(u, k_pairs, spin_reverse)
+        if self.time_reversal_symmetry and not self.kpts.time_reversal:
+            spin_reverse_idx = conjugate_kpt_indices(self.cell, self.kpts)
+            u = _time_reversal_symmetrize(u, k_pairs, spin_reverse_idx)
+        else:
+            u = _time_reversal_symmetrize(u, k_pairs)
         if u0 is not None:
             u = contract('skpq,skqr->skpr', u0, u)
         return u
