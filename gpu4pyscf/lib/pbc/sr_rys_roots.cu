@@ -754,13 +754,31 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, SR_RysTa
     double a0 = ia * SR_RYS_DA;
     double a1 = (ia + 1) * SR_RYS_DA;
 
-    double Fz[SR_RYS_MAX_ORDER][14];
-    double Fw[SR_RYS_MAX_ORDER][14];
+    const int M9[10][10] = {
+        { 1,   0,    0,    0,    0,    0,    0,    0,   0,   0},
+        { 0,   1,    0,    0,    0,    0,    0,    0,   0,   0},
+        {-1,   0,    2,    0,    0,    0,    0,    0,   0,   0},
+        { 0,  -3,    0,    4,    0,    0,    0,    0,   0,   0},
+        { 1,   0,   -8,    0,    8,    0,    0,    0,   0,   0},
+        { 0,   5,    0,  -20,    0,   16,    0,    0,   0,   0},
+        {-1,   0,   18,    0,  -48,    0,   32,    0,   0,   0},
+        { 0,  -7,    0,   56,    0, -112,    0,   64,   0,   0},
+        { 1,   0,  -32,    0,  160,    0, -256,    0, 128,   0},
+        { 0,   9,    0, -120,    0,  432,    0, -576,   0, 256}
+    };
+
+    double u10[10];
+    for (int j = 0; j < 10; ++j) {
+        u10[j] = cos(3.14159265358979323846 * (j + 0.5) * 0.1);
+    }
+
+    double Fz[SR_RYS_MAX_ORDER][10];
+    double Fw[SR_RYS_MAX_ORDER][10];
     double Z_tmp[SR_RYS_MAX_ORDER];
     double W_tmp[SR_RYS_MAX_ORDER];
 
-    for (int j = 0; j < 14; ++j) {
-        double a = 0.5 * (a1 - a0) * c_sr_cheb_u14[j] + 0.5 * (a1 + a0);
+    for (int j = 0; j < 10; ++j) {
+        double a = 0.5 * (a1 - a0) * u10[j] + 0.5 * (a1 + a0);
         sr_stieltjes_1d_asymp_node_dd(n, sr_dd_make(a), Z_tmp, W_tmp);
         for (int r = 0; r < n; ++r) {
             Fz[r][j] = Z_tmp[r];
@@ -769,16 +787,38 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, SR_RysTa
     }
 
     for (int r = 0; r < n; ++r) {
-        double *out_pair = table_asymp + (((size_t)(asymp_base + r) * SR_RYS_NA + ia) * SR_RYS_DEG_A1) * 2;
-        for (int k = 0; k < 14; ++k) {
-            double cz = 0.0, cw = 0.0;
-            for (int j = 0; j < 14; ++j) {
-                double tkj = c_sr_T14[k * 14 + j];
-                cz = fma(tkj, Fz[r][j], cz);
-                cw = fma(tkj, Fw[r][j], cw);
+        sr_dd Cz[10], Cw[10];
+        for (int k = 0; k < 10; ++k) {
+            sr_dd cz = sr_dd_make(0.0), cw = sr_dd_make(0.0);
+            double w_norm = (k == 0) ? 0.1 : 0.2;
+            for (int j = 0; j < 10; ++j) {
+                double tkj = w_norm * cos(3.14159265358979323846 * k * (j + 0.5) * 0.1);
+                cz = sr_dd_add(cz, sr_dd_mul(sr_dd_make(tkj), sr_dd_make(Fz[r][j])));
+                cw = sr_dd_add(cw, sr_dd_mul(sr_dd_make(tkj), sr_dd_make(Fw[r][j])));
             }
-            out_pair[2 * k + 0] = cz;
-            out_pair[2 * k + 1] = cw;
+            Cz[k] = cz;
+            Cw[k] = cw;
+        }
+        double *out_bin = table_asymp + (((size_t)(asymp_base + r) * SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES);
+        float *out_f32 = (float *)out_bin;
+        double *out_f64 = out_bin + 4;
+        int fi = 0, di = 0;
+        for (int m = 9; m >= 0; --m) {
+            sr_dd hz = sr_dd_make(0.0), hw = sr_dd_make(0.0);
+            for (int k = m; k < 10; ++k) {
+                int c = M9[k][m];
+                if (c != 0) {
+                    hz = sr_dd_add(hz, sr_dd_mul(Cz[k], sr_dd_make((double)c)));
+                    hw = sr_dd_add(hw, sr_dd_mul(Cw[k], sr_dd_make((double)c)));
+                }
+            }
+            if (m >= 6) {
+                out_f32[fi++] = (float)(hz.hi + hz.lo);
+                out_f32[fi++] = (float)(hw.hi + hw.lo);
+            } else {
+                out_f64[di++] = hz.hi + hz.lo;
+                out_f64[di++] = hw.hi + hw.lo;
+            }
         }
     }
 }
@@ -909,8 +949,9 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
         span.task_start[n + 1] = span.task_start[n] + ord.ns * ord.nt;
     }
 
-    size_t doubles_2d = (size_t)patch_cursor * SR_RYS_PATCH_DOUBLES;
-    size_t doubles_asymp = (size_t)asymp_slice_cursor * SR_RYS_NA * SR_RYS_DEG_A1 * 2;
+    // Align table_asymp start to 16 doubles (128 bytes) so every 128B asymptotic bin fits in 1 cache line
+    size_t doubles_2d = ((size_t)patch_cursor * SR_RYS_PATCH_DOUBLES + 15) & ~(size_t)15;
+    size_t doubles_asymp = (size_t)asymp_slice_cursor * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES;
     size_t total_doubles = doubles_2d + doubles_asymp;
 
     if (total_doubles > st.cap_doubles) {
