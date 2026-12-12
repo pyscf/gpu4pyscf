@@ -886,7 +886,7 @@ def _configure_sr_rys_bounds(cell, auxcell, omega):
             n = (lk1 + lk2) // 2 + 1
             if n > n_max_needed:
                 n_max_needed = n
-            if n < 2 or n > 8:
+            if n < 1 or n > 8:
                 if n > 8:
                     allow_fb = True
                 continue
@@ -915,7 +915,7 @@ def _configure_sr_rys_bounds(cell, auxcell, omega):
                     n = (li + lj + lk) // 2 + 1
                     if n > n_max_needed:
                         n_max_needed = n
-                    if n < 2 or n > 8:
+                    if n < 1 or n > 8:
                         if n > 8:
                             allow_fb = True
                         continue
@@ -929,8 +929,8 @@ def _configure_sr_rys_bounds(cell, auxcell, omega):
                         low_max[n] = hi
 
     n_cfg = min(n_max_needed, 8)
-    for n in range(2, n_cfg + 1):
-        if low_min[n] <= low_max[n] and low_min[n] < 0.005:
+    for n in range(1, n_cfg + 1):
+        if low_min[n] <= low_max[n] and low_min[n] < 0.0035:
             allow_fb = True
 
     rc = libpbc.PBC_configure_sr_rys_table(

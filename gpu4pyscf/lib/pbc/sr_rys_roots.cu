@@ -605,7 +605,7 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
     int total_tasks = span.task_start[desc.n_max_active + 1];
     if (tid >= total_tasks) return;
 
-    int n = 2;
+    int n = 1;
     while (n < desc.n_max_active && tid >= span.task_start[n + 1]) {
         ++n;
     }
@@ -708,8 +708,11 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
             }
         }
         size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
-        double *out_pair = table_2d + patch_idx * (SR_RYS_COEFFS_2D * 2);
-        int c = 0;
+        double *out_patch = table_2d + patch_idx * SR_RYS_PATCH_DOUBLES;
+        float *out_f32 = (float *)out_patch;       // 44 floats (21 float2 + 1 zero pad = 176B)
+        double *out_f64 = out_patch + 22;          // 30 doubles (15 double2 = 240B)
+        int fi = 0;
+        int di = 0;
         for (int ja = 7; ja >= 0; --ja) {
             for (int jb = 7 - ja; jb >= 0; --jb) {
                 sr_dd hr = sr_dd_make(0.0), hw = sr_dd_make(0.0);
@@ -720,11 +723,17 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
                         hw = sr_dd_add(hw, sr_dd_mul(Tw[ka][jb], sr_dd_make((double)m)));
                     }
                 }
-                out_pair[2 * c + 0] = hr.hi;
-                out_pair[2 * c + 1] = hw.hi;
-                ++c;
+                if (ja + jb >= 5) {
+                    out_f32[fi++] = (float)(hr.hi + hr.lo);
+                    out_f32[fi++] = (float)(hw.hi + hw.lo);
+                } else {
+                    out_f64[di++] = hr.hi + hr.lo;
+                    out_f64[di++] = hw.hi + hw.lo;
+                }
             }
         }
+        out_f32[42] = 0.0f;
+        out_f32[43] = 0.0f;
     }
 }
 
@@ -732,14 +741,14 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, SR_RysTa
 {
     setup_context();
     int tid = global_x;
-    int n_orders = desc.n_max_active - 1;
+    int n_orders = desc.n_max_active;
     if (n_orders <= 0) return;
     int total_tasks = n_orders * SR_RYS_NA;
     if (tid >= total_tasks) return;
 
     int ord_idx = tid / SR_RYS_NA;
     int ia = tid - ord_idx * SR_RYS_NA;
-    int n = ord_idx + 2;
+    int n = ord_idx + 1;
     int asymp_base = desc.ord[n].asymp_base;
 
     double a0 = ia * SR_RYS_DA;
@@ -793,22 +802,8 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
                                const double *low_max_per_n, int allow_fallback,
                                cudaStream_t stream)
 {
-    if (n_max_req < 2) {
-        // Only n = 1 analytical erfcx/GL needed; zero table required!
-        int dev = 0;
-        cudaGetDevice(&dev);
-        std::lock_guard<std::mutex> lock(s_sr_mutex);
-        PerDeviceSRTable &st = s_dev_tables[dev & 15];
-        if (!st.initialized) {
-            st.desc = {};
-            st.desc.n_max_active = 1;
-            st.desc.allow_fallback = allow_fallback;
-            st.active_bytes = 0;
-            st.initialized = true;
-        } else {
-            st.desc.allow_fallback |= allow_fallback;
-        }
-        return 0;
+    if (n_max_req < 1) {
+        n_max_req = 1;
     }
     if (n_max_req > SR_RYS_MAX_ORDER) {
         n_max_req = SR_RYS_MAX_ORDER;
@@ -822,11 +817,10 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
 
     double req_lo[SR_RYS_MAX_ORDER + 1];
     double req_hi[SR_RYS_MAX_ORDER + 1];
-    for (int n = 2; n <= n_max_req; ++n) {
+    for (int n = 1; n <= n_max_req; ++n) {
         double lo = low_min_per_n ? low_min_per_n[n] : SR_RYS_LOW_CORE;
         double hi = low_max_per_n ? low_max_per_n[n] : 0.96;
         if (lo > hi) {
-            // Unused order below n_max_req: assign minimal 1-bin dummy window
             lo = 0.25;
             hi = 0.26;
         } else {
@@ -842,11 +836,10 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
         req_hi[n] = hi;
     }
 
-    // Check if existing device table already covers the requested per-order windows without >2x bloat
     if (st.initialized && st.desc.n_max_active >= n_max_req) {
         bool covered = true;
         bool bloated = (st.desc.n_max_active > n_max_req + 1);
-        for (int n = 2; n <= n_max_req; ++n) {
+        for (int n = 1; n <= n_max_req; ++n) {
             if (req_lo[n] < st.desc.ord[n].low_lo || req_hi[n] > st.desc.ord[n].low_hi) {
                 covered = false;
                 break;
@@ -859,16 +852,15 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
             st.desc.allow_fallback = allow_fallback;
             return 0;
         }
-        // Only union if same basis regime (e.g. 2c2e followed by 3c2e of same cell), not across unrelated AE vs GTH cells
         bool compatible = !bloated;
         int n_overlap = (n_max_req < st.desc.n_max_active) ? n_max_req : st.desc.n_max_active;
-        for (int n = 2; n <= n_overlap; ++n) {
+        for (int n = 1; n <= n_overlap; ++n) {
             if (req_lo[n] < 0.4 * st.desc.ord[n].low_lo || st.desc.ord[n].low_lo < 0.4 * req_lo[n]) {
                 compatible = false;
             }
         }
         if (compatible) {
-            for (int n = 2; n <= n_overlap; ++n) {
+            for (int n = 1; n <= n_overlap; ++n) {
                 req_lo[n] = fmin(req_lo[n], st.desc.ord[n].low_lo);
                 req_hi[n] = fmax(req_hi[n], st.desc.ord[n].low_hi);
             }
@@ -887,11 +879,11 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
     new_desc.allow_fallback = allow_fallback;
 
     SR_GridTaskSpan span = {};
-    span.task_start[2] = 0;
+    span.task_start[1] = 0;
     int patch_cursor = 0;
     int asymp_slice_cursor = 0;
 
-    for (int n = 2; n <= n_max_req; ++n) {
+    for (int n = 1; n <= n_max_req; ++n) {
         SR_RysOrderDesc &ord = new_desc.ord[n];
         ord.tcut = 35.0 + 5.0 * n;
         double tau_max = ord.tcut / (ord.tcut + SR_RYS_CT);
@@ -917,7 +909,7 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
         span.task_start[n + 1] = span.task_start[n] + ord.ns * ord.nt;
     }
 
-    size_t doubles_2d = (size_t)patch_cursor * SR_RYS_COEFFS_2D * 2;
+    size_t doubles_2d = (size_t)patch_cursor * SR_RYS_PATCH_DOUBLES;
     size_t doubles_asymp = (size_t)asymp_slice_cursor * SR_RYS_NA * SR_RYS_DEG_A1 * 2;
     size_t total_doubles = doubles_2d + doubles_asymp;
 
@@ -945,7 +937,7 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
         LAUNCH_KERNEL(init_sr_rys_2d_kernel, grid2d, blk2d, 0, stream,
                       st.d_buf, new_desc, span);
     }
-    int total_asymp_tasks = (n_max_req - 1) * SR_RYS_NA;
+    int total_asymp_tasks = n_max_req * SR_RYS_NA;
     if (total_asymp_tasks > 0) {
         auto grid1d = make_grid((total_asymp_tasks + 63) / 64);
         auto blk1d = make_block(64);

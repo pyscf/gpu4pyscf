@@ -20,30 +20,32 @@
 #include <math.h>
 #include "gpu_compat.h"
 
-#define SR_RYS_MAX_ORDER    8
-#define SR_RYS_NROOTS_SUM   35   // sum_{n=2}^8 n
-#define SR_RYS_DEG_2D       7    // total degree a + b <= 7
-#define SR_RYS_NODES_2D     8    // 8x8 Chebyshev nodes per patch
-#define SR_RYS_COEFFS_2D    36   // (7+1)*(7+2)/2 simplex pairs
-#define SR_RYS_NA           34   // 1D asymptotic bins on a = sqrt(Y) in [0, 6.8]
-#define SR_RYS_DA           0.20
-#define SR_RYS_INV_DA       5.0
-#define SR_RYS_DEG_A        13
-#define SR_RYS_DEG_A1       14
+#define SR_RYS_MAX_ORDER      8
+#define SR_RYS_NROOTS_SUM     36   // sum_{n=1}^8 n
+#define SR_RYS_DEG_2D         7    // total degree a + b <= 7
+#define SR_RYS_NODES_2D       8    // 8x8 Chebyshev nodes per patch
+// Mixed-precision 416-byte patch layout (26 x 16B = 52 doubles stride):
+//   Slots  0..10 (11 x float4  = 176B): 21 high-degree (5 <= a+b <= 7) float2 pairs + 1 zero pad
+//   Slots 11..25 (15 x double2 = 240B): 15 low-degree  (0 <= a+b <= 4) double2 pairs
+#define SR_RYS_PATCH_SLOTS16  26
+#define SR_RYS_PATCH_DOUBLES  52
+#define SR_RYS_NA             34   // 1D asymptotic bins on a = sqrt(Y) in [0, 6.8]
+#define SR_RYS_DA             0.20
+#define SR_RYS_INV_DA         5.0
+#define SR_RYS_DEG_A          13
+#define SR_RYS_DEG_A1         14
 
-#define SR_RYS_CT           22.0
-#define SR_RYS_CL           0.35
-#define SR_RYS_Y_CUTOFF     44.0
-#define SR_RYS_KAB_CUTOFF   50.0
-#define SR_RYS_LOW_CORE     0.005
-#define SR_RYS_SQRTPIE4     0.88622692545275801365
+#define SR_RYS_CT             22.0
+#define SR_RYS_Y_CUTOFF       44.0
+#define SR_RYS_KAB_CUTOFF     50.0
+#define SR_RYS_LOW_CORE       0.0035
 
 struct SR_RysOrderDesc {
     int nt;
     int ns;
-    int patch_base;     // base index in double2 patches (each patch = SR_RYS_COEFFS_2D double2s)
+    int patch_base;     // base index in 416B patches (each patch = SR_RYS_PATCH_DOUBLES doubles)
     int asymp_base;     // base root-slice index in 1D asymptotic table
-    double tcut;        // 46.0 + 5.0 * n
+    double tcut;        // 35.0 + 5.0 * n
     double dtau;
     double inv_dtau;
     double sig_min;
@@ -70,68 +72,6 @@ size_t PBC_sr_rys_table_bytes(void);
 int PBC_eval_sr_rys_test(int n, int M, double omega,
                          const double *h_T, const double *h_low,
                          double *h_r, double *h_w, int *h_n_used);
-}
-
-__device__ __forceinline__
-double sr_rys_erfcx(double u)
-{
-#ifdef USE_SYCL
-    if (u < 4.0) {
-        return exp(u * u) * erfc(u);
-    }
-    double cf = u;
-    for (int k = 16; k >= 1; --k) {
-        cf = u + (0.5 * k) / cf;
-    }
-    return 0.56418958354775628695 / cf;
-#else
-    return erfcx(u);
-#endif
-}
-
-// Exact nroots = 1 short-range quadrature on [low, 1] (<= 6.7e-16 pre-exp moment error everywhere)
-__device__ __forceinline__
-void sr_rys_root1_core(double x, double low2, double one_m_low2, double low,
-                       double T, double exp_mY, double &r0, double &w0)
-{
-    if (T < 0.60) {
-        double inv_1plow = 1.0 / (1.0 + low);
-        double d = one_m_low2 * inv_1plow;
-        constexpr double gl_t[8] = {
-            1.98550717512318841695e-02, 1.01666761293186636017e-01, 2.37233795041835504591e-01, 4.08282678752175109960e-01,
-            5.91717321247824945551e-01, 7.62766204958164495409e-01, 8.98333238706813363983e-01, 9.80144928248768088075e-01
-        };
-        constexpr double gl_w[8] = {
-            5.06142681451881293331e-02, 1.11190517226687241026e-01, 1.56853322938943634535e-01, 1.81341891689180995106e-01,
-            1.81341891689180995106e-01, 1.56853322938943634535e-01, 1.11190517226687241026e-01, 5.06142681451881293331e-02
-        };
-        double m0 = 0.0;
-        double m1 = 0.0;
-#pragma unroll
-        for (int q = 0; q < 8; ++q) {
-            double t = gl_t[q];
-            double s = fma(d, t, low);
-            double z = T * t * fma(d, t, 2.0 * low) * inv_1plow;
-            double ez = 1.0;
-#pragma unroll
-            for (int k = 16; k >= 1; --k) {
-                ez = fma(-z, ez * (1.0 / k), 1.0);
-            }
-            double wq = gl_w[q] * ez;
-            m0 += wq;
-            m1 = fma(wq, s * s, m1);
-        }
-        r0 = m1 / m0;
-        w0 = d * exp_mY * m0;
-    } else {
-        double sx = sqrt(x);
-        double exp_mT = exp(-T);
-        double scaled_m0 = (SR_RYS_SQRTPIE4 / sx) * fma(-exp_mT, sr_rys_erfcx(sx), sr_rys_erfcx(low * sx));
-        double scaled_m1 = (scaled_m0 + low - exp_mT) / (2.0 * x);
-        r0 = scaled_m1 / scaled_m0;
-        w0 = exp_mY * scaled_m0;
-    }
-    (void)low2;
 }
 
 // Zero-array scalar 3-term Chebyshev evaluator for degree-13 1D asymptotic expansion
@@ -174,31 +114,83 @@ void sr_rys_eval_1d_cheb_pair(const double * __restrict__ c_pair, double uA,
 #endif
 }
 
-// Zero-array bivariate reverse-Horner evaluator for D=7 monomial simplex
-// Coefficients stored sequentially as a=7..0, b=(7-a)..0 (36 double2s, 70 FMAs, ~14 scalar regs)
+// Mixed-precision FP32+FP64 bivariate reverse-Horner evaluator (26 x 128-bit loads, 42 FFMA + 28 DFMA):
+//   f4[0..10] holds 21 high-degree (5 <= a+b <= 7) float2 pairs:
+//     f4[0] : (7,0), (6,1)
+//     f4[1] : (6,0), (5,2)
+//     f4[2] : (5,1), (5,0)
+//     f4[3] : (4,3), (4,2)
+//     f4[4] : (4,1), (3,4)
+//     f4[5] : (3,3), (3,2)
+//     f4[6] : (2,5), (2,4)
+//     f4[7] : (2,3), (1,6)
+//     f4[8] : (1,5), (1,4)
+//     f4[9] : (0,7), (0,6)
+//     f4[10]: (0,5), (pad=0)
+//   d2[0..14] (at offset +11*16B) holds 15 low-degree (0 <= a+b <= 4) double2 pairs:
+//     d2[0]     : (4,0)
+//     d2[1..2]  : (3,1), (3,0)
+//     d2[3..5]  : (2,2), (2,1), (2,0)
+//     d2[6..9]  : (1,3), (1,2), (1,1), (1,0)
+//     d2[10..14]: (0,4), (0,3), (0,2), (0,1), (0,0)
 __device__ __forceinline__
-void sr_rys_eval_2d_horner_pair(const double * __restrict__ c_pair,
-                                double uT, double uS,
-                                double &val_r, double &val_w)
+void sr_rys_eval_2d_mixed_pair(const double * __restrict__ patch_ptr,
+                               double uT, double uS,
+                               double &val_r, double &val_w)
 {
+    float uTf = (float)uT;
+    float uSf = (float)uS;
 #ifndef USE_SYCL
-    const double2 * __restrict__ p = (const double2 *)c_pair;
-    double2 c70 = __ldg(p + 0);
-    double vr = c70.x;
-    double vw = c70.y;
-    int idx = 1;
+    const float4 * __restrict__ pf = (const float4 *)patch_ptr;
+    const double2 * __restrict__ pd = (const double2 *)(patch_ptr + 22);
+
+    // Pure FP32 rows a = 7, 6, 5 (6 float2s in pf[0..2])
+    float4 q0 = __ldg(pf + 0); // (7,0), (6,1)
+    float4 q1 = __ldg(pf + 1); // (6,0), (5,2)
+    float4 q2 = __ldg(pf + 2); // (5,1), (5,0)
+
+    float vr32 = q0.x;
+    float vw32 = q0.y;
+    float s6r = fmaf(q0.z, uSf, q1.x);
+    float s6w = fmaf(q0.w, uSf, q1.y);
+    vr32 = fmaf(vr32, uTf, s6r);
+    vw32 = fmaf(vw32, uTf, s6w);
+
+    float s5r = fmaf(fmaf(q1.z, uSf, q2.x), uSf, q2.z);
+    float s5w = fmaf(fmaf(q1.w, uSf, q2.y), uSf, q2.w);
+    vr32 = fmaf(vr32, uTf, s5r);
+    vw32 = fmaf(vw32, uTf, s5w);
+
+    // Promote accumulated a=7..5 polynomial to FP64
+    double vr = (double)vr32;
+    double vw = (double)vw32;
+
+    int di = 0;
 #pragma unroll
-    for (int a = 6; a >= 0; --a) {
-        double2 cb0 = __ldg(p + idx);
-        double sr = cb0.x;
-        double sw = cb0.y;
-        ++idx;
+    for (int row = 0; row < 5; ++row) {
+        // row = 0..4 corresponds to a = 4 - row, each has exactly 3 float2s (6 floats) starting at float2 index 6 + 3*row
+        float sr_hi, sw_hi;
+        if ((row & 1) == 0) {
+            int q_idx = 3 + (3 * row) / 2;
+            float4 qa = __ldg(pf + q_idx);
+            float4 qb = __ldg(pf + q_idx + 1);
+            sr_hi = fmaf(fmaf(qa.x, uSf, qa.z), uSf, qb.x);
+            sw_hi = fmaf(fmaf(qa.y, uSf, qa.w), uSf, qb.y);
+        } else {
+            int q_idx = 3 + (3 * row - 1) / 2;
+            float4 qa = __ldg(pf + q_idx);
+            float4 qb = __ldg(pf + q_idx + 1);
+            sr_hi = fmaf(fmaf(qa.z, uSf, qb.x), uSf, qb.z);
+            sw_hi = fmaf(fmaf(qa.w, uSf, qb.y), uSf, qb.w);
+        }
+        double sr = (double)sr_hi;
+        double sw = (double)sw_hi;
 #pragma unroll
-        for (int b = 1; b <= 7 - a; ++b) {
-            double2 cb = __ldg(p + idx);
-            sr = fma(sr, uS, cb.x);
-            sw = fma(sw, uS, cb.y);
-            ++idx;
+        for (int k = 0; k <= row; ++k) {
+            double2 db = __ldg(pd + di);
+            sr = fma(sr, uS, db.x);
+            sw = fma(sw, uS, db.y);
+            ++di;
         }
         vr = fma(vr, uT, sr);
         vw = fma(vw, uT, sw);
@@ -206,17 +198,24 @@ void sr_rys_eval_2d_horner_pair(const double * __restrict__ c_pair,
     val_r = vr;
     val_w = vw;
 #else
-    double vr = c_pair[0];
-    double vw = c_pair[1];
-    int idx = 1;
-    for (int a = 6; a >= 0; --a) {
-        double sr = c_pair[2 * idx + 0];
-        double sw = c_pair[2 * idx + 1];
-        ++idx;
-        for (int b = 1; b <= 7 - a; ++b) {
-            sr = fma(sr, uS, c_pair[2 * idx + 0]);
-            sw = fma(sw, uS, c_pair[2 * idx + 1]);
-            ++idx;
+    const float *pf = (const float *)patch_ptr;
+    const double *pd = patch_ptr + 22;
+    float vr32 = pf[0], vw32 = pf[1];
+    vr32 = fmaf(vr32, uTf, fmaf(pf[2], uSf, pf[4]));
+    vw32 = fmaf(vw32, uTf, fmaf(pf[3], uSf, pf[5]));
+    vr32 = fmaf(vr32, uTf, fmaf(fmaf(pf[6], uSf, pf[8]), uSf, pf[10]));
+    vw32 = fmaf(vw32, uTf, fmaf(fmaf(pf[7], uSf, pf[9]), uSf, pf[11]));
+    double vr = (double)vr32, vw = (double)vw32;
+    int fi = 12, di = 0;
+    for (int a = 4; a >= 0; --a) {
+        float sr32 = fmaf(fmaf(pf[fi], uSf, pf[fi+2]), uSf, pf[fi+4]);
+        float sw32 = fmaf(fmaf(pf[fi+1], uSf, pf[fi+3]), uSf, pf[fi+5]);
+        fi += 6;
+        double sr = (double)sr32, sw = (double)sw32;
+        for (int b = 4 - a; b >= 0; --b) {
+            sr = fma(sr, uS, pd[di]);
+            sw = fma(sw, uS, pd[di+1]);
+            di += 2;
         }
         vr = fma(vr, uT, sr);
         vw = fma(vw, uT, sw);
@@ -239,9 +238,14 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
         }
     }
 
-    double omega2 = omega * omega;
-    double inv_denom = 1.0 / (omega2 + theta);
-    double low2 = omega2 * inv_denom;
+    double abs_om = fabs(omega);
+    double omega2 = abs_om * abs_om;
+    double s_tot = omega2 + theta;
+    double inv_s = rsqrt(s_tot);
+    inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
+    double inv_denom = inv_s * inv_s;
+    double low = abs_om * inv_s;
+    double low2 = low * low;
     double one_m_low2 = theta * inv_denom;
     double x = theta * rr;
     double Y = low2 * x;
@@ -254,21 +258,8 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
         return 0;
     }
 
-    if (n_sr == 1) {
-        if (rt_id == 0) {
-            double exp_mY = WITH_EXP_MY ? (exp(-Y) * sr_factor) : sr_factor;
-            double T = one_m_low2 * x;
-            double low = sqrt(low2);
-            double r0, w0;
-            sr_rys_root1_core(x, low2, one_m_low2, low, T, exp_mY, r0, w0);
-            rw[0] = r0;
-            rw[block_size] = w0;
-        }
-        return (rt_id == 0) ? 1 : 0;
-    }
-
     if (n_sr > desc.n_max_active) {
-        rys_roots_rs(2 * n_sr, theta, rr, -fabs(omega), rw, block_size, rt_id, stride);
+        rys_roots_rs(2 * n_sr, theta, rr, -abs_om, rw, block_size, rt_id, stride);
         if (!WITH_EXP_MY || sr_factor != 1.0) {
             double scale = (WITH_EXP_MY ? 1.0 : exp(Y)) * sr_factor;
             for (int r = rt_id; r < 2 * n_sr; r += stride) {
@@ -301,9 +292,8 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
         return (rt_id < n_sr) ? n_sr : 0;
     }
 
-    double low = sqrt(low2);
     if ((desc.allow_fallback || !WITH_EXP_MY) && (low < ord.low_lo || low > ord.low_hi)) {
-        rys_roots_rs(2 * n_sr, theta, rr, -fabs(omega), rw, block_size, rt_id, stride);
+        rys_roots_rs(2 * n_sr, theta, rr, -abs_om, rw, block_size, rt_id, stride);
         if (!WITH_EXP_MY || sr_factor != 1.0) {
             double scale = (WITH_EXP_MY ? 1.0 : exp(Y)) * sr_factor;
             for (int r = rt_id; r < 2 * n_sr; r += stride) {
@@ -328,13 +318,14 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
         if (is_ >= ord.ns) is_ = ord.ns - 1;
         double uS = (sig_rel - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
 
-        double w_scale = (one_m_low2 / (1.0 + low)) * exp_mY;
+        double w_low_fac = (low <= 0.90) ? (1.0 - low) : (one_m_low2 / (1.0 + low));
+        double w_scale = w_low_fac * exp_mY;
 
         for (int r = rt_id; r < n_sr; r += stride) {
             size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
-            const double * __restrict__ c_pair = desc.table_2d + patch_idx * (SR_RYS_COEFFS_2D * 2);
+            const double * __restrict__ c_pair = desc.table_2d + patch_idx * SR_RYS_PATCH_DOUBLES;
             double vr, vw;
-            sr_rys_eval_2d_horner_pair(c_pair, uT, uS, vr, vw);
+            sr_rys_eval_2d_mixed_pair(c_pair, uT, uS, vr, vw);
             rw[(2 * r) * block_size] = fma(one_m_low2, vr, low2);
             rw[(2 * r + 1) * block_size] = w_scale * vw;
         }
@@ -343,25 +334,104 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     return 0;
 }
 
-// Register-resident nroots = 1 with precomputed (low2, one_m_low2, low) outside image loop
+// Precomputed per-(ai, aj, ak) state for register-resident nroots = 1 across lattice images
+struct SR_RysPre1 {
+    double low2;
+    double one_m_low2;
+    double w_low_fac;
+    double uS;
+    const double *row0;
+    const double *asymp_base;
+    int nt;
+    double tcut;
+    double dtau;
+    double inv_dtau;
+    int in_band;
+};
+
 __device__ __forceinline__
-int sr_rys_root1_pre(double theta, double rr, double low2, double one_m_low2, double low,
-                     double Kab, double &r0, double &w0_with_kab)
+void sr_rys_precompute1(double theta, double abs_om, double omega2, const SR_RysTableDesc &desc, SR_RysPre1 &pre)
 {
-    double x = theta * rr;
-    double Y = low2 * x;
-    if (Kab + Y > SR_RYS_Y_CUTOFF || one_m_low2 <= 1e-15) {
-        r0 = low2;
-        w0_with_kab = 0.0;
-        return 0;
+    double s_tot = omega2 + theta;
+    double inv_s = rsqrt(s_tot);
+    inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
+    double inv_denom = inv_s * inv_s;
+    double low = abs_om * inv_s;
+    pre.low2 = low * low;
+    pre.one_m_low2 = theta * inv_denom;
+    pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
+    const SR_RysOrderDesc &ord = desc.ord[1];
+    pre.nt = ord.nt;
+    pre.tcut = ord.tcut;
+    pre.dtau = ord.dtau;
+    pre.inv_dtau = ord.inv_dtau;
+    pre.asymp_base = desc.table_asymp + ((size_t)ord.asymp_base * SR_RYS_NA * SR_RYS_DEG_A1) * 2;
+    if (desc.n_max_active >= 1 && (!desc.allow_fallback || (low >= ord.low_lo && low <= ord.low_hi))) {
+        pre.in_band = 1;
+        double sig = sqrt(low);
+        double sig_rel = sig - ord.sig_min;
+        int is_ = (int)(sig_rel * ord.inv_dsig);
+        if (is_ < 0) is_ = 0;
+        if (is_ >= ord.ns) is_ = ord.ns - 1;
+        pre.uS = (sig_rel - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
+        size_t base0 = (size_t)ord.patch_base + (size_t)is_ * ord.nt;
+        pre.row0 = desc.table_2d + base0 * SR_RYS_PATCH_DOUBLES;
+    } else {
+        pre.in_band = 0;
+        pre.uS = 0.0;
+        pre.row0 = nullptr;
     }
-    double T = one_m_low2 * x;
-    double exp_mKY = exp(-(Kab + Y));
-    sr_rys_root1_core(x, low2, one_m_low2, low, T, exp_mKY, r0, w0_with_kab);
-    return 1;
 }
 
-// Compact precomputed per-(ai, aj, ak) state for nroots = 2 (no ty[8] array — only scalar uS!)
+__device__ __forceinline__
+int sr_rys_roots1_eval(double theta, double rr, double omega, double Kab,
+                       const SR_RysPre1 &pre, double r_out[2], double w_out[2])
+{
+    double x = theta * rr;
+    double Y = pre.low2 * x;
+    if (Kab + Y > SR_RYS_Y_CUTOFF || pre.one_m_low2 <= 1e-15) {
+        return 0;
+    }
+    double T = pre.one_m_low2 * x;
+    double exp_mKY = exp(-(Kab + Y));
+    if (T >= pre.tcut) {
+        double a = sqrt(Y);
+        int ia = (int)(a * SR_RYS_INV_DA);
+        if (ia >= SR_RYS_NA) ia = SR_RYS_NA - 1;
+        double uA = (a - ia * SR_RYS_DA) * (2.0 * SR_RYS_INV_DA) - 1.0;
+        double inv_x = 1.0 / x;
+        const double * __restrict__ c0 = pre.asymp_base + ((size_t)ia * SR_RYS_DEG_A1) * 2;
+        double vr0, vw0;
+        sr_rys_eval_1d_cheb_pair(c0, uA, vr0, vw0);
+        r_out[0] = fma(vr0, inv_x, pre.low2);
+        w_out[0] = exp_mKY * sqrt(inv_x) * vw0;
+        return 1;
+    }
+    if (__builtin_expect(pre.in_band, 1)) {
+        double tau = T / (T + SR_RYS_CT);
+        int it = (int)(tau * pre.inv_dtau);
+        if (it < 0) it = 0;
+        if (it >= pre.nt) it = pre.nt - 1;
+        double uT = (tau - it * pre.dtau) * (2.0 * pre.inv_dtau) - 1.0;
+        size_t off = (size_t)it * SR_RYS_PATCH_DOUBLES;
+        double vr0, vw0;
+        sr_rys_eval_2d_mixed_pair(pre.row0 + off, uT, pre.uS, vr0, vw0);
+        r_out[0] = fma(pre.one_m_low2, vr0, pre.low2);
+        w_out[0] = pre.w_low_fac * exp_mKY * vw0;
+        return 1;
+    } else {
+        double rw_loc[4];
+        rys_roots_rs(2, theta, rr, -fabs(omega), rw_loc, 1, 0, 1);
+        double exp_mK = exp(-Kab);
+        r_out[0] = rw_loc[0];
+        w_out[0] = rw_loc[1] * exp_mK;
+        r_out[1] = rw_loc[2];
+        w_out[1] = rw_loc[3] * exp_mK;
+        return 2;
+    }
+}
+
+// Compact precomputed per-(ai, aj, ak) state for nroots = 2
 struct SR_RysPre2 {
     double low2;
     double one_m_low2;
@@ -378,13 +448,16 @@ struct SR_RysPre2 {
 };
 
 __device__ __forceinline__
-void sr_rys_precompute2(double theta, double omega2, const SR_RysTableDesc &desc, SR_RysPre2 &pre)
+void sr_rys_precompute2(double theta, double abs_om, double omega2, const SR_RysTableDesc &desc, SR_RysPre2 &pre)
 {
-    double inv_denom = 1.0 / (omega2 + theta);
-    pre.low2 = omega2 * inv_denom;
+    double s_tot = omega2 + theta;
+    double inv_s = rsqrt(s_tot);
+    inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
+    double inv_denom = inv_s * inv_s;
+    double low = abs_om * inv_s;
+    pre.low2 = low * low;
     pre.one_m_low2 = theta * inv_denom;
-    double low = sqrt(pre.low2);
-    pre.w_low_fac = pre.one_m_low2 / (1.0 + low);
+    pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
     const SR_RysOrderDesc &ord = desc.ord[2];
     pre.nt = ord.nt;
     pre.tcut = ord.tcut;
@@ -401,8 +474,8 @@ void sr_rys_precompute2(double theta, double omega2, const SR_RysTableDesc &desc
         pre.uS = (sig_rel - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
         size_t base0 = (size_t)ord.patch_base + (size_t)is_ * ord.nt;
         size_t base1 = (size_t)ord.patch_base + (size_t)(ord.ns + is_) * ord.nt;
-        pre.row0 = desc.table_2d + base0 * (SR_RYS_COEFFS_2D * 2);
-        pre.row1 = desc.table_2d + base1 * (SR_RYS_COEFFS_2D * 2);
+        pre.row0 = desc.table_2d + base0 * SR_RYS_PATCH_DOUBLES;
+        pre.row1 = desc.table_2d + base1 * SR_RYS_PATCH_DOUBLES;
     } else {
         pre.in_band = 0;
         pre.uS = 0.0;
@@ -447,10 +520,10 @@ int sr_rys_roots2_eval(double theta, double rr, double omega, double Kab,
         if (it >= pre.nt) it = pre.nt - 1;
         double uT = (tau - it * pre.dtau) * (2.0 * pre.inv_dtau) - 1.0;
         double w_scale = pre.w_low_fac * exp_mKY;
-        size_t off = (size_t)it * (SR_RYS_COEFFS_2D * 2);
+        size_t off = (size_t)it * SR_RYS_PATCH_DOUBLES;
         double vr0, vw0, vr1, vw1;
-        sr_rys_eval_2d_horner_pair(pre.row0 + off, uT, pre.uS, vr0, vw0);
-        sr_rys_eval_2d_horner_pair(pre.row1 + off, uT, pre.uS, vr1, vw1);
+        sr_rys_eval_2d_mixed_pair(pre.row0 + off, uT, pre.uS, vr0, vw0);
+        sr_rys_eval_2d_mixed_pair(pre.row1 + off, uT, pre.uS, vr1, vw1);
         r_out[0] = fma(pre.one_m_low2, vr0, pre.low2);
         w_out[0] = w_scale * vw0;
         r_out[1] = fma(pre.one_m_low2, vr1, pre.low2);
