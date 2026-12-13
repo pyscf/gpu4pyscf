@@ -570,6 +570,7 @@ add_subdirectory(gvhf-md)
 add_subdirectory(pbc)
 add_subdirectory(multigrid)
 add_subdirectory(ecp)
+add_subdirectory(sgx)
 
 # Python imports this value before initializing backend-specific modules.
 file(GENERATE OUTPUT "${PROJECT_SOURCE_DIR}/../_build_config.py"
