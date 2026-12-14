@@ -102,7 +102,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
             else:
                 assert ni.libxc.is_nlc(ks.nlc)
                 xc = ks.nlc
-            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm)
+            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm, vv10_emulation_mode = ks._vv10_emulation_mode)
 
             exc += enlc
             vxc += vnlc
@@ -280,6 +280,8 @@ class KohnShamDFT(rks.KohnShamDFT):
 ##################################################
 # don't modify the following attributes, they are not input options
         self._numint = numint.NumInt()
+
+        self._vv10_emulation_mode = numint.VV10EmulationMode.FULL_DOUBLE
 
     @property
     def omega(self):

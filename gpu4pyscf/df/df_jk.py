@@ -324,7 +324,7 @@ class _DFHF:
                     else:
                         assert ni.libxc.is_nlc(self.nlc)
                         xc = self.nlc
-                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm)
+                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm, vv10_emulation_mode=self._vv10_emulation_mode)
                     exc += enlc
                     vxc += vnlc
                     log.debug('nelec with nlc grids = %s', n)
@@ -368,7 +368,7 @@ class _DFHF:
                     else:
                         assert ni.libxc.is_nlc(self.nlc)
                         xc = self.nlc
-                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm)
+                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm, vv10_emulation_mode=self._vv10_emulation_mode)
                     exc += enlc
                     vxc += vnlc
                     log.debug('nelec with nlc grids = %s', n)
@@ -418,8 +418,7 @@ class _DFHF:
                         else:
                             assert ni.libxc.is_nlc(self.nlc)
                             xc = self.nlc
-                        n_nlc, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm,
-                                                      hermi=hermi, max_memory=max_memory)
+                        n_nlc, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm, hermi=hermi, max_memory=max_memory, vv10_emulation_mode=self._vv10_emulation_mode)
                         exc += enlc
                         vxc += vnlc
                         log.debug('nelec with nlc grids = %s', n_nlc)
