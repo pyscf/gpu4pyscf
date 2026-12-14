@@ -330,7 +330,9 @@ class SSCS(lib.StreamObject):
         cell = self.cell
         dm = cp.asarray(dm)
         single = dm.ndim == 2
-        kpts = kpts.reshape(-1, 3)
+        if hasattr(kpts, 'kpts'):
+            kpts = kpts.kpts
+        kpts = cp.asnumpy(kpts).reshape(-1, 3)
         dms = dm[None] if single else dm
         if dms.shape != (len(kpts), cell.nao, cell.nao):
             raise ValueError('Expected restricted density matrices matching kpts.')
