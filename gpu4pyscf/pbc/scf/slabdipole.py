@@ -24,7 +24,7 @@ from gpu4pyscf.lib.cupy_helper import tag_array
 from gpu4pyscf.pbc.lib.kpts_helper import _normalize_kpts
 
 
-def slab_dipole_correction(mf, z0=None, cut=None, rho_tol=1e-5, width=0.):
+def slab_dipole_correction(mf, *, cut=None, rho_tol=1e-5, width=0.):
     r'''Remove the artificial electric field between periodically repeated slabs.
     Apply self-consistent slab dipole corrections to the given mf object in place.
 
@@ -48,16 +48,6 @@ def slab_dipole_correction(mf, z0=None, cut=None, rho_tol=1e-5, width=0.):
             region separating slab images.
             The slab normal is always z. The third lattice vector must lie
             along the positive z-axis, and the other two must lie in the xy plane.
-
-        z0: Position along z where the correction potential is zero, in Bohr.
-            Changing z0 shifts the potential by a constant; it does not move
-            the jump or change the correction field. It shifts orbital
-            energies but leaves the self-consistent density and total energy
-            unchanged.
-            If z0=None, the potential zero is automatically chosen so that the
-            correction potential averages to zero over the integration grid.
-            gate_charge sets z0=(cut+L/2) % L to reproduce the analytic
-            zero-cell-integral potential in Brumme Eq. (7).
 
         cut: Position of the potential jump along z, in Bohr.
             This is a position within the cell.
@@ -88,10 +78,11 @@ def slab_dipole_correction(mf, z0=None, cut=None, rho_tol=1e-5, width=0.):
         and mf.dipole_z0 gives the position where the correction potential is zero.
         veff.dipole stores the charge dipole and veff.edip stores the correction energy.
 
-        The dipole and correction energy use wrapped coordinates centered
-        half a cell away from cut. Changing z0 only changes the potential
-        reference; it does not change these coordinates or the calculated
-        dipole.
+        The potential reference is chosen automatically: its zero is
+        (cut+L/2) % L, with zero analytic cell average (also for finite width).
+        This is the Brumme convention used by gate_charge, independent of the
+        integration grid. No extra constant is added to the density derivative
+        of the correction energy.
 
         Setting gradient.grid_response=True with Becke grids raises NotImplementedError.
 
@@ -113,7 +104,6 @@ def slab_dipole_correction(mf, z0=None, cut=None, rho_tol=1e-5, width=0.):
         raise ValueError('rho_tol must be positive')
     if not isinstance(mf, SlabDipoleCorrection):
         lib.set_class(mf, (SlabDipoleCorrection, mf.__class__))
-    mf.z0 = z0
     mf.cut = cut                 # Explicit cut is in Bohr and persists on reset.
     mf.dipole_width = width
     mf.dipole_rho_tol = rho_tol
@@ -233,7 +223,7 @@ class SlabDipoleCorrection:
     __name_mixin__ = 'Dipole'
 
     _keys = {
-        'z0', 'cut', 'dipole_rho_tol', 'dipole_width',
+        'cut', 'dipole_rho_tol', 'dipole_width',
         'dipole_cut', 'dipole_z0', 'dipole_offset',
     }
 
@@ -289,12 +279,8 @@ class SlabDipoleCorrection:
         # of the discretized correction energy, including the k-point weight.
         ni = numint.KNumInt()
         position = None
-        z_sum = cp.asarray(0.)
-        weight_sum = cp.asarray(0.)
         for ao_kpts, weight, coords in ni.block_loop(cell, grids, kpts=kpts):
             zw = _sawtooth(coords[:, 2], cut, length, width) * weight
-            z_sum += zw.sum()
-            weight_sum += weight.sum()
             if position is None:
                 position = cp.zeros(dm_charge.shape, dtype=ao_kpts.dtype)
             for k, ao in enumerate(ao_kpts):
@@ -313,20 +299,14 @@ class SlabDipoleCorrection:
         v_dip = -field * position
         if not is_kpts:
             v_dip = v_dip[0]
-        self.dipole_offset = (
-            float(z_sum / weight_sum) if self.z0 is None else
-            float(_sawtooth(self.z0, cut, length, width)))
-        offset = self.dipole_offset
-        self.dipole_z0 = ((cut + length/2 + offset) % length if self.z0 is None
-                          else self.z0 % length)
-        # A constant real-space potential is offset * S, not offset * I.
-        overlap = self.get_ovlp(cell, kpts if is_kpts else kpts.kpts[0])
-        v_dip += field * offset * overlap
+        # Analytic zero-cell-average gauge, without a grid-dependent shift.
+        self.dipole_offset = 0.
+        self.dipole_z0 = (cut + length/2) % length
         out = tag_array(veff + v_dip, **veff.__dict__)
         out.exc = veff.exc + edip
         out.edip = edip
         out.dipole = dipole
-        out.dipole_offset = offset
+        out.dipole_offset = self.dipole_offset
         logger.info(self, 'Dipole correction: E = %.10g, p = %.6g, '
                     'cut = %.6g, z0 = %.6g Bohr',
                     edip, dipole, cut, self.dipole_z0)
