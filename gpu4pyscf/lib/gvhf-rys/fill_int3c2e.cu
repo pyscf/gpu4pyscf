@@ -1596,9 +1596,8 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, double *pool,
                  int to_sph, cudaStream_t stream)
 {
     cudaFuncSetAttribute(int3c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * POOL_SIZE);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
     auto blocks = make_grid(workers);

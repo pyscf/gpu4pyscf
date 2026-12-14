@@ -873,9 +873,8 @@ int RYS_build_j(double *vj, double *dm, int n_dm, int nao,
         npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
         NULL, NULL, dm_cond, cutoff};
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
 
     JKMatrix jk = {vj, NULL, dm, n_dm, 0, omega};

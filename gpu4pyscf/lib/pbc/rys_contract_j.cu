@@ -519,9 +519,8 @@ int PBC_build_j(double *vj, double *dm, int n_dm, int nao,
     jmat.lr_factor = 0;
     jmat.sr_factor = 1;
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int)*3, stream);
 

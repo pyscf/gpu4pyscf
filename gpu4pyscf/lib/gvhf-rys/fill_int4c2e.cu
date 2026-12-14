@@ -414,9 +414,8 @@ int RYS_fill_int4c2e(double *out, int nao_pairs,
         NULL, NULL, NULL, cutoff,
         ntiles_i, ntiles_j, ntiles_k, ntiles_l};
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 
