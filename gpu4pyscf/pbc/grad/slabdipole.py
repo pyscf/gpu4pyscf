@@ -86,8 +86,9 @@ def dipole_grad(grad, dm, kpts=None):
         cell.atom_coords()[:, 2], cut, length, mf.dipole_width).get()
     de = field * dp
 
-    # Add the potential gauge shift.
-    de += field * mf.dipole_offset * ovlp_derivatives(cell, dm, kpts)[:-3]
+    # GCSCF uses the gate reference; ordinary dipole corrections have no shift.
+    if mf.dipole_offset != 0:
+        de += field * mf.dipole_offset * ovlp_derivatives(cell, dm, kpts)[:-3]
     return de
 
 
