@@ -564,6 +564,10 @@ class SRInt3c2eOpt:
         auxcell = self.auxcell
         bvk_ncells = np.prod(self.bvkmesh)
 
+        # Keep allow_fallback=False whenever all basis combinations fit in the 1*n
+        # SR table; enabling it unconditionally forces short_range=True (2*nroots
+        # shared-memory rw slots), which halves nsp_per_block on high-L triplets
+        # such as (0,0|3), (2,1|3), and (1,0|4), and adds a per-image block barrier.
         allow_fallback = _configure_sr_rys_bounds(cell, auxcell, self.omega)
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
             gout_width=GOUT_WIDTH, cache_cart_idx=True, short_range=allow_fallback)
@@ -865,7 +869,14 @@ def _shell_exp_bounds_by_l(mol, l_cap):
     return exp_min, exp_max
 
 def _configure_sr_rys_bounds(cell, auxcell, omega):
-    '''Compute exact per-order [low_min(n), low_max(n)] bounds for 3c2e+2c2e and configure GPU SR table.'''
+    '''Compute exact per-order [low_min(n), low_max(n)] bounds for 3c2e+2c2e and configure GPU SR table.
+
+    Returns allow_fallback (bool). Keeping allow_fallback=False when all orders fit in the
+    1*n table (n <= 8, low_min >= 0.0035) avoids three runtime penalties even when no triplet
+    actually falls back: (1) 2*nroots shared-memory rw allocation that halves nsp_per_block on
+    some (li,lj|lk) triplets, (2) an extra __syncthreads_or barrier per primitive-image step,
+    and (3) preventing idle gout_id >= nroots lanes from exiting sr_rys_roots_coop early.
+    '''
     om = abs(float(omega))
     if om == 0.0:
         return True

@@ -287,6 +287,8 @@ while (1) {
                                 if (!__syncthreads_or(r_used > 0)) {
                                     continue;
                                 }
+                                // Fallback check is gated by host-proven allow_fallback so in-band runs
+                                // skip this extra block-wide barrier and keep 1*nroots shared-memory rw.
                                 if (sr_desc.allow_fallback && __syncthreads_or(r_used > nroots)) {
                                     if (r_used <= nroots) {
                                         for (int r = nroots + gout_id; r < 2 * nroots; r += gout_stride) {

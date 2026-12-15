@@ -690,7 +690,11 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
                 }
             }
         }
-        // Transform H = M7^T * C * M7 in 106-bit sr_dd and store in reverse-Horner order: a=7..0, b=(7-a)..0
+        // Project Chebyshev C -> reverse-Horner monomials H = M7^T * C * M7 in 106-bit sr_dd
+        // (a=7..0, b=(7-a)..0). Monomial Horner avoids local tx[8]/ty[8] arrays and eliminates
+        // register spills in pbc_int3c2e_latsum23_kernel. High-degree terms (5 <= a+b <= 7) have
+        // |H_{a,b}| <= 7.2e-9 on every patch, so storing them in FP32 adds <= 4.3e-16 error while
+        // shrinking each patch from 576B (36 double2) to 416B (11 float4 + 15 double2, -27.8%).
         sr_dd Tr[8][8];
         sr_dd Tw[8][8];
         for (int ka = 0; ka <= 7; ++ka) {
@@ -799,6 +803,9 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, SR_RysTa
             Cz[k] = cz;
             Cw[k] = cw;
         }
+        // Project degree-9 Chebyshev fit to monomials h = M9^T * c in 106-bit sr_dd and pack
+        // into 128B (1 cache line): degrees 9..6 in 2x float4 (32B) + degrees 5..0 in 6x double2 (96B).
+        // Total 1D table across n=1..8 (36 slices x 58 bins) is 267 KB (~109 KB active for n<=5, L1-friendly).
         double *out_bin = table_asymp + (((size_t)(asymp_base + r) * SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES);
         float *out_f32 = (float *)out_bin;
         double *out_f64 = out_bin + 4;

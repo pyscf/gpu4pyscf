@@ -58,6 +58,11 @@ struct SR_RysTableDesc {
     const double *table_2d;
     const double *table_asymp;
     int n_max_active;
+    // Automatically configured on host: 0 when all basis pairs are guaranteed in-band
+    // (n <= SR_RYS_MAX_ORDER, low >= SR_RYS_LOW_CORE). Always setting 1 incurs overhead even
+    // without actual fallbacks: 2*nroots shared-memory rw capacity (halving nst_per_block on
+    // several triplets), an extra __syncthreads_or barrier per image, and blocking early exit
+    // of idle rt_id >= n_sr lanes.
     int allow_fallback;
     SR_RysOrderDesc ord[SR_RYS_MAX_ORDER + 1];
 };
@@ -73,7 +78,9 @@ int PBC_eval_sr_rys_test(int n, int M, double omega,
                          double *h_r, double *h_w, int *h_n_used);
 }
 
-// 128B cache-line-aligned mixed-precision degree-9 monomial reverse-Horner 1D asymptotic evaluator (2x float4 + 6x double2)
+// 128B single-cache-line mixed-precision degree-9 monomial reverse-Horner evaluator for T >= tcut:
+//   2x float4 (deg 9..6, 6 FFMA on FP32 pipe) + 6x double2 (deg 5..0, 12 DFMA on FP64 pipe).
+// Replaces degree-13 3-term Chebyshev recurrence (14 -> 8 128-bit loads, 39 -> 12 DFMA, 0 local arrays).
 __device__ __forceinline__
 void sr_rys_eval_1d_cheb_pair(const double * __restrict__ c_bin, double uA,
                               double &val_z, double &val_w)
@@ -111,7 +118,8 @@ void sr_rys_eval_1d_cheb_pair(const double * __restrict__ c_bin, double uA,
 #endif
 }
 
-// Mixed-precision FP32+FP64 bivariate reverse-Horner evaluator (26 x 128-bit loads, 42 FFMA + 28 DFMA):
+// Mixed-precision FP32+FP64 bivariate reverse-Horner evaluator (26 x 128-bit loads = 416B, 0 local arrays):
+// Offloads 60% of polynomial FMAs (42/70) to the idle FP32 pipe while keeping <= 4.3e-16 quantization error:
 //   f4[0..10] holds 21 high-degree (5 <= a+b <= 7) float2 pairs:
 //     f4[0] : (7,0), (6,1)
 //     f4[1] : (6,0), (5,2)
@@ -229,6 +237,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
                       double * __restrict__ rw, int block_size, int rt_id, int stride,
                       double sr_factor = 1.0, double Kab = 0.0)
 {
+    // Gate idle lanes (rt_id >= n_sr) before FP64/MUFU ops when 2*n fallback cannot trigger.
     if (WITH_EXP_MY && !desc.allow_fallback && n_sr <= desc.n_max_active) {
         if (rt_id >= n_sr) {
             return 0;
@@ -238,6 +247,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     double abs_om = fabs(omega);
     double omega2 = abs_om * abs_om;
     double s_tot = omega2 + theta;
+    // 1-step Newton-refined rsqrt(omega^2 + theta) computes both low and 1/(omega^2 + theta) without FP64 div/sqrt.
     double inv_s = rsqrt(s_tot);
     inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
     double inv_denom = inv_s * inv_s;
@@ -324,6 +334,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
         if (is_ >= ord.ns) is_ = ord.ns - 1;
         double uS = (sig_rel - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
 
+        // Avoid 1 - low cancellation near low -> 1 while skipping FP64 division on the common low <= 0.90 branch.
         double w_low_fac = (low <= 0.90) ? (1.0 - low) : (one_m_low2 / (1.0 + low));
         double w_scale = w_low_fac * exp_mY;
 
