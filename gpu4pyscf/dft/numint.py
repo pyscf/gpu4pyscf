@@ -344,7 +344,7 @@ def eval_rho4(mol, ao, mo0, mo1, non0tab=None, xctype='LDA', hermi=0,
     t0 = log.timer_debug2('contract rho', *t0)
     return rho
 
-def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode):
+def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE):
     assert isinstance(vv10_emulation_mode, VV10EmulationMode)
 
     kappa_prefactor = nlc_pars[0] * 1.5 * np.pi * (9 * np.pi)**(-1.0/6.0)
