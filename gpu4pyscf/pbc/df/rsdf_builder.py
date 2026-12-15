@@ -43,7 +43,7 @@ from gpu4pyscf.df.int3c2e_bdiv import libvhf_rys
 from gpu4pyscf.pbc.df import ft_ao, int3c2e
 from gpu4pyscf.pbc.df.aft import _get_ZSI, _fake_nuc
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, kk_adapted_iter, conj_kpts, _normalize_kpts, _get_kmesh,
+    kpts_to_bvkmesh, kk_adapted_iter, conjugate_kmesh_indices, _normalize_kpts, _get_kmesh,
     _as_kpts_array)
 from gpu4pyscf.pbc.tools.pbc import get_coulG, _Gv_wrap_around
 from gpu4pyscf.gto.mole import extract_pgto_params, SortedGTO
@@ -104,7 +104,7 @@ def build_cderi(cell, auxcell, kpts=None, bvkmesh=None, j_only=False,
         assert len(kpt_iters) == len(cderi)
 
     pair_address = cp.asarray(cderi_idx[0], dtype=np.int32)
-    conj_mapping = cp.asarray(conj_kpts(kmesh, with_gamma_point), dtype=np.int32)
+    conj_mapping = cp.asarray(conjugate_kmesh_indices(kmesh, with_gamma_point), dtype=np.int32)
     bvkmesh_Ls = cp.asarray(translation_vectors_for_kmesh(cell, bvkmesh, True))
     expLk = cp.exp(1j*bvkmesh_Ls.dot(cp.asarray(kpts).T))
     nao = cell.nao
@@ -1041,7 +1041,7 @@ def _unpack_cderi_v2(cderi_compressed, pair_address, kj_idx, conj_mapping,
             ki_idx, kj_idx = np.where(kk_conserv == k_idx)
         conj_mapping (ndarray):
             Orbital k-point indices mapping k to -k modulo reciprocal lattice
-            vectors, as returned by pbc.lib.kpts_helper.conj_kpts.
+            vectors, as returned by pbc.lib.kpts_helper.conjugate_kmesh_indices.
         axis (int):
             which index to apply the real-space to k-index transformation.
             If axis=0, transform i in (ij|k) with conj(exp(L*k)). If axis=1,

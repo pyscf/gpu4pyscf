@@ -41,7 +41,7 @@ from gpu4pyscf.pbc.df import rsdf_builder, df_jk, df_jk_real
 from gpu4pyscf.pbc.df.aft import AFTDF
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, reset_kpts, fft_matrix, conj_kpts, _normalize_kpts,
+    kpts_to_bvkmesh, reset_kpts, fft_matrix, conjugate_kmesh_indices, _normalize_kpts,
     _get_kmesh)
 
 
@@ -193,7 +193,8 @@ class GDF(lib.StreamObject):
             expLk = fft_matrix(kmesh, with_gamma_point)
             nao = cell.nao
             kk_conserv = k2gamma.double_translation_indices(kmesh)
-            conj_mapping = cp.asarray(conj_kpts(kmesh, with_gamma_point), dtype=np.int32)
+            conj_mapping = cp.asarray(
+                conjugate_kmesh_indices(kmesh, with_gamma_point), dtype=np.int32)
             out_buf = out
 
         cderi_buf = out

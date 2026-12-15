@@ -51,8 +51,9 @@ from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.dft import numint
 from gpu4pyscf.pbc import tools
 from gpu4pyscf.pbc.tools import get_coulG, ke_to_mesh, mesh_to_ke
+from gpu4pyscf.pbc.lib.kpts import KPointSampling
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, fft_matrix, _normalize_kpts, _get_kmesh)
+    kpts_to_bvkmesh, fft_matrix, _normalize_kpts, _get_kmesh, _as_kpts_array)
 from gpu4pyscf.pbc.df.fft_jk import _format_dms, _format_jks
 from gpu4pyscf.pbc.df.aft import _get_ZSI
 from gpu4pyscf.gto.mole import (
@@ -353,8 +354,6 @@ _eval_density = _eval_density_v2
 def _eval_rhoG(ni, dm_kpts, hermi=1, kpts=None, xctype='LDA'):
     assert xctype == 'LDA'
     assert not ni.allow_mesh_reduction
-    kpts, _ = _normalize_kpts(ni.cell, kpts)
-    kpts = kpts.kpts
     dm_sc = _wannier_transform_dm(ni, dm_kpts, kpts, hermi=1)
     n_dm, nkpts, nao = dm_sc.shape[:3]
     rhoG = cp.array([_eval_density(ni, dm_sc[i])[0] for i in range(n_dm)])
@@ -1582,6 +1581,8 @@ def _vxc_to_reciprocal_space(vxc, out, Gv_bases=None, work=None):
         return out
 
 def _wannier_transform_dm(ni, dm_kpts, kpts, hermi=1, xctype='LDA', out=None):
+    sampling, _ = _normalize_kpts(ni.cell, kpts)
+    kpts = sampling.kpts
     # A single non-Gamma point can produce a complex image-space density.
     # The current real-valued multigrid kernels do not support.
     assert len(kpts) > 1 or is_zero(kpts), \
@@ -1610,7 +1611,8 @@ def _wannier_transform_dm(ni, dm_kpts, kpts, hermi=1, xctype='LDA', out=None):
         expLk = fft_matrix(kmesh, with_gamma_point)
         dm_sc = contract('nkpq,Lk->nLqp', dms, expLk)
         # faster than absmax(dm_sc.imag), avoids slow strided reduction
-        assert abs(dm_sc.imag).max() < cell.precision*5e2
+        if sampling.time_reversal:
+            assert abs(dm_sc.imag).max() < cell.precision*5e2
     dm_sc = cp.asarray(dm_sc.real, order='C')
 
     dm_sc = cell.apply_C_mat_CT(dm_sc.reshape(-1,nao,nao), out=out)
@@ -1629,7 +1631,13 @@ def _inverse_wannier_transform_fock(ni, veff, kpts):
 
     bvk_ncells = len(ni.bvkmesh_Ls)
     if bvk_ncells != 1:
-        kmesh, with_gamma_point = _get_kmesh(ni.cell, kpts, ni.bvkmesh)
+        if (isinstance(kpts, KPointSampling) and
+            kpts.kmesh is not None and kpts.scaled_center is None):
+            assert kpts.with_gamma_point is not None
+            kmesh, with_gamma_point = kpts.kmesh, kpts.with_gamma_point
+        else:
+            kpts = _as_kpts_array(kpts)
+            kmesh, with_gamma_point = _get_kmesh(ni.cell, kpts, ni.bvkmesh)
         if kmesh is not None:
             expLk = fft_matrix(kmesh, with_gamma_point)
         else:
@@ -1657,8 +1665,6 @@ def get_rho(ni, dm_kpts, kpts=None):
             k points. If not specified, gamma point is assumed
     '''
     assert dm_kpts.ndim < 4
-    kpts, _ = _normalize_kpts(ni.cell, kpts)
-    kpts = kpts.kpts
     cell = ni.cell
     mesh = ni.mesh
 
@@ -1681,7 +1687,6 @@ def get_nuc(ni, kpts=None):
     """
     cell = ni.cell
     kpts, is_single_kpt = _normalize_kpts(ni.cell, kpts)
-    kpts = kpts.kpts
 
     ni._ensure_initialized(kpts, 'LDA')
 
@@ -1711,7 +1716,6 @@ def get_pp(ni, kpts=None):
 
     kpts, is_single_kpt = _normalize_kpts(ni.cell, kpts)
     is_gamma_point = kpts.is_gamma_only()
-    kpts = kpts.kpts
 
     ni._ensure_initialized(kpts, 'LDA')
 
@@ -1788,7 +1792,6 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     input_kpts = kpts
     input_band = kpts_band
     kpts, _ = _normalize_kpts(cell, kpts)
-    kpts = kpts.kpts
 
     xctype = ni._xc_type(xc_code)
     nvar = _xc_var_length(xctype)
@@ -1911,7 +1914,6 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     input_kpts = kpts
     input_band = kpts_band
     kpts, _ = _normalize_kpts(cell, kpts)
-    kpts = kpts.kpts
 
     xctype = ni._xc_type(xc_code)
     nvar = _xc_var_length(xctype)
@@ -2211,10 +2213,8 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
 
     def nr_rks_fxc(self, cell, grids, xc_code, dm0, dms, hermi=0, fxc=None,
                    kpts=None, with_j=False):
-        if isinstance(kpts, KPoints):
-            kpts = kpts.kpts_ibz
         kpts, _ = _normalize_kpts(cell, kpts)
-        kpts = kpts.kpts
+        assert isinstance(kpts, KPointSampling)
 
         assert dms.ndim == 4
         n_dm, nkpts, nao = dms.shape[:3]
@@ -2274,10 +2274,8 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
 
     def nr_uks_fxc(self, cell, grids, xc_code, dm0, dms, hermi=0, fxc=None,
                    kpts=None, with_j=False):
-        if isinstance(kpts, KPoints):
-            kpts = kpts.kpts_ibz
         kpts, _ = _normalize_kpts(cell, kpts)
-        kpts = kpts.kpts
+        assert isinstance(kpts, KPointSampling)
 
         assert dms.ndim == 5
         n_dm, nkpts, nao = dms.shape[1:4]
@@ -2337,10 +2335,8 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         return out.reshape(dms.shape)
 
     def cache_xc_kernel1(self, cell, grids, xc_code, dm, spin=0, kpts=None, is_rhf=None):
-        if isinstance(kpts, KPoints):
-            kpts = kpts.kpts_ibz
         kpts, _ = _normalize_kpts(cell, kpts)
-        kpts = kpts.kpts
+        assert isinstance(kpts, KPointSampling)
 
         xctype = self._xc_type(xc_code)
         nvar = _xc_var_length(xctype)
@@ -2427,8 +2423,6 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
                 Whether to include the contribution from the local part of
                 pseudo-potential or electron-nuclear Coulomb interactions
         '''
-        kpts, _ = _normalize_kpts(self.cell, kpts)
-        kpts = kpts.kpts
         cell = self.cell
         log = logger.new_logger(cell)
         t0 = log.init_timer()

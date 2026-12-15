@@ -414,6 +414,7 @@ class KnownValues(unittest.TestCase):
                       basis=[[0,[3.3, 1]], [1,[ .4, 1]]]).view(Cell)
         kpts = cell.make_kpts([1,1,3])
         mf = cell.KRKS(kpts=kpts, exxdiv='ewald', xc='pbe').to_gpu()
+        mf.kpts.time_reversal = False
         mf = mf.multigrid_numint()
         mf.run()
         g = mf.Gradients().kernel()

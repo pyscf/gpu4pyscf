@@ -134,10 +134,8 @@ def get_nuc(mydf, kpts=None):
 
 
 class AFTDF(lib.StreamObject):
-    '''Density expansion on plane waves
+    '''Density expansion on plane waves.
     '''
-
-    time_reversal_symmetry = True
 
     _keys = aft_cpu.AFTDF._keys
 
@@ -184,10 +182,12 @@ class AFTDF(lib.StreamObject):
         """Convert CPU density fitting, preserving its sampling coordinates."""
         out = cls(method.cell)
         out.__dict__.update(method.__dict__)
+        out.__dict__.pop('time_reversal_symmetry', None)
         kpts = getattr(method, '_kpts', None)
         if not isinstance(kpts, KPoints):
             kpts = method.kpts
         out.kpts = kpts
+        out.kpts.time_reversal = method.time_reversal_symmetry
         return out.reset()
 
     def reset(self, cell=None):
@@ -364,6 +364,7 @@ class AFTDF(lib.StreamObject):
         out = AFTDF(self.cell, kpts=kpts)
         out = utils.to_cpu(self, out=out)
         out.kpts = kpts
+        out.time_reversal_symmetry = self.kpts.time_reversal
         return out
 
 def _fake_nuc(cell, with_pseudo=True):
