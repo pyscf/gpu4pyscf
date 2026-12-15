@@ -21,9 +21,6 @@
 #include "gpu_compat.h"
 
 #define SR_RYS_MAX_ORDER      8
-#define SR_RYS_NROOTS_SUM     36   // sum_{n=1}^8 n
-#define SR_RYS_DEG_2D         7    // total degree a + b <= 7
-#define SR_RYS_NODES_2D       8    // 8x8 Chebyshev nodes per patch
 // Mixed-precision 416-byte patch layout (26 x 16B = 52 doubles stride):
 //   Slots  0..10 (11 x float4  = 176B): 21 high-degree (5 <= a+b <= 7) float2 pairs + 1 zero pad
 //   Slots 11..25 (15 x double2 = 240B): 15 low-degree  (0 <= a+b <= 4) double2 pairs
@@ -349,15 +346,6 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
         return n_sr;
     }
     return 0;
-    return 0;
-}
-
-// Direct non-cooperative wrapper for single-thread callers
-__device__ __forceinline__
-int sr_rys_roots(int n_sr, double theta, double rr, double omega,
-                 const SR_RysTableDesc &desc, double *rw)
-{
-    return sr_rys_roots_coop<true>(n_sr, theta, rr, omega, desc, rw, 1, 0, 1, 1.0);
 }
 
 // Compact precomputed per-(ai, aj, ak) state for nroots = 1
