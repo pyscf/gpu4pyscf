@@ -1264,9 +1264,8 @@ int RYS_per_atom_jk_ip2_type12(double *ejk, double j_factor, double k_factor,
     // Additional factor 1/2 from the two-electron Coulomb operator
     JKEnergy jk = {ejk, dm, 4.*j_factor, -k_factor, n_dm, omega, lr_factor, sr_factor};
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 
@@ -1356,9 +1355,8 @@ int RYS_per_atom_jk_ip2_type3(double *ejk, double j_factor, double k_factor,
     // Additional factor 1/2 from the two-electron Coulomb operator
     JKEnergy jk = {ejk, dm, 4.*j_factor, -k_factor, n_dm, omega, lr_factor, sr_factor};
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 
