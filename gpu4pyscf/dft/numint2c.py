@@ -27,6 +27,7 @@ from gpu4pyscf.dft import xc_deriv
 from gpu4pyscf.lib import utils
 from gpu4pyscf.lib.cupy_helper import contract
 from gpu4pyscf.lib.cupy_helper import add_sparse
+from gpu4pyscf.dft.numint import VV10EmulationMode
 from pyscf import __config__
 
 
@@ -535,7 +536,7 @@ class NumInt2C(lib.StreamObject, numint.LibXCMixin):
 
     @lib.with_doc(numint.nr_nlc_vxc.__doc__)
     def nr_nlc_vxc(self, mol, grids, xc_code, dm, spin=0, relativity=0, hermi=1,
-                   max_memory=2000, verbose=None):
+                   max_memory=2000, verbose=None, vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE):
         raise NotImplementedError('GPU GKS does not support NLC')
 
     @lib.with_doc(numint.nr_rks_fxc.__doc__)

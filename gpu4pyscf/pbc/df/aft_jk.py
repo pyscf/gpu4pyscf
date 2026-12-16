@@ -37,7 +37,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.gto.mole import SortedCell
 from gpu4pyscf.scf.jk import SHM_SIZE, _check_rsh_factors
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, kk_adapted_iter, conj_kpts, _normalize_kpts, _get_kmesh,
+    kpts_to_bvkmesh, kk_adapted_iter, conjugate_kmesh_indices, _normalize_kpts, _get_kmesh,
     _as_kpts_array)
 from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
@@ -119,6 +119,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None, *
 
     sampling = kpts
     kpts, _ = _normalize_kpts(mydf.cell, kpts)
+    mesh_trs = kpts.time_reversal
     is_gamma_point = kpts.is_gamma_only()
     kpts = kpts.kpts
     if not isinstance(sampling, KPointSampling):
@@ -157,18 +158,17 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None, *
     kk_iters = ((qpts[q], ki_idx, kj_idx, q == q_conj)
                  for q, q_conj, ki_idx, kj_idx in
                  kk_adapted_iter(kmesh, with_gamma_point))
-    t_rev_pairs = conj_kpts(kmesh, with_gamma_point, return_pair=True)
+    t_rev_pairs = conjugate_kmesh_indices(kmesh, with_gamma_point, return_pair=True)
     log.debug1('Num time-reversal pairs %d', len(t_rev_pairs))
 
-    time_reversal_symmetry = mydf.time_reversal_symmetry
-    if time_reversal_symmetry:
+    if mesh_trs:
         for k, k_conj in t_rev_pairs:
-            if k != k_conj and abs(dms[:,k_conj] - dms[:,k].conj()).max() > 1e-6:
-                time_reversal_symmetry = False
-                log.debug2('Disable time_reversal_symmetry')
+            if abs(dms[:,k_conj] - dms[:,k].conj()).max() > 1e-6:
+                mesh_trs = False
+                log.debug2('Disable mesh_trs')
                 break
 
-    if time_reversal_symmetry:
+    if mesh_trs:
         k_to_compute = np.zeros(nkpts, dtype=np.int8)
         k_to_compute[t_rev_pairs[:,0]] = 1
     else:
@@ -193,9 +193,9 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None, *
                     (nao**2*bvk_ncells + # Gpq_conj
                      n_dm*nkpts*nao1*nocc*2))) # contract('ngij,snjk->sngik', Gpq, dms)
 
-        log.debug2('time_reversal_symmetry = %s bvk_ncells = %d '
+        log.debug2('mesh time_reversal_symmetry = %s bvk_ncells = %d '
                    'cell0_nao = %d nocc = %d n_dm = %d',
-                   time_reversal_symmetry, bvk_ncells, nao, nocc, n_dm)
+                   mesh_trs, bvk_ncells, nao, nocc, n_dm)
         update_vk = _update_vk_dmf
     log.debug2('set update_vk to %s', update_vk)
 
@@ -229,7 +229,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, exxdiv=None, *
     if is_gamma_point and not np.iscomplexobj(dm_kpts):
         vk_kpts = vk_kpts.real
 
-    if time_reversal_symmetry:
+    if mesh_trs:
         for k, k_conj in t_rev_pairs:
             if k != k_conj:
                 vk_kpts[:,k_conj] = vk_kpts[:,k].conj()

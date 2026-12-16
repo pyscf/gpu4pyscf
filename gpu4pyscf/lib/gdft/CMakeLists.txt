@@ -23,6 +23,7 @@ set(GPU_SRCS
   gen_grids.cu
   nr_numint_sparse.cu
   vv10.cu
+  vv10_emulated.cu
 )
 
 if(USE_SYCL)

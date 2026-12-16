@@ -21,14 +21,12 @@ __all__ = [
 ]
 
 import functools
-import itertools
 import numpy as np
 import cupy as cp
 from gpu4pyscf import BACKEND
 from gpu4pyscf.lib.cusolver import eigh_std
 from pyscf import lib
 from pyscf.pbc.scf import khf as khf_cpu
-from pyscf.pbc.lib.kpts_helper import group_by_conj_pairs
 from pyscf.data.nist import HARTREE2EV
 from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.lib.cupy_helper import (
@@ -42,7 +40,7 @@ from gpu4pyscf.pbc import tools
 from gpu4pyscf.pbc.gto import int1e
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    kpts_to_bvkmesh, conj_kpts, _get_kmesh, _as_kpts_array, _normalize_kpts)
+    kpts_to_bvkmesh, iter_kpt_pairs, _as_kpts_array, _normalize_kpts)
 
 PBC_LINDEP_MO_ENERGY_OFFSET = 1e5
 
@@ -106,22 +104,27 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
     This is a k-point version of scf.hf.SCF.get_occ
     '''
     if mo_energy_kpts is None: mo_energy_kpts = mf.mo_energy
+    mo_energy_kpts = cp.asarray(mo_energy_kpts)
 
     nkpts = len(mo_energy_kpts)
     nocc = mf.cell.tot_electrons(nkpts) // 2
+    nmo = mo_energy_kpts.size
+    if nocc == 0:
+        return cp.zeros_like(mo_energy_kpts)
 
-    if isinstance(mo_energy_kpts, cp.ndarray):
-        mo_energy = cp.sort(mo_energy_kpts.ravel())
-        fermi = mo_energy[nocc-1]
-        mo_occ_kpts = (mo_energy_kpts <= fermi).astype(np.float64) * 2
-    else:
-        mo_energy = cp.sort(cp.hstack(mo_energy_kpts))
-        fermi = mo_energy[nocc-1]
-        mo_occ_kpts = []
-        for mo_e in mo_energy_kpts:
-            mo_occ_kpts.append((mo_e <= fermi).astype(np.float64) * 2)
+    if nocc > nmo:
+        raise RuntimeError(f'Failed to assign mo_occ. Nocc ({nocc}) > Nmo ({nmo})')
 
-    nmo = mo_energy.size
+    mo_energy = cp.sort(mo_energy_kpts.ravel())
+    fermi = mo_energy[nocc-1]
+    mo_occ_kpts = (mo_energy_kpts <= fermi).astype(np.float64) * 2
+
+    if int(mo_occ_kpts.sum()) != nocc * 2:
+        excess = int(mo_occ_kpts.sum()) // 2 - nocc
+        k, orb = cp.where(mo_energy_kpts == fermi)
+        mo_occ_kpts[k[-excess:], orb[-excess:]] = 0
+        logger.warn(mf, 'Degenerate Fermi level. Removed %d excess occupations.', excess)
+
     if nocc < nmo:
         homo, lumo = mo_energy[nocc-1:nocc+1].get()
         gap = (lumo - homo) * HARTREE2EV
@@ -133,14 +136,12 @@ def get_occ(mf, mo_energy_kpts=None, mo_coeff_kpts=None):
                 logger.info(mf, '  HOMO = %.12g  LUMO = %.12g  gap/eV = %.5f',
                             homo, lumo, gap)
 
-        if mf.time_reversal_symmetry and homo+1e-5 > lumo:
+        if mf.kpts.time_reversal and homo+1e-5 > lumo:
             idx = np.array([(k, k_conj) for k, k_conj in mf.iter_kpt_pairs()
                             if k_conj is not None])
             if not cp.array_equal(mo_occ_kpts[idx[:,0]], mo_occ_kpts[idx[:,1]]):
                 logger.warn(mf, 'Time-reversal symmetry in the k-sampling is broken. '
                             'k/-k pairs have unequal occupations.')
-    elif nocc > nmo:
-        raise RuntimeError(f'Failed to assign mo_occ. Nocc ({nocc}) > Nmo ({nmo})')
     return mo_occ_kpts
 
 def get_grad(mo_coeff_kpts, mo_occ_kpts, fock):
@@ -328,7 +329,7 @@ class KSCF(pbchf.SCF):
             Sampling objects retain their mesh-generation metadata.
     '''
     conv_tol_grad = khf_cpu.KSCF.conv_tol_grad
-    time_reversal_symmetry = True
+    time_reversal_symmetry = False
 
     # Range separation JK builder
     rsjk = None
@@ -362,6 +363,8 @@ class KSCF(pbchf.SCF):
             kpts = KPointSampling.loads(self.__dict__['kpts_sampling'])
         nkpts = len(kpts)
         log.info('N kpts = %d', nkpts)
+        log.info('Mesh time-reversal symmetry = %s', kpts.time_reversal)
+        log.info('SCF time-reversal symmetry = %s', self.time_reversal_symmetry)
         log.debug2('kpts = %s', kpts)
         log.info('Exchange divergence treatment (exxdiv) = %s', self.exxdiv)
         cell = self.cell
@@ -537,37 +540,9 @@ class KSCF(pbchf.SCF):
             fock = self.get_hcore(self.cell, self.kpts) + self.get_veff(self.cell, dm1)
         return get_grad(mo_coeff_kpts, mo_occ_kpts, fock)
 
-    def iter_kpt_pairs(self, time_reversal_symmetry=None, nkpts=None):
-        '''
-        Iterate over time-reversal-related k-point pairs.
-
-        When self.time_reversal_symmetry is enabled, yields tuples (ik, ik_conj),
-        where ik and ik_conj are both the index of self.kpts. If the -k is not
-        present in self.kpts, ik_conj is None.
-
-        If self.time_reversal_symmetry is disabled, every k-point is yielded
-        once with ik_conj = None.
-        '''
-        cell = self.cell
-        kpts = self.kpts
-
-        if time_reversal_symmetry is None:
-            time_reversal_symmetry = self.time_reversal_symmetry
-
-        if nkpts is None:
-            nkpts = len(kpts)
-
-        if not time_reversal_symmetry:
-            return itertools.zip_longest(range(nkpts), ())
-
-        # Pairing must check the actual coordinates, including arbitrary shifts.
-        kpts = kpts.kpts
-        bvkmesh = kpts_to_bvkmesh(cell, kpts, rcut=cell.rcut+10, bound_by_supmol=True)
-        kmesh, with_gamma_point = _get_kmesh(cell, kpts, bvkmesh)
-        if kmesh is not None:
-            return conj_kpts(kmesh, with_gamma_point, return_pair=True)
-        else:
-            return group_by_conj_pairs(cell, kpts, return_kpts_pairs=False)
+    def iter_kpt_pairs(self, time_reversal_symmetry=None):
+        '''Return time-reversal pairs for the current k-point sampling.'''
+        return iter_kpt_pairs(self.cell, self.kpts, time_reversal_symmetry)
 
     def check_linear_dependency(self, s, verbose=None, time_reversal_symmetry=None):
         log = logger.new_logger(self, verbose)
@@ -575,7 +550,15 @@ class KSCF(pbchf.SCF):
         x_kpts = [None] * nkpts
         cond_kpts = []
         discard = False
-        for k, k_conj in self.iter_kpt_pairs(time_reversal_symmetry, nkpts):
+        if time_reversal_symmetry is None:
+            # k/-k symmetry is determined by the kmesh symmetry not SCF time_reversal_symmetry
+            time_reversal_symmetry = self.kpts.time_reversal
+        if time_reversal_symmetry:
+            pairs = self.iter_kpt_pairs(time_reversal_symmetry)
+        else:
+            # The matrix batch can come from band points outside the SCF mesh.
+            pairs = ((k, None) for k in range(nkpts))
+        for k, k_conj in pairs:
             s_k = s[k]
             if k == k_conj:
                 s_k = s_k.real
@@ -618,9 +601,15 @@ class KSCF(pbchf.SCF):
         eig_kpts = cp.empty((nkpts, nao))
         mo_coeff_kpts = cp.empty((nkpts, nao, nao), dtype=h_kpts.dtype)
 
+        if time_reversal_symmetry is None:
+            time_reversal_symmetry = self.kpts.time_reversal
+        if time_reversal_symmetry:
+            pairs = self.iter_kpt_pairs(time_reversal_symmetry)
+        else:
+            pairs = ((k, None) for k in range(nkpts))
         if x is None:
             count = 0
-            for k, k_conj in self.iter_kpt_pairs(time_reversal_symmetry, nkpts):
+            for k, k_conj in pairs:
                 h_k = h_kpts[k]
                 s_k = s_kpts[k]
                 if k == k_conj: # for self-conjugate k-point
@@ -636,7 +625,7 @@ class KSCF(pbchf.SCF):
                     count += 1
         else:
             count = 0
-            for k, k_conj in self.iter_kpt_pairs(time_reversal_symmetry, nkpts):
+            for k, k_conj in pairs:
                 xk = x[k]
                 _, nmo_k = xk.shape
                 fock = xk.T.conj() @ h_kpts[k] @ xk

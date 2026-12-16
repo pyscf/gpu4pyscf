@@ -173,9 +173,31 @@ _dn('Create').restype = int
 _dn('Create').argtypes = [ctypes.c_void_p]
 _dn('SetStream').restype = int
 _dn('SetStream').argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-_dn_handle = ctypes.c_void_p()
-if _dn('Create')(ctypes.byref(_dn_handle)) != 0:
-    raise RuntimeError('failed to create dedicated cusolver handle')
+if BACKEND == 'hip':
+    # HIP still uses one global handle bound to the device active at import.
+    # Unlike CUDA's per-device, per-thread handles, this does not support
+    # multi-device execution or concurrent calls from multiple threads.
+    # Operations on its previous stream must finish before switching streams.
+    _dn_handle = ctypes.c_void_p()
+    if _dn('Create')(ctypes.byref(_dn_handle)) != 0:
+        raise RuntimeError('failed to create dedicated cusolver handle')
+    _dn_stream = None
+
+
+def _get_handle():
+    global _dn_stream
+    stream = cupy.cuda.get_current_stream()
+    if BACKEND != 'hip':
+        handle = device.get_cusolver_handle()
+        cusolver.setStream(handle, stream.ptr)
+        return handle
+
+    handle = _dn_handle
+    if _dn('SetStream')(handle, ctypes.c_void_p(stream.ptr)) != 0:
+        raise RuntimeError('failed to set dedicated cusolver stream')
+    if _dn_stream is None:
+        _dn_stream = stream
+    return handle
 
 
 def eigh(h, s, overwrite=False):
@@ -196,12 +218,7 @@ def eigh(h, s, overwrite=False):
     else:
         A = h.copy()
         B = s.copy()
-    if BACKEND == 'hip':
-        _handle = _dn_handle
-        _dn('SetStream')(_handle, ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
-    else:
-        _handle = device.get_cusolver_handle()
-        cusolver.setStream(_handle, cupy.cuda.get_current_stream().ptr)
+    _handle = _get_handle()
     w = cupy.zeros(n)
 
     # TODO: reuse workspace
@@ -285,8 +302,7 @@ def syevd(a, overwrite=False):
         A = a
     else:
         A = a.copy()
-    _handle = _dn_handle
-    _dn('SetStream')(_handle, ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    _handle = _get_handle()
     w = cupy.zeros(n)
 
     if a.dtype == np.float64:

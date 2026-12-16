@@ -49,6 +49,7 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
 
     if dm.ndim == 2:  # RHF DM
         dm = cp.repeat(dm[None]*.5, 2, axis=0)
+    assert dm.ndim == 3
 
     assert hermi != 2
     ground_state = kpts_band is None

@@ -25,6 +25,7 @@ import operator
 import numpy as np
 import cupy as cp
 from pyscf.pbc.lib.kpts import KPoints
+from pyscf.pbc.lib.kpts_helper import is_zero
 from gpu4pyscf.pbc.df import ft_ao
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _normalize_kpts, _get_kmesh
@@ -111,14 +112,19 @@ class KPointMesh(KPointSampling):
             raise NotImplementedError(
                 'Symmetry-reduced k-point meshes are not supported. '
                 'Run the SCF calculation on the full Monkhorst-Pack mesh.')
+        kpts, _ = _normalize_kpts(cell, kpts)
+
+        if kmesh is None:
+            kmesh, with_gamma_point = _get_kmesh(cell, kpts)
+            if kmesh is None:
+                raise NotImplementedError('requires an explicit kmesh')
+        else:
+            with_gamma_point = is_zero(kpts.kpts_scaled[0])
 
         self = cls.__new__(cls)
         self.__dict__.update(kpts.__dict__)
-        if kmesh is None:
-            kmesh, _ = _get_kmesh(cell, kpts)
-        if kmesh is None:
-            raise NotImplementedError('requires an explicit kmesh')
         self.kmesh = kmesh
+        self.with_gamma_point = with_gamma_point
         nkpts = len(self)
         if np.prod(kmesh) != nkpts:
             raise ValueError(
@@ -266,7 +272,6 @@ def build_mmn(cell, mo_coeff_kpts, kpts, kmesh=None, topology=None):
         raise NotImplementedError(
             'Wannier-center polarization currently supports 3D cells only')
     if topology is None:
-        kpts, _ = _normalize_kpts(cell, kpts)
         topology = KPointMesh.from_ksampling(cell, kpts, kmesh)
     nkpts = len(topology)
 

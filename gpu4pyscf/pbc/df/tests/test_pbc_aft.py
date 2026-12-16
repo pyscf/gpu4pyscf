@@ -70,12 +70,13 @@ class KnownValues(unittest.TestCase):
         mydf = aft.AFTDF(cell)
         mydf.mesh = np.array([13, 15, 17])
         mydf.max_memory = 777
-        mydf.time_reversal_symmetry = False
+        mydf.kpts.time_reversal = False
         mydf_cpu = mydf.to_cpu()
         self.assertIsInstance(mydf_cpu, aft_cpu.AFTDF)
         self.assertIs(mydf_cpu.cell, cell)
         self.assertEqual(mydf_cpu.max_memory, mydf.max_memory)
         self.assertFalse(mydf_cpu.time_reversal_symmetry)
+        self.assertFalse(aft.AFTDF.from_cpu(mydf_cpu).kpts.time_reversal)
         np.testing.assert_array_equal(mydf_cpu.mesh, mydf.mesh)
         np.testing.assert_array_equal(mydf_cpu.kpts, mydf.kpts)
 
@@ -433,9 +434,9 @@ class KnownValues(unittest.TestCase):
         nkpts = len(kpts)
         mesh = [11]*3
         mydf0 = aft_cpu.AFTDF(cell).set(mesh=mesh)
-        mydf  = aft.AFTDF(cell).set(mesh=mesh)
+        mydf  = aft.AFTDF(cell, kpts).set(mesh=mesh)
         mydf0.time_reversal_symmetry = False
-        mydf.time_reversal_symmetry = False
+        mydf.kpts.time_reversal = False
 
         try:
             bak = aft_jk.get_avail_mem
@@ -450,14 +451,14 @@ class KnownValues(unittest.TestCase):
             dm = np.random.rand(nkpts, nao, nao)
             dm = dm + dm.transpose(0,2,1)
             kref = mydf0.get_jk(dm, hermi=1, kpts=kpts, with_j=False)[1]
-            vk = mydf.get_jk(dm, hermi=1, kpts=kpts, with_j=False)[1]
+            vk = mydf.get_jk(dm, hermi=1, kpts=mydf.kpts, with_j=False)[1]
             # difference is smaller for pyscf-2.13 or newer
             assert abs(vk.get() - kref).max() < 1e-8
 
             dm = np.einsum('npi,nqi->npq', mo, mo.conj())
             kref = mydf0.get_jk(dm, hermi=1, kpts=kpts, with_j=False)[1]
             dm = tag_array(cp.array(dm), mo_coeff=cp.array(mo), mo_occ=cp.array(mo_occ))
-            vk = mydf.get_jk(dm, hermi=1, kpts=kpts, with_j=False)[1]
+            vk = mydf.get_jk(dm, hermi=1, kpts=mydf.kpts, with_j=False)[1]
             # difference is smaller for pyscf-2.13 or newer
             assert abs(vk.get() - kref).max() < 1e-8
         finally:
@@ -986,9 +987,9 @@ class FactorizedExchange(unittest.TestCase):
         before = dm.copy()
         left_before, right_before = left.copy(), right.copy()
         mydf = aft.AFTDF(self.cell, points)
-        mydf.time_reversal_symmetry = time_reversal
+        mydf.kpts.time_reversal = time_reversal
         result = aft_jk.get_k_kpts(mydf, dm, hermi=int(key == 'occupied'),
-                                   kpts=points, exxdiv=None)
+                                   kpts=mydf.kpts, exxdiv=None)
         np.testing.assert_array_equal(dm.get(), before.get())
         np.testing.assert_array_equal(left.get(), left_before.get())
         np.testing.assert_array_equal(right.get(), right_before.get())

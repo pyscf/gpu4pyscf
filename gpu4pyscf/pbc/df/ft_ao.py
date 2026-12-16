@@ -40,7 +40,7 @@ from gpu4pyscf.df.int3c2e_bdiv import get_ao_pair_loc, contraction_group_pair_of
 from gpu4pyscf.scf.jk import (
     _nearest_power2, _scale_sp_ctr_coeff, SHM_SIZE)
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    conj_images_in_bvk_cell, conj_kpts, _normalize_kpts, _get_kmesh)
+    conj_images_in_bvk_cell, conjugate_kmesh_indices, _normalize_kpts, _get_kmesh)
 from gpu4pyscf.gto.mole import (
     group_basis, SortedGTO, PTR_BAS_COORD,
     extract_pgto_params, most_diffuse_pgto, RysIntEnvVars, PBCIntEnvVars)
@@ -557,7 +557,7 @@ class FTOpt:
         conj_mapping = None
         if self.permutation_symmetry:
             if kmesh_cached is not None:
-                conj_mapping = conj_kpts(kmesh_cached, with_gamma_point_cached)
+                conj_mapping = conjugate_kmesh_indices(kmesh_cached, with_gamma_point_cached)
             else:
                 conj_mapping = get_conj_mapping(cell, kpts)
             conj_mapping = cp.asarray(conj_mapping, dtype=np.int32)

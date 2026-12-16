@@ -16,6 +16,7 @@ import ctypes
 import itertools
 import contextlib
 import warnings
+from enum import Enum
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import cupy
@@ -53,6 +54,10 @@ libgdft.GDFTscale_ao.restype = ctypes.c_int
 libgdft.GDFTdot_ao_dm_sparse.restype = ctypes.c_int
 libgdft.GDFTdot_ao_ao_sparse.restype = ctypes.c_int
 libgdft.GDFTdot_aow_ao_sparse.restype = ctypes.c_int
+
+class VV10EmulationMode(Enum):
+    FULL_DOUBLE = 0
+    FFLOAT_CONSERVATIVE = 1 # SCF energy (per step) error down to 1e-10 guaranteed
 
 def eval_ao(mol, coords, deriv=0, shls_slice=None, nao_slice=None, ao_loc_slice=None,
             non0tab=None, out=None, verbose=None, ctr_offsets_slice=None, gdftopt=None,
@@ -339,7 +344,9 @@ def eval_rho4(mol, ao, mo0, mo1, non0tab=None, xctype='LDA', hermi=0,
     t0 = log.timer_debug2('contract rho', *t0)
     return rho
 
-def _vv10nlc(rho_drho, coords, weights, nlc_pars):
+def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE):
+    assert isinstance(vv10_emulation_mode, VV10EmulationMode)
+
     kappa_prefactor = nlc_pars[0] * 1.5 * np.pi * (9 * np.pi)**(-1.0/6.0)
     C_in_omega = nlc_pars[1]
     beta = 0.03125 * (3.0 / nlc_pars[0]**2)**0.75
@@ -390,17 +397,39 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
     U_i = cupy.empty(ngrids)
     W_i = cupy.empty(ngrids)
     E_i = cupy.empty(ngrids)
-    err = libgdft.VXC_vv10nlc_fock_eval_UWE(
-        ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
-        ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
-        ctypes.cast(E_i.data.ptr, ctypes.c_void_p),
-        ctypes.cast(coords.data.ptr, ctypes.c_void_p),
-        ctypes.cast(rho_weight_i.data.ptr, ctypes.c_void_p),
-        ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
-        ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(ngrids),
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
-    )
+    if vv10_emulation_mode == VV10EmulationMode.FULL_DOUBLE:
+        err = libgdft.VXC_vv10nlc_fock_eval_UWE(
+            ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(E_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(coords.data.ptr, ctypes.c_void_p),
+            ctypes.cast(rho_weight_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(ngrids),
+            ctypes.cast(stream.ptr, ctypes.c_void_p),
+        )
+    elif vv10_emulation_mode == VV10EmulationMode.FFLOAT_CONSERVATIVE:
+        libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes.restype = ctypes.c_size_t
+        workspace_nbytes = libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes(
+            ctypes.c_int(ngrids)
+        )
+        workspace = cupy.empty(workspace_nbytes, dtype=cupy.uint8)
+        err = libgdft.VXC_vv10nlc_fock_eval_UWE_emulated(
+            ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(E_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(coords.data.ptr, ctypes.c_void_p),
+            ctypes.cast(rho_weight_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
+            ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(ngrids),
+            ctypes.cast(stream.ptr, ctypes.c_void_p),
+            ctypes.cast(workspace.data.ptr, ctypes.c_void_p),
+            ctypes.c_size_t(workspace_nbytes),
+        )
+    else:
+        raise ValueError(f"Unknown vv10_emulation_mode = {vv10_emulation_mode}")
     if err != 0:
         raise RuntimeError('CUDA Error in vv10 Fock kernel')
 
@@ -1630,7 +1659,7 @@ def _contract_rho1_fxc(rho1, fxc):
     return out.reshape(output_shape)
 
 def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
-               max_memory=2000, verbose=None):
+               max_memory=2000, verbose=None, vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE):
     '''Calculate NLC functional and potential matrix on given grids
 
     Args:
@@ -1702,7 +1731,7 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     vxc = 0
     nlc_coefs = ni.nlc_coeff(xc_code)
     for nlc_pars, fac in nlc_coefs:
-        e, v = _vv10nlc(rho, grids.coords, grids.weights, nlc_pars)
+        e, v = _vv10nlc(rho, grids.coords, grids.weights, nlc_pars, vv10_emulation_mode)
         exc += e * fac
         vxc += v * fac
     t1 = log.timer_debug1('eval vv on grids', *t1)

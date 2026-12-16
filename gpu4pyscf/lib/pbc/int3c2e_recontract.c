@@ -138,16 +138,16 @@ int PBCpair_recontraction_info(int *inp_idx, int *offsets, double *coef,
         memset(offsets, 0, ((size_t)*cderi_size + 1) * sizeof(int));
         return 0;
     }
-    int *scatter_inp = malloc(capacity * sizeof(int));
-    int *scatter_out = malloc(capacity * sizeof(int));
-    double *scatter_coef = malloc(capacity * sizeof(double));
+    int *scatter_inp = (int *)malloc(capacity * sizeof(int));
+    int *scatter_out = (int *)malloc(capacity * sizeof(int));
+    double *scatter_coef = (double *)malloc(capacity * sizeof(double));
     int count = pair_recontraction_info(
         scatter_inp, scatter_out, scatter_coef, orig_ao_pair_id, output_lut,
         cderi_size, bas_ij_idx, npairs, mapping_orig_shell, prim_id_within_shell,
         recontract_bas, recontract_coef, ao_loc, nbas, ncells, nao,
         cart, c2s, c2s_offsets);
     int nout = *cderi_size;
-    int *cursor = calloc(nout, sizeof(int));
+    int *cursor = (int *)calloc(nout, sizeof(int));
     for (int k = 0; k < count; ++k) ++cursor[scatter_out[k]];
     offsets[0] = 0;
     for (int pair = 0; pair < nout; ++pair) {

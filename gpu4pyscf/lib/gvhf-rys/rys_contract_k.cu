@@ -622,9 +622,8 @@ int RYS_build_k(double *vk, double *dm, int n_dm, int nao,
 
     JKMatrix kmat = {NULL, vk, dm, n_dm, 0, omega, lr_factor, sr_factor};
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int)*3, stream);
 

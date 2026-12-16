@@ -100,8 +100,9 @@ Trade-off if enabled: logs of every triggered PR build (including untrusted
 authors' once they pass `PR_ALLOWED_ASSOCIATIONS`) become public and may contain
 internal hostnames/paths.
 
-Variables: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_MAX_TRIGGERS` (default 2 per
-poll), `PR_ALLOWED_ASSOCIATIONS`, `GITLAB_TRIGGER_TOKEN` (default: the job token).
+Variables: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_BASE_BRANCHES` (default
+`master`), `PR_MAX_TRIGGERS` (default 2 per poll), `PR_ALLOWED_ASSOCIATIONS`,
+`GITLAB_TRIGGER_TOKEN` (default: the job token).
 
 ## Triggering
 
@@ -162,8 +163,9 @@ from the GitHub accounts noted below.
 | `GITLAB_TRIGGER_TOKEN` (optional) | project trigger token | create at project Settings > CI/CD > Pipeline trigger tokens; defaults to the job token | used by `poll_prs.py` |
 | `POLL_PRS=true` | schedule variable | set on a CI/CD schedule (every 5-10 min) | poller runs, prints held/triggered PRs |
 
-Optional: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_ALLOWED_ASSOCIATIONS` (default
-OWNER,MEMBER,COLLABORATOR,CONTRIBUTOR), `PR_MAX_TRIGGERS` (default 2), `PR_SKIP_DRAFTS`
+Optional: `PR_REPO` (default `pyscf/gpu4pyscf`), `PR_BASE_BRANCHES` (default
+`master`), `PR_ALLOWED_ASSOCIATIONS` (default OWNER,MEMBER,COLLABORATOR),
+`PR_MAX_TRIGGERS` (default 2), `PR_SKIP_DRAFTS`
 (default off: draft PRs are built too, like the CUDA CI), `SYCL_TESTS`,
 `SYCL_TILES`, `SYCL_TILE_OMP`, `SYCL_TILE_TIMEOUT`, `SYCL_ARCHITECTURES`,
 `SYCL_MODULES`, `SYCL_MODULE_PATH`, `SYCL_CI_ENV_FILE`, `CI_ROOT`,
@@ -176,8 +178,8 @@ with `-j ${CI_BUILD_JOBS:-32}`), `CMAKE_BUILD_ARGS` / `CMAKE_CONFIGURE_ARGS`
 ## Security
 
 PR code runs on JLSE as the account that owns the pipelines. By default only PRs
-whose author is OWNER, MEMBER, COLLABORATOR or CONTRIBUTOR run automatically;
-first-time contributors are listed in the poller log as "held". Widen
+whose author is OWNER, MEMBER or COLLABORATOR run automatically; contributors and
+first-time authors are listed in the poller log as "held". Add `CONTRIBUTOR` to
 `PR_ALLOWED_ASSOCIATIONS` only if upstream accepts that risk.
 
 **CI/CD variables are visible to every job of a pipeline, including PR-triggered

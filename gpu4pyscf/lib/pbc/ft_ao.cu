@@ -530,11 +530,11 @@ int build_ft_ao(double *out, RysIntEnvVars *envs, int ngrids, double *grids,
     }
     int device;
     cudaGetDevice(&device);
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, device);
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, device);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
     auto threads = make_block(FT_AO_THREADS);
-    auto blocks = make_grid(prop.multiProcessorCount);
+    auto blocks = make_grid(workers);
     LAUNCH_KERNEL(ft_ao_bdiv_kernel, blocks, threads, 0, stream,
             out, *envs, ngrids, grids, shl_offsets, nbatches_shell, head);
     cudaError_t err = cudaGetLastError();
@@ -558,9 +558,8 @@ int build_ft_aopair(double *out, PBCIntEnvVars *envs, int *head,
     }
 #endif
     cudaFuncSetAttribute(ft_aopair_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);

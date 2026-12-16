@@ -75,11 +75,12 @@ void fill_indexed_triu_kernel(double *out, int *tril_idx, int *ki_idx,
     int kp = blockIdx_y;
     size_t Nao = nao;
     size_t Naux = naux;
-    int ij = pair_ij + kp * Nao * Nao;
+    // Keep linear (k, i, j) offsets in 64-bit size_t to match Nao and avoid 32-bit truncation.
+    size_t ij = pair_ij + kp * Nao * Nao;
     int i = pair_ij / nao;
     int j = pair_ij - nao * i;
     int ki = ki_idx[kp];
-    int ji = (ki * nao + j) * Nao + i;
+    size_t ji = (ki * Nao + j) * Nao + i;
     if (ji == ij) return;
 
     for (int aux_id = threadIdx_x; aux_id < naux; aux_id += blockDim_x) {
@@ -134,9 +135,9 @@ void fill_bvk_triu_axis0_kernel(double *out, int *conj_mapping, int bvk_ncells, 
     if (i >= nao || j >= nao || i <= j) {
         return;
     }
-    size_t nao2 = nao * nao;
-    size_t ij = i * nao + j;
-    size_t ji = j * nao + i;
+    size_t nao2 = (size_t)nao * nao;
+    size_t ij = (size_t)i * nao + j;
+    size_t ji = (size_t)j * nao + i;
     for (int k = 0; k < bvk_ncells; ++k) {
         int ck = conj_mapping[k];
         out[ji + ck*nao2] = out[ij + k*nao2];

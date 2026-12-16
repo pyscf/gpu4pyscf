@@ -14,6 +14,8 @@
 
 import numpy as np
 import cupy
+from gpu4pyscf import BACKEND
+from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.lib import logger
 
 try:
@@ -166,3 +168,40 @@ else:
         pattern has to be a standard einsum notation
         '''
         return contraction(pattern, a, b, alpha, beta, out=out)
+
+if (BACKEND == 'hip' and contract_engine == 'cupy' and
+        gpu_specs['gcnArchName'].startswith(b'gfx12')):
+    # rocBLAS complex GEMM on gfx12 leaves the columns from 2**21 on unwritten
+    # (ROCm/rocm-libraries#14983). cupy.einsum passes the output extents that
+    # only b carries as GEMM n, so the output is sliced along them. Delete this
+    # block once the supported ROCm releases carry the fix.
+    COMPLEX_GEMM_MAX_N = 2**21
+    _contract = contract
+    def contract(pattern, a, b, alpha=1.0, beta=0.0, out=None):
+        subs = pattern.replace(' ', '')
+        if ('->' not in subs or '.' in subs or
+                'c' not in (a.dtype.kind, b.dtype.kind)):
+            return _contract(pattern, a, b, alpha, beta, out)
+        str_a, rest = subs.split(',')
+        str_b, str_c = rest.split('->')
+        shape = dict(zip(str_a, a.shape))
+        shape.update(zip(str_b, b.shape))
+        n_idx = [x for x in str_c if x in str_b and x not in str_a]
+        n = 1
+        for x in n_idx:
+            n *= shape[x]
+        n_idx = [x for x in n_idx if str_b.count(x) == 1]
+        if n <= COMPLEX_GEMM_MAX_N or not n_idx:
+            return _contract(pattern, a, b, alpha, beta, out)
+        x = max(n_idx, key=shape.get)
+        step = max(1, COMPLEX_GEMM_MAX_N // (n // shape[x]))
+        if out is None:
+            out = cupy.empty([shape[y] for y in str_c],
+                             dtype=np.result_type(a.dtype, b.dtype))
+            beta = 0.
+        ib = (slice(None),) * str_b.index(x)
+        ic = (slice(None),) * str_c.index(x)
+        for p0 in range(0, shape[x], step):
+            sl = slice(p0, p0 + step)
+            contract(pattern, a, b[ib+(sl,)], alpha, beta, out[ic+(sl,)])
+        return out

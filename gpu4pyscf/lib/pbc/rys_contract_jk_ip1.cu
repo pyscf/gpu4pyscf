@@ -586,9 +586,8 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
     jk.lr_factor = 0;
     jk.sr_factor = 1;
 
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    int workers = prop.multiProcessorCount;
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 

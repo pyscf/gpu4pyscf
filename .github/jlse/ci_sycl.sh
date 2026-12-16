@@ -353,8 +353,13 @@ do_build() {
   if command -v ccache >/dev/null 2>&1; then
     launchers="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
   fi
-  export CMAKE_CONFIGURE_ARGS="-DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx \
-    -DCMAKE_Fortran_COMPILER=ifx -DCMAKE_BUILD_TYPE=Release $launchers"
+  local cfg
+  cfg="-DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx"
+  cfg="$cfg -DCMAKE_Fortran_COMPILER=ifx -DCMAKE_BUILD_TYPE=Release"
+  cfg="$cfg${launchers:+ $launchers}"
+  # Keep a caller's CMAKE_* overrides; the flags this CI needs come last so
+  # they cannot be disabled by accident.
+  export CMAKE_CONFIGURE_ARGS="${CMAKE_CONFIGURE_ARGS:+$CMAKE_CONFIGURE_ARGS }$cfg"
   # setup.py hardcodes `cmake --build ... -j 8`; on a 64-core chiatta node that
   # leaves most of the node idle. A second -j later on the command line wins
   # (checked with cmake 4.5), and setup.py appends CMAKE_BUILD_ARGS after its
