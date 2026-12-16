@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
-#include "pbc/sr_rys_roots.cuh"
+#include "rys/rsh_rys_roots.cuh"
 #include "pbc/int3c2e_create_tasks.cuh"
 #include "pbc/unrolled_int3c2e.cu"
 
@@ -28,7 +28,7 @@
 
 // lattice sum over j and k for (ij|k)
 __global__ static
-void pbc_int3c2e_latsum23_kernel(double *out, double omega, SR_RysTableDesc sr_desc,
+void pbc_int3c2e_latsum23_kernel(double *out, double omega, RysTableDesc sr_desc,
                                  PBCIntEnvVars envs, uint32_t *img_pool,
                                  ShellTripletTaskInfo *task_pool, int shm_size,
                                  uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
@@ -471,7 +471,7 @@ void ovlp_img_idx_kernel(int *img_idx, uint32_t *img_offsets, uint32_t *bas_ij_i
 }
 
 extern "C" {
-int PBCsr_int3c2e_latsum23(double *out, double omega, const SR_RysTableDesc *sr_desc,
+int PBCsr_int3c2e_latsum23(double *out, double omega, const RysTableDesc *sr_desc,
                            PBCIntEnvVars *envs, uint32_t *pool,
                            ShellTripletTaskInfo *task_pool, int *head,
                            int shm_size, int nbatches_shl_pair, int nbatches_ksh,
@@ -547,5 +547,3 @@ int bvk_ovlp_img_idx(int *img_idx, uint32_t *img_offsets, uint32_t *bas_ij_idx, 
     return 0;
 }
 }
-
-#include "pbc/sr_rys_roots.cu"

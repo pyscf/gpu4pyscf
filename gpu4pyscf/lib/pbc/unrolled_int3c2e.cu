@@ -2,10 +2,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gpu_compat.h"
-#include "pbc/sr_rys_roots.cuh"
+#include "rys/rsh_rys_roots.cuh"
 
 #define KERNEL_ARGS \
-    double *out, const SR_RysTableDesc& sr_desc, PBCIntEnvVars& envs, uint32_t *img_pool, \
+    double *out, const RysTableDesc& sr_desc, PBCIntEnvVars& envs, uint32_t *img_pool, \
     uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size, \
     ShellTripletTaskInfo *ijk_tasks_info, double omega, \
     int shm_size, int iprim, int jprim, int kprim, uint32_t *bas_ij_idx, \
@@ -542,7 +542,7 @@ void int3c2e_101(KERNEL_ARGS)
 }
 
 __device__ inline
-int int3c2e_unrolled(double *out, double omega, const SR_RysTableDesc& sr_desc,
+int int3c2e_unrolled(double *out, double omega, const RysTableDesc& sr_desc,
                      PBCIntEnvVars& envs, uint32_t *img_pool,
                      uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size,
                      ShellTripletTaskInfo *ijk_tasks_info,

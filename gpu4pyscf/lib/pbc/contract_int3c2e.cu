@@ -17,7 +17,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include "pbc/sr_rys_roots.cuh"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
 #include "int3c2e_create_tasks.cuh"
@@ -28,7 +28,7 @@
 // lattice sum over j and k for (ij|k)
 __global__ static
 void contract_int3c2e_dm_kernel(double *out, double *dm, double omega,
-                                SR_RysTableDesc sr_desc, PBCIntEnvVars envs,
+                                RysTableDesc sr_desc, PBCIntEnvVars envs,
                                 uint32_t *img_pool, ShellTripletTaskInfo *task_pool,
                                 uint32_t *bas_ij_idx, int *shl_pair_offsets,
                                 int *img_idx, uint32_t *sp_img_offsets,
@@ -301,7 +301,7 @@ while (shl_pair0 < shl_pair1) {
 
 __global__ static
 void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, double omega,
-                                    SR_RysTableDesc sr_desc, PBCIntEnvVars envs,
+                                    RysTableDesc sr_desc, PBCIntEnvVars envs,
                                     uint32_t *img_pool, ShellTripletTaskInfo *task_pool,
                                     uint32_t *bas_ij_idx, int *ksh_offsets,
                                     int *img_idx, uint32_t *sp_img_offsets,
@@ -582,7 +582,7 @@ while (ksh0_cell0 < ksh1_cell0) {
 
 extern "C" {
 int PBCcontract_int3c2e_dm(double *out, double *dm, double omega,
-                           const SR_RysTableDesc *sr_desc, PBCIntEnvVars *envs,
+                           const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
                            uint32_t *pool, ShellTripletTaskInfo *task_pool, int *head,
                            int shm_size, int nbatches_shl_pair, int nauxbas,
                            uint32_t *bas_ij_idx, int *shl_pair_offsets,
@@ -610,7 +610,7 @@ int PBCcontract_int3c2e_dm(double *out, double *dm, double omega,
 }
 
 int PBCcontract_int3c2e_auxvec(double *out, double *auxvec, double omega,
-                               const SR_RysTableDesc *sr_desc, PBCIntEnvVars *envs,
+                               const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
                                uint32_t *pool, ShellTripletTaskInfo *task_pool, int *head,
                                int shm_size, int npairs, int nbatches_ksh, int nauxbas,
                                uint32_t *bas_ij_idx, int *ksh_offsets,

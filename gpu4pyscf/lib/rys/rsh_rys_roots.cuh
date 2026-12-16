@@ -35,7 +35,7 @@
 #define SR_RYS_Y_CUTOFF       44.0
 #define SR_RYS_KAB_CUTOFF     50.0
 
-struct SR_RysOrderDesc {
+struct RysOrderDesc {
     int nt;
     int ns;
     int patch_base;     // base index in 416B patches (each patch = SR_RYS_PATCH_DOUBLES doubles)
@@ -47,18 +47,15 @@ struct SR_RysOrderDesc {
     double inv_dsig;
 };
 
-struct SR_RysTableDesc {
+struct RysTableDesc {
     const double *table_2d;
     const double *table_asymp;
-    SR_RysOrderDesc ord[SR_RYS_MAX_ORDER + 1];
+    RysOrderDesc ord[SR_RYS_MAX_ORDER + 1];
 };
 
 extern "C" {
-int PBC_get_sr_rys_desc(const SR_RysTableDesc **out_desc, cudaStream_t stream);
-size_t PBC_sr_rys_table_bytes(void);
-int PBC_eval_sr_rys_test(int n, int M, double omega,
-                         const double *h_T, const double *h_low,
-                         double *h_r, double *h_w, int *h_n_used);
+int init_rys_table(RysTableDesc **out, int first, int last, double sr_factor,
+                   double lr_factor, cudaStream_t stream);
 }
 
 // 128B single-cache-line mixed-precision degree-9 monomial reverse-Horner evaluator for T >= tcut:
@@ -216,7 +213,7 @@ void sr_rys_eval_2d_mixed_pair(const double * __restrict__ patch_ptr,
 template <bool WITH_EXP_MY = true>
 __device__ __forceinline__
 int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
-                      const SR_RysTableDesc &desc,
+                      const RysTableDesc &desc,
                       double * __restrict__ rw, int block_size, int rt_id, int stride,
                       double sr_factor = 1.0, double Kab = 0.0)
 {
@@ -246,7 +243,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     }
 
     double T = one_m_low2 * x;
-    const SR_RysOrderDesc &ord = desc.ord[n_sr];
+    const RysOrderDesc &ord = desc.ord[n_sr];
     if (T >= ord.tcut) {
         double exp_mY = WITH_EXP_MY ? (exp(-Y) * sr_factor) : sr_factor;
         double a, inv_x, w_prefac;
@@ -305,7 +302,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
 
 __device__ __forceinline__
 int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega,
-                    const SR_RysTableDesc &desc, const double *rjri, const double *Rpq,
+                    const RysTableDesc &desc, const double *rjri, const double *Rpq,
                     double *rw, int nst, int gout_id, int gout_stride)
 {
     if (gout_id >= nroots) return 0;
@@ -336,7 +333,7 @@ struct SR_RysPre1 {
 };
 
 __device__ __forceinline__
-void sr_rys_precompute1(double theta, double abs_om, double omega2, const SR_RysTableDesc &desc, SR_RysPre1 &pre)
+void sr_rys_precompute1(double theta, double abs_om, double omega2, const RysTableDesc &desc, SR_RysPre1 &pre)
 {
     double s_tot = omega2 + theta;
     double inv_s = rsqrt(s_tot);
@@ -346,7 +343,7 @@ void sr_rys_precompute1(double theta, double abs_om, double omega2, const SR_Rys
     pre.low2 = low * low;
     pre.one_m_low2 = theta * inv_denom;
     pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
-    const SR_RysOrderDesc &ord = desc.ord[1];
+    const RysOrderDesc &ord = desc.ord[1];
     pre.nt = ord.nt;
     pre.tcut = ord.tcut;
     pre.dtau = ord.dtau;
@@ -414,7 +411,7 @@ struct SR_RysPre2 {
 };
 
 __device__ __forceinline__
-void sr_rys_precompute2(double theta, double abs_om, double omega2, const SR_RysTableDesc &desc, SR_RysPre2 &pre)
+void sr_rys_precompute2(double theta, double abs_om, double omega2, const RysTableDesc &desc, SR_RysPre2 &pre)
 {
     double s_tot = omega2 + theta;
     double inv_s = rsqrt(s_tot);
@@ -424,7 +421,7 @@ void sr_rys_precompute2(double theta, double abs_om, double omega2, const SR_Rys
     pre.low2 = low * low;
     pre.one_m_low2 = theta * inv_denom;
     pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
-    const SR_RysOrderDesc &ord = desc.ord[2];
+    const RysOrderDesc &ord = desc.ord[2];
     pre.nt = ord.nt;
     pre.tcut = ord.tcut;
     pre.dtau = ord.dtau;

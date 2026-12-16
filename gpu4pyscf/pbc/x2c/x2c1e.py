@@ -31,6 +31,7 @@ import numpy as np
 import cupy as cp
 from pyscf import lib
 from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.x2c import x2c as mol_x2c
 from gpu4pyscf.x2c import sfx2c1e as mol_sfx2c1e
 from gpu4pyscf.x2c.x2c import _block_diag, _sigma_dot
@@ -302,10 +303,12 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
+    lmax = cell.uniq_l_ctr[:,0].max()
+    laux = auxcell.uniq_l_ctr[:,0].max()
 
     if intor == 'nuc':
         kern = libpbc.PBCcontract_int3c2e_auxvec
-        sr_args = (int3c2e._get_sr_rys_table(cp.cuda.runtime.getDevice()),)
+        sr_args = (_get_rys_table(lmax + laux // 2 + 1),)
         nsp_per_block, gout_stride, shm_size = int3c2e.int3c2e_scheme(
             cache_cart_idx=True, gout_width=29, gout_ndim='ij', short_range=False)
         precision = cell.precision
@@ -318,8 +321,6 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
         precision = cell.precision * 1e-2
     else:
         raise NotImplementedError
-    lmax = cell.uniq_l_ctr[:,0].max()
-    laux = auxcell.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
     bas_ij_idx = cell.aggregate_shl_pairs(int3c2e_opt.bas_ij_cache, 1000000)[0]
 

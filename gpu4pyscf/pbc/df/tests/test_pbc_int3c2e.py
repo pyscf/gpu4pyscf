@@ -27,11 +27,18 @@ from gpu4pyscf.gto.mole import SortedCell
 from gpu4pyscf.pbc.df.int3c2e import sr_aux_e2, fill_triu_bvk
 from gpu4pyscf.pbc.df.int2c2e import sr_int2c2e
 from gpu4pyscf.lib.cupy_helper import contract
+from gpu4pyscf.lib.rys import _get_rys_table, librys
 from gpu4pyscf.pbc.lib.kpts_helper import conj_images_in_bvk_cell
 
 
+def test_rys_table_reuse():
+    desc = _get_rys_table(2)
+    with cp.cuda.Stream(non_blocking=True):
+        assert _get_rys_table(4).value == desc.value
+    assert _get_rys_table(1).value == desc.value
+
+
 def test_sr_rys_endpoints():
-    libpbc = int3c2e.libpbc
     low = np.array([0., 1e-8, 0.000426, 0.0035, 0.999, 1.])
     t = np.zeros_like(low)
     for n in range(1, 9):
@@ -39,7 +46,8 @@ def test_sr_rys_endpoints():
         weights = np.empty_like(roots)
         used = np.empty(low.size, dtype=np.int32)
         args = [arr.ctypes.data_as(ctypes.c_void_p) for arr in (t, low, roots, weights, used)]
-        assert libpbc.PBC_eval_sr_rys_test(n, t.size, ctypes.c_double(0.11), *args) == 0
+        desc = _get_rys_table(n)
+        assert librys.eval_sr_rys_test(desc, n, t.size, ctypes.c_double(0.11), *args) == 0
         np.testing.assert_array_equal(used[:-1], n)
         assert used[-1] == 0
         for k in range(2*n):
@@ -51,7 +59,6 @@ def test_sr_rys_endpoints():
 def test_sr_rys_asymptotic_transition():
     from scipy.special import erfcx
 
-    libpbc = int3c2e.libpbc
     for n in range(1, 9):
         # Sample bin centers and edges on both sides of the large-T switch.
         t = 35 + 5*n + np.repeat([-1e-6, 1e-6], 4)
@@ -62,7 +69,8 @@ def test_sr_rys_asymptotic_transition():
         weights = np.empty_like(roots)
         used = np.empty(t.size, dtype=np.int32)
         args = [arr.ctypes.data_as(ctypes.c_void_p) for arr in (t, low, roots, weights, used)]
-        assert libpbc.PBC_eval_sr_rys_test(n, t.size, ctypes.c_double(0.2), *args) == 0
+        desc = _get_rys_table(n)
+        assert librys.eval_sr_rys_test(desc, n, t.size, ctypes.c_double(0.2), *args) == 0
         np.testing.assert_array_equal(used, n)
 
         # The test kernel factors exp(-a**2) out of the short-range moments.

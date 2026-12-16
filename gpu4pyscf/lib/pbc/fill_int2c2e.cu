@@ -20,7 +20,7 @@
 #include "gvhf-rys/vhf.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/rys_roots_for_k.cu"
-#include "pbc/sr_rys_roots.cuh"
+#include "rys/rsh_rys_roots.cuh"
 #include "pbc/recursion.cuh"
 
 #define THREADS         256
@@ -30,7 +30,7 @@
 #define L_AUX1          (L_AUX+1)
 
 __global__ static
-void pbc_int2c2e_kernel(double *out, SR_RysTableDesc sr_desc, PBCIntEnvVars envs,
+void pbc_int2c2e_kernel(double *out, RysTableDesc sr_desc, PBCIntEnvVars envs,
                         double omega, double lr_factor, double sr_factor,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
                         int *gout_stride_lookup)
@@ -201,7 +201,7 @@ void pbc_int2c2e_kernel(double *out, SR_RysTableDesc sr_desc, PBCIntEnvVars envs
 }
 
 extern "C" {
-int fill_int2c2e(double *out, const SR_RysTableDesc *sr_desc, PBCIntEnvVars *envs,
+int fill_int2c2e(double *out, const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
                  double omega, double lr_factor, double sr_factor, int shm_size,
                  int nbatches_shl_pair, int *shl_pair_offsets,
                  uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
@@ -213,7 +213,7 @@ int fill_int2c2e(double *out, const SR_RysTableDesc *sr_desc, PBCIntEnvVars *env
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int2c2e_kernel, blocks, threads, shm_size, stream,
-            out, sr_desc ? *sr_desc : SR_RysTableDesc{}, *envs, omega, lr_factor, sr_factor,
+            out, sr_desc ? *sr_desc : RysTableDesc{}, *envs, omega, lr_factor, sr_factor,
             shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

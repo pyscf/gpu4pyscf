@@ -1,6 +1,6 @@
 # Short-Range Rys Quadrature via 2D Tabulation
 
-Implementation: `gpu4pyscf/lib/pbc/sr_rys_roots.cuh`, `gpu4pyscf/lib/pbc/sr_rys_roots.cu`, wired into `fill_int3c2e.cu`, `unrolled_int3c2e.cu`, `contract_int3c2e.cu`, `fill_int2c2e.cu`, `gpu4pyscf/pbc/df/int3c2e.py`, and `gpu4pyscf/pbc/df/int2c2e.py`.
+Implementation: `gpu4pyscf/lib/rys/rsh_rys_roots.cuh`, `gpu4pyscf/lib/rys/rsh_rys_roots.cu`, wired into `fill_int3c2e.cu`, `unrolled_int3c2e.cu`, `contract_int3c2e.cu`, `fill_int2c2e.cu`, `gpu4pyscf/pbc/df/int3c2e.py`, and `gpu4pyscf/pbc/df/int2c2e.py`.
 
 ## 1. Motivation
 
@@ -71,19 +71,9 @@ At every interpolation node, orthogonal polynomial recurrence coefficients are c
 | **2D regular** | $8 \times 8$ Chebyshev (`T_8` zeros) | Total degree $a + b \le 7$ (`D = 7`) | 36 `(r, w)` pairs | $\Delta\tau \le 0.0110$ ($n_t = 59\dots 71$), $\Delta\sigma \le 0.025$ ($n_s \ge 2$) | $\sim 5\text{–}8 \times 10^{-16}$ |
 | **1D asymptotic** | 10 Chebyshev (`T_10` zeros) | Degree $\le 9$ | 10 `(Z, W)` pairs | `SR_RYS_NA = 58` bins on $a \in [0, 7.25]$, $\Delta a = 0.125$ | $\le 8 \times 10^{-16}$ |
 
-Total degree $D = 7$ is the sweet spot for $\le 10^{-15}$ accuracy: lower degrees ($D \le 6$) require substantially finer grids (increasing table footprint and cache pressure) to stay below $10^{-15}$, whereas higher degrees increase per-patch storage and evaluation cost. (See inline comments in `sr_rys_roots.{cu,cuh}` for monomial reverse-Horner projection and mixed-precision patch packing.)
+Total degree $D = 7$ is the sweet spot for $\le 10^{-15}$ accuracy: lower degrees ($D \le 6$) require substantially finer grids (increasing table footprint and cache pressure) to stay below $10^{-15}$, whereas higher degrees increase per-patch storage and evaluation cost. (See inline comments in `rsh_rys_roots.{cu,cuh}` for monomial reverse-Horner projection and mixed-precision patch packing.)
 
----
-
-## 5. Lazy initialization and reuse
-
-Both Python paths use `_get_sr_rys_table(device_id)`, which caches the descriptor with `lru_cache` per GPU. The 2c2e helper requests a descriptor only for pure SR integrals. The 3c2e helper requests one when creating the evaluator and reuses it for every batch. The direct 3c2e contractions `contract_dm` and `contract_auxvec` pass the same cached descriptor to their CUDA kernels and use the same $n$ roots and screening as the 3c2e fill kernel.
-
-The first call to `PBC_get_sr_rys_desc` on each GPU builds the 2D and asymptotic tables for all orders $n=1,\ldots,8$ over $0\le\text{low}\le1$. The orbital and auxiliary angular momentum limits of 4 and 6 require at most 8 roots for 3c2e and 7 for 2c2e. The fill and contraction kernels share the same allocation across basis sets, geometries and values of $\omega$.
-
-The host holds a mutex during initialization and synchronizes the requesting stream before publishing the descriptor. Subsequent calls retrieve the cached descriptor without synchronizing the stream. The allocation remains on the device for the lifetime of the process.
-
-## 6. Table size and construction
+## 5. Table size and construction
 
 The regular grid has $n_t=\lceil T_{\text{cut}}/(T_{\text{cut}}+22)/0.011\rceil$ bins in $\tau$ and $n_s=40$ bins in $\sigma$ for orders 1–4 or $46$ for orders 5–8. Each of the $n_t n_s$ GPU tasks per order evaluates 64 Chebyshev nodes and generates coefficients for all $n$ roots.
 

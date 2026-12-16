@@ -26,6 +26,7 @@ from pyscf.gto import (
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cupy_helper import (
     contract, asarray, transpose_sum, ndarray, empty_aligned,
     get_avail_mem)
@@ -39,7 +40,7 @@ from gpu4pyscf.df.int3c2e_bdiv import (
     int3c2e_scheme as mol_int3c2e_scheme)
 from gpu4pyscf.pbc.df.ft_ao import (
     libpbc, most_diffuse_pgto, FTOpt, ft_ao_scheme)
-from gpu4pyscf.pbc.df.int2c2e import _estimate_sr_2c2e_rcut, _get_sr_rys_table
+from gpu4pyscf.pbc.df.int2c2e import _estimate_sr_2c2e_rcut
 from gpu4pyscf.pbc.tools.k2gamma import double_translation_indices
 from gpu4pyscf.pbc.lib.kpts_helper import (
     kpts_to_bvkmesh, conj_images_in_bvk_cell, conj_kpts, _normalize_kpts, _get_kmesh,
@@ -601,7 +602,7 @@ class SRInt3c2eOpt:
         int3c2e_envs = self.int3c2e_envs
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
-        sr_desc = _get_sr_rys_table(cp.cuda.runtime.getDevice())
+        sr_desc = _get_rys_table(lmax + laux // 2 + 1)
         kern = libpbc.PBCsr_int3c2e_latsum23
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
@@ -719,7 +720,7 @@ class SRInt3c2eOpt:
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-self.omega),
-            _get_sr_rys_table(cp.cuda.runtime.getDevice()),
+            _get_rys_table(lmax + laux // 2 + 1),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -799,7 +800,7 @@ class SRInt3c2eOpt:
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-self.omega),
-            _get_sr_rys_table(cp.cuda.runtime.getDevice()),
+            _get_rys_table(lmax + laux // 2 + 1),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),

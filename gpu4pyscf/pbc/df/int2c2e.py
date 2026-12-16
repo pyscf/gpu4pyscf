@@ -17,7 +17,6 @@ Periodic 2-center 2-electron short-range Coulomb integral helper functions
 '''
 
 import ctypes
-from functools import lru_cache
 import numpy as np
 import cupy as cp
 from pyscf.gto import ATOM_OF, PTR_COORD, Mole
@@ -26,6 +25,7 @@ from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from pyscf.pbc.lib.kpts_helper import is_zero
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _as_kpts_array
 from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cupy_helper import contract, asarray, hermi_triu
 from gpu4pyscf.gto.mole import (
     PTR_BAS_COORD, SortedGTO, PBCIntEnvVars, most_diffuse_pgto, _scale_sp_ctr_coeff)
@@ -38,7 +38,6 @@ __all__ = [
     'int2c2e', 'sr_int2c2e', 'Int2c2eOpt'
 ]
 
-libpbc.PBC_get_sr_rys_desc.restype = ctypes.c_int
 libpbc.fill_int2c2e.restype = ctypes.c_int
 libpbc.int2c2e_deriv.restype = ctypes.c_int
 
@@ -151,16 +150,6 @@ def int2c2e_scheme(omega=0, gout_width=None, shm_size=SHM_SIZE, deriv=None,
         shm_size += (nfi + nfj) * 3 * 4
     return nsp_per_block, gout_stride, shm_size
 
-@lru_cache(maxsize=None)
-def _get_sr_rys_table(device_id):
-    """Return the shared SR Rys table descriptor for this GPU."""
-    desc = ctypes.c_void_p()
-    with cp.cuda.Device(device_id):
-        stream = cp.cuda.get_current_stream()
-        if libpbc.PBC_get_sr_rys_desc(ctypes.byref(desc), ctypes.c_void_p(stream.ptr)):
-            raise RuntimeError('Failed to initialize SR Rys table')
-    return desc
-
 class Int2c2eOpt:
     def __init__(self, cell, bvkmesh=None):
         cell = self.cell = SortedGTO.from_cell(cell)
@@ -242,7 +231,7 @@ class Int2c2eOpt:
         out = cp.empty((bvk_ncells, nao, nao))
         sr_desc = None
         if omega < 0 and lr_factor == 0:
-            sr_desc = _get_sr_rys_table(cp.cuda.runtime.getDevice())
+            sr_desc = _get_rys_table(lmax + 1)
         err = libpbc.fill_int2c2e(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
             sr_desc, ctypes.byref(rys_envs),

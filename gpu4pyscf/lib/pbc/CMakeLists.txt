@@ -21,6 +21,7 @@ set_target_properties(pbc PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
   CUDA_SEPARABLE_COMPILATION ON)
 gpu4pyscf_configure_gpu_target(pbc)
+add_dependencies(pbc rys)
 
 if (USE_SYCL)
   # rys_roots_dat.cu is included by rys_roots.cuh as constexpr tables; do not
