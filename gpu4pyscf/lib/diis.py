@@ -14,23 +14,21 @@
 #
 # Author: Qiming Sun <osirpt.sun@gmail.com>
 #
-# modified by Xiaojie Wu <wxj6000@gmail.com>
+# modified by Xiaojie Wu <wxj6000@gmail.com>; Jiashu Liang <jsliang25@gmail.com>
 
-"""
-DIIS
-"""
+"""Direct Inversion in the Iterative Subspace (DIIS) for GPU4PySCF."""
 
 import sys
 import numpy as np
 import cupy
 from pyscf.lib import logger
-from pyscf.lib import misc
 from pyscf import __config__
 
 # PCCP, 4, 11 (2002); DOI:10.1039/B108658H
 # GEDIIS, JCTC, 2, 835 (2006); DOI:10.1021/ct050275a
 # C2DIIS, IJQC, 45, 31 (1993); DOI:10.1002/qua.560450106
 # SCF-EDIIS, JCP 116, 8255 (2002); DOI:10.1063/1.1470195
+
 
 class DIIS(object):
     '''Direct inversion in the iterative subspace method.
@@ -110,7 +108,7 @@ class DIIS(object):
         self.space = 6
         self.min_space = 1
         if incore is not None:
-            self.incore = incore # Whehter stored in GPU memory
+            self.incore = incore # Whether stored in GPU memory
 
         # data stored in GPU memory or host memory, not on disk
         assert filename is None
@@ -121,47 +119,81 @@ class DIIS(object):
         self._H = None
         self._xprev = None
         self._err_vec_touched = False
+        # Keep general lib.DIIS backward-compatible with complex weights;
+        # Hermitian SCF subclasses (CDIIS/ODIIS) opt in to real_coeff=True.
+        self.real_coeff = False
+        # Expose active slot order and Pulay weights for inspection and subclasses.
+        self._last_slots = []
+        self._last_c = None
 
-    def _store(self, key, value):
+    def reset(self, mol=None):
+        '''Clear all stored vectors, error Gram matrix, and bookkeeping state.'''
+        self._buffer.clear()
+        self._bookkeep = []
+        self._head = 0
+        self._H = None
+        self._xprev = None
+        self._err_vec_touched = False
+        self._last_slots = []
+        self._last_c = None
+
+    def _store(self, key, value, own=False):
         if not self.incore and isinstance(value, cupy.ndarray):
             value = value.get()
+        elif (not own) and hasattr(value, 'copy'):
+            # Store an independent copy (for both device incore arrays and host
+            # NumPy arrays when incore=False) so caller in-place edits never
+            # mutate stored DIIS history.
+            value = value.copy()
         self._buffer[key] = value
 
-    def push_err_vec(self, xerr):
+    def _push_err_vec(self, xerr, own=False):
         self._err_vec_touched = True
         if self._head >= self.space:
             self._head = 0
         key = 'e%d' % self._head
-        self._store(key, xerr.ravel())
+        self._store(key, xerr.ravel(), own=own)
 
-    def push_vec(self, x):
+    def push_err_vec(self, xerr):
+        self._push_err_vec(xerr, own=False)
+
+    def _push_vec(self, x, own=False):
         x = x.ravel()
 
         if len(self._bookkeep) >= self.space:
             self._bookkeep = self._bookkeep[1-self.space:]
 
         if self._err_vec_touched:
+            # Deduplicate slot indices when _head wraps after trimming/rollback.
+            if self._head in self._bookkeep:
+                self._bookkeep.remove(self._head)
             self._bookkeep.append(self._head)
             key = 'x%d' % (self._head)
-            self._store(key, x)
+            self._store(key, x, own=own)
             self._head += 1
 
         elif self._xprev is None:
-            # If push_err_vec is not called in advance, the error vector is generated
-            # as the diff of the current vec and previous returned vec (._xprev)
-            # So store the first trial vec as the previous returned vec
-            self._xprev = x
-            self._store('xprev', x)
+            self._store('xprev', x, own=own)
+            self._xprev = self._buffer['xprev']
 
         else:
             if self._head >= self.space:
                 self._head = 0
+            if self._head in self._bookkeep:
+                self._bookkeep.remove(self._head)
             self._bookkeep.append(self._head)
-            ekey = 'e%d'%self._head
-            xkey = 'x%d'%self._head
-            self._store(xkey, x)
-            self._store(ekey, x - self._xprev)
+            ekey = 'e%d' % self._head
+            xkey = 'x%d' % self._head
+            self._store(xkey, x, own=own)
+            if (not self.incore) and isinstance(self._xprev, np.ndarray) and (xkey in self._buffer):
+                self._buffer[ekey] = self._buffer[xkey] - self._xprev
+            else:
+                xprev = cupy.asarray(self._xprev) if isinstance(x, cupy.ndarray) else self._xprev
+                self._store(ekey, x - xprev, own=True)
             self._head += 1
+
+    def push_vec(self, x):
+        self._push_vec(x, own=False)
 
     def get_err_vec(self, idx):
         if self._buffer:
@@ -178,6 +210,37 @@ class DIIS(object):
     def get_num_vec(self):
         return len(self._bookkeep)
 
+    def _clear_history(self):
+        '''Clear stored subspace buffers/Gram matrix while keeping instance
+        configuration (space, min_space, incore, Corth, etc.) intact.'''
+        self._buffer.clear()
+        self._bookkeep = []
+        self._head = 0
+        self._H = None
+        self._xprev = None
+        self._err_vec_touched = False
+        self._last_slots = []
+        self._last_c = None
+
+    def _sync_space_capacity(self):
+        '''Reconcile Gram matrix capacity and ring-buffer write pointer when
+        self.space was modified between SCF runs (preserving history on window
+        expansion and resetting cleanly on shrink).'''
+        if self._H is not None and self._H.shape[0] != self.space + 1:
+            old_h_dim = int(self._H.shape[0])
+            if (
+                self.space + 1 > old_h_dim
+                and self._bookkeep
+                and max(self._bookkeep) + 1 < old_h_dim
+            ):
+                new_H = np.zeros((self.space + 1, self.space + 1), dtype=self._H.dtype)
+                new_H[0, 1:] = new_H[1:, 0] = 1
+                new_H[:old_h_dim, :old_h_dim] = self._H
+                self._H = new_H
+                self._head = max(self._bookkeep) + 1
+            else:
+                self._clear_history()
+
     def update(self, x, xerr=None):
         '''Extrapolate vector
 
@@ -188,58 +251,184 @@ class DIIS(object):
         the current given vector and the last given vector as the error
         vector to extrapolate the vector.
         '''
+        return self._update_owned(x, xerr=xerr, own_x=False, own_xerr=False)
+
+    def _update_owned(self, x, xerr=None, *, own_x=False, own_xerr=False):
+        '''Internal update entry allowing native CDIIS/ODIIS to transfer
+        ownership of freshly allocated exclusive ``pack_tril`` arrays without
+        an extra device copy; public ``update`` always stores defensive copies.'''
+        # WHY: When a caller reuses an external DIIS instance across geometry
+        # steps where overlap linear-dependency truncation changes nmo (or nao),
+        # existing packed error/Fock vectors have incompatible lengths. Discard
+        # incompatible history BEFORE writing a new slot or updating _H, while
+        # preserving all history untouched on compatible warm restarts.
+        self._sync_space_capacity()
+        if self._bookkeep:
+            ref_slot = self._bookkeep[-1]
+            x_old = self._buffer.get('x%d' % ref_slot)
+            e_old = self._buffer.get('e%d' % ref_slot)
+            incompat = (x_old is not None and int(np.size(x_old)) != int(x.size))
+            if xerr is not None and e_old is not None and int(np.size(e_old)) != int(xerr.size):
+                incompat = True
+            if incompat:
+                self._clear_history()
+        elif self._xprev is not None and int(np.size(self._xprev)) != int(x.size):
+            self._clear_history()
+
+        inst_dict = getattr(self, '__dict__', {})
         if xerr is not None:
-            self.push_err_vec(xerr)
-        self.push_vec(x)
+            if own_xerr and 'push_err_vec' not in inst_dict and type(self).push_err_vec is _ORIG_DIIS_PUSH_ERR_VEC:
+                self._push_err_vec(xerr, own=True)
+            else:
+                self.push_err_vec(xerr)
+        if own_x and 'push_vec' not in inst_dict and type(self).push_vec is _ORIG_DIIS_PUSH_VEC:
+            self._push_vec(x, own=True)
+        else:
+            self.push_vec(x)
 
         nd = self.get_num_vec()
-        if nd < self.min_space:
-            return x
+        if nd == 0:
+            return x.copy().reshape(x.shape)
 
+        # Populate Gram row/column for the newly pushed error vector BEFORE
+        # checking nd < self.min_space (matching pyscf.lib.diis) so early slots
+        # do not leave uninitialized zeros in self._H when min_space >= 2.
         dt = self.get_err_vec(self._head-1)
+        real_coeff = getattr(self, 'real_coeff', False)
+        # WHY: Accumulate Gram inner products in float64/complex128 even for
+        # float32/complex64 error vectors so large-minus-large cancellation
+        # does not round away small orthogonal error components, while hoisting
+        # dt promotion outside the slot loop to avoid redundant conversions.
+        dt_is_cplx = bool(np.iscomplexobj(dt))
         if self._H is None:
-            self._H = np.zeros((self.space+1,self.space+1), dt.dtype)
+            h_dtype = np.float64 if real_coeff else (np.complex128 if dt_is_cplx else np.float64)
+            self._H = np.zeros((self.space+1,self.space+1), h_dtype)
             self._H[0,1:] = self._H[1:,0] = 1
-        for i in range(nd):
+        elif (not real_coeff) and dt_is_cplx and (not np.iscomplexobj(self._H)):
+            self._H = self._H.astype(np.complex128)
+        active = self._bookkeep if len(self._bookkeep) == nd else range(nd)
+        dt_f64 = None if dt_is_cplx else dt.astype(np.float64, copy=False)
+        dt_c128 = dt.astype(np.complex128, copy=False) if dt_is_cplx else None
+        head_slot = self._head - 1
+        for i in active:
             dti = self.get_err_vec(i)
-            tmp = cupy.asnumpy(dt.conj().dot(dti))
-            self._H[self._head,i+1] = tmp
-            self._H[i+1,self._head] = tmp.conjugate()
-        dt = None
+            if dt_is_cplx or np.iscomplexobj(dti):
+                if dt_c128 is None:
+                    dt_c128 = dt.astype(np.complex128, copy=False)
+                dt_p = dt_c128
+                dti_p = dt_c128 if i == head_slot else dti.astype(np.complex128, copy=False)
+            else:
+                dt_p = dt_f64
+                dti_p = dt_f64 if i == head_slot else dti.astype(np.float64, copy=False)
+            tmp = cupy.asnumpy(dt_p.conj().dot(dti_p))
+            if real_coeff:
+                # For real weights c, c^T B c = c^T Re(B) c because Im(B) is
+                # skew-symmetric; solving over Re(B) keeps Pulay weights real so
+                # complex Hermitian Fock matrices retain real diagonals after unpack_tril.
+                tmp = float(np.real(tmp))
+                self._H[self._head,i+1] = tmp
+                self._H[i+1,self._head] = tmp
+            else:
+                if np.iscomplexobj(tmp) and (not np.iscomplexobj(self._H)):
+                    self._H = self._H.astype(np.complex128)
+                self._H[self._head,i+1] = tmp
+                self._H[i+1,self._head] = tmp.conjugate()
+        dt = dt_f64 = dt_c128 = None
+
+        if nd < self.min_space:
+            return x.copy().reshape(x.shape)
 
         if self._xprev is None:
             xnew = cupy.asarray(self.extrapolate(nd))
         else:
             self._xprev = None # release memory first
-            xnew = self.extrapolate(nd)
-            self._store('xprev', xnew)
-            self._xprev = xnew = cupy.asarray(xnew)
+            self._buffer.pop('xprev', None)
+            xext = self.extrapolate(nd)
+            if (not self.incore) and isinstance(xext, np.ndarray) and self._diisfile is None:
+                # xext is already an unaliased host array; keep it directly as
+                # _xprev before uploading to device, saving one D2H per cycle.
+                self._buffer['xprev'] = xext
+                self._xprev = xext
+                xnew = cupy.asarray(xext)
+            else:
+                xnew = cupy.asarray(xext)
+                # _store makes one unaliased copy (or host copy when incore=False);
+                # share that single private buffer with _xprev to avoid duplicating
+                # the vector while keeping the returned array unaliased.
+                self._store('xprev', xnew)
+                self._xprev = self._buffer['xprev']
         return xnew.reshape(x.shape)
+
+    def _combine_slots(self, slots, c):
+        '''Linearly combine stored vectors with weights ``c`` into a fresh
+        unaliased array: accumulate in high precision (float64/complex128) and
+        preserve the active Fock history dtype (e.g., all-float32 returns
+        float32 before H2D upload, expanding to complex only when history or
+        weights are genuinely complex).'''
+        vecs = [self.get_vec(s) for s in slots]
+        vec_dt = np.result_type(*(v.dtype for v in vecs))
+        c_is_cplx = bool(np.iscomplexobj(c) and np.any(np.imag(c) != 0))
+        if c_is_cplx and not np.iscomplexobj(np.empty(0, dtype=vec_dt)):
+            out_dt = np.result_type(vec_dt, np.complex64)
+        else:
+            out_dt = vec_dt
+        acc_dt = np.result_type(out_dt, np.asarray(c).dtype)
+        first = vecs[0]
+        if first.dtype == acc_dt and (np.iscomplexobj(first) or not np.iscomplexobj(c[0])):
+            xnew = first * c[0]
+        else:
+            xnew = first.astype(acc_dt, copy=True)
+            xnew *= c[0]
+        for vec, ci in zip(vecs[1:], c[1:]):
+            xnew += vec * ci
+        if xnew.dtype != out_dt:
+            if (not np.iscomplexobj(np.empty(0, dtype=out_dt))) and np.iscomplexobj(xnew):
+                xnew = xnew.real
+            # WHY: .real on complex128 produces a strided view (c_contiguous=False),
+            # which breaks unpack_tril's C-pointer contiguity contract if uncopied.
+            xnew = xnew.astype(out_dt, order='C', copy=not xnew.flags.c_contiguous)
+        return xnew
 
     def extrapolate(self, nd=None):
         if nd is None:
             nd = self.get_num_vec()
         if nd == 0:
             raise RuntimeError('No vector found in DIIS object.')
+        use_bookkeep = (len(self._bookkeep) == nd)
+        slots = list(self._bookkeep) if use_bookkeep else list(range(nd))
+        n_slots = len(slots)
+        if slots == list(range(n_slots)):
+            B_full = self._H[1 : n_slots + 1, 1 : n_slots + 1]
+        else:
+            idx1 = [s + 1 for s in slots]
+            B_full = self._H[np.ix_(idx1, idx1)]
+        if getattr(self, 'real_coeff', False):
+            B_full = np.real(B_full).astype(np.float64, copy=False)
 
-        h = self._H[:nd+1,:nd+1]
-        g = np.zeros(nd+1, h.dtype)
+        h = np.zeros((n_slots + 1, n_slots + 1), dtype=B_full.dtype)
+        h[0, 1:] = h[1:, 0] = 1
+        h[1:, 1:] = B_full
+        g = np.zeros(n_slots + 1, h.dtype)
         g[0] = 1
 
         w, v = np.linalg.eigh(h)
-        if any(abs(w)<1e-14):
+        if any(abs(w) < 1e-14):
             logger.debug(self, 'Linear dependence found in DIIS error vectors.')
-            idx = abs(w)>1e-14
-            c = (v[:,idx]/w[idx]).dot(v[:,idx].T.conj().dot(g))
+            idx = abs(w) > 1e-14
+            c_full = (v[:, idx] / w[idx]).dot(v[:, idx].T.conj().dot(g))
         else:
             try:
-                c = np.linalg.solve(h, g)
-            except np.linalg.linalg.LinAlgError as e:
+                c_full = np.linalg.solve(h, g)
+            except np.linalg.LinAlgError as e:
                 logger.warn(self, ' diis singular, eigh(h) %s', w)
                 raise e
-        logger.debug1(self, 'diis-c %s', c)
+        c = c_full[1:]
+        self._last_slots = slots
+        self._last_c = c
+        logger.debug1(self, 'diis-c %s', c_full)
+        return self._combine_slots(slots, c)
 
-        xnew = 0.
-        for i, ci in enumerate(c[1:]):
-            xnew += self.get_vec(i) * ci
-        return xnew
+
+_ORIG_DIIS_UPDATE = DIIS.update
+_ORIG_DIIS_PUSH_ERR_VEC = DIIS.push_err_vec
+_ORIG_DIIS_PUSH_VEC = DIIS.push_vec

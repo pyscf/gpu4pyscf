@@ -14,12 +14,13 @@
 #
 # Author: Qiming Sun <osirpt.sun@gmail.com>
 #
-# modified by Xiaojie Wu <wxj6000@gmail.com>; Zhichen Pu <hoshishin@163.com>
+# modified by Xiaojie Wu <wxj6000@gmail.com>; Zhichen Pu <hoshishin@163.com>; Jiashu Liang <jsliang25@gmail.com>
 
 """
 DIIS
 """
 
+import numpy as np
 import cupy as cp
 import scipy.linalg
 import scipy.optimize
@@ -36,6 +37,37 @@ from gpu4pyscf.lib.cupy_helper import (
 # C2DIIS, IJQC, 45, 31 (1993); DOI:10.1002/qua.560450106
 # SCF-EDIIS, JCP 116, 8255 (2002); DOI:10.1063/1.1470195
 
+def _is_unmodified_builtin_func(fn, mod_name, qualname):
+    '''Return True only when ``fn`` is the original unmodified Python function
+    defined in ``mod_name`` with ``qualname`` (immune to runtime class/module
+    monkey-patching and ``@functools.wraps`` wrappers).'''
+    if fn is None or hasattr(fn, '__wrapped__'):
+        return False
+    if getattr(fn, '__module__', None) != mod_name:
+        return False
+    code = getattr(fn, '__code__', None)
+    if code is None or code.co_freevars not in ((), ('__class__',)):
+        return False
+    import os
+    import sys
+    mod = sys.modules.get(mod_name)
+    mod_file = getattr(mod, '__file__', None) if mod is not None else None
+    if not mod_file:
+        return False
+    p_fn = os.path.realpath(code.co_filename)
+    p_mod = os.path.realpath(mod_file)
+    if p_fn.endswith(('.pyc', '.pyo')):
+        p_fn = p_fn[:-1]
+    if p_mod.endswith(('.pyc', '.pyo')):
+        p_mod = p_mod[:-1]
+    if p_fn != p_mod:
+        return False
+    if getattr(fn, '__qualname__', None) == qualname:
+        return True
+    func_name = qualname.rsplit('.', 1)[-1]
+    return (not qualname.startswith('SCFWithSolvent.')) and getattr(fn, '__qualname__', None) == func_name
+
+
 # error vector = SDF-FDS
 # error vector = F_ai ~ (S-SDS)*S^{-1}FDS = FDS - SDFDS ~ FDS-SDF in converge
 class CDIIS(lib.diis.DIIS):
@@ -45,12 +77,132 @@ class CDIIS(lib.diis.DIIS):
         lib.diis.DIIS.__init__(self, mf, filename)
         self.rollback = False
         self.Corth = None
+        self._corth_ref = None
+        self._corth_obj = None
+        self._corth_driver_owned = False
         self.space = 8
         self.damp = 0
+        # Real Pulay weights keep complex Hermitian Fock diagonals strictly real
+        # after pack_tril/unpack_tril (which conjugates only off-diagonals).
+        self.real_coeff = True
+
+    def _snapshot_corth(self, corth):
+        '''Return an independent copy of Corth kept on host when offloaded
+        (incore=False) or when Corth already resides on host (e.g. hf_lowmem),
+        so caller mutations cannot alter _corth_ref without wasting GPU VRAM
+        or PCIe transfers on a host-resident Corth.'''
+        if isinstance(corth, np.ndarray):
+            return corth.copy()
+        if self.incore is False:
+            arr = asarray(corth)
+            return arr.get().copy() if hasattr(arr, 'get') else np.array(arr, copy=True)
+        return asarray(corth).copy()
+
+    @staticmethod
+    def _corth_exact_equal(prev, curr):
+        '''Exact coordinate equality between a stored Corth snapshot and the
+        current Corth. Avoids default allclose (1e-5) that misses small-angle
+        basis rotations amplified by large Pulay weights, and compares mixed
+        host/device arrays in byte-bounded 2D slices so k-point Corth never
+        triggers a full multi-GB download.'''
+        if prev.shape != curr.shape:
+            return False
+        prev_is_host = isinstance(prev, np.ndarray)
+        curr_is_host = isinstance(curr, np.ndarray)
+        if prev_is_host and curr_is_host:
+            return bool(np.array_equal(prev, curr))
+        if prev_is_host != curr_is_host:
+            host_arr, dev_arr = (prev, curr) if prev_is_host else (curr, prev)
+            # WHY: Slice along leading k-point axes and AO rows directly without
+            # reshaping a non-contiguous 3D device array (which would copy the
+            # entire array first), and bound slice size using actual device
+            # transfer itemsize so mixed host/device dtypes never exceed 8 MiB.
+            chunk_bytes = 8 * (1024 ** 2)
+            item_bytes = max(int(dev_arr.dtype.itemsize), int(host_arr.dtype.itemsize))
+            if dev_arr.ndim <= 1:
+                step = max(1, chunk_bytes // max(item_bytes, 1))
+                n0 = int(dev_arr.shape[0]) if dev_arr.ndim == 1 else 1
+                if dev_arr.ndim == 0:
+                    blk_h = dev_arr.get() if hasattr(dev_arr, 'get') else np.asarray(dev_arr)
+                    return bool(np.array_equal(host_arr, blk_h))
+                for i0 in range(0, n0, step):
+                    i1 = min(i0 + step, n0)
+                    blk = dev_arr[i0:i1]
+                    blk_h = blk.get() if hasattr(blk, 'get') else np.asarray(blk)
+                    if not np.array_equal(host_arr[i0:i1], blk_h):
+                        return False
+                return True
+            ncols = int(dev_arr.shape[-1])
+            nrows = int(dev_arr.shape[-2])
+            row_bytes = max(ncols * item_bytes, 1)
+            step = max(1, chunk_bytes // row_bytes)
+            for prefix in np.ndindex(dev_arr.shape[:-2]):
+                h_plane = host_arr[prefix] if prefix else host_arr
+                d_plane = dev_arr[prefix] if prefix else dev_arr
+                for i0 in range(0, nrows, step):
+                    i1 = min(i0 + step, nrows)
+                    blk = d_plane[i0:i1]
+                    blk_h = blk.get() if hasattr(blk, 'get') else np.asarray(blk)
+                    if not np.array_equal(h_plane[i0:i1], blk_h):
+                        return False
+            return True
+        return bool(cp.array_equal(asarray(prev), asarray(curr)))
+
+    def _check_corth_gauge(self):
+        '''Reset stale MO-basis Pulay error history if self.Corth was rebound,
+        regenerated after Corth=None, rotated, or mutated in place.'''
+        corth = self.Corth
+        if corth is None:
+            return
+        # WHY: When the SCF driver owns a private DIIS instance with no user
+        # callback, Corth is fixed for the entire SCF loop; skip per-cycle full
+        # Corth D2H downloads (up to 4.6 GB/cycle on large offloaded k-point
+        # runs) and duplicate GPU snapshot VRAM while still verifying any rebind.
+        prev = getattr(self, '_corth_ref', None)
+        if getattr(self, '_corth_driver_owned', False):
+            corth_obj = getattr(self, '_corth_obj', None)
+            if corth is corth_obj:
+                return
+            if corth_obj is None and not self._bookkeep:
+                self._corth_obj = corth
+                return
+            # Corth was rebound to a different array: demote from driver-owned
+            # fast path, release the obsolete _corth_obj reference immediately,
+            # compare against it to reset stale MO-basis Pulay history, and
+            # always establish _corth_ref so later in-place edits are caught.
+            self._corth_driver_owned = False
+            self._corth_obj = None
+            curr_arr = corth if isinstance(corth, np.ndarray) else asarray(corth)
+            if corth_obj is not None and not self._corth_exact_equal(corth_obj, curr_arr) and self._bookkeep:
+                lib.diis.DIIS.reset(self)
+            self._corth_ref = self._snapshot_corth(curr_arr)
+            return
+        # WHY: Keep already-on-host Corth (e.g., low-memory LRHF/LRKS) on CPU so
+        # gauge verification does not upload and re-download the full AO matrix.
+        curr_arr = corth if isinstance(corth, np.ndarray) else asarray(corth)
+        if prev is not None:
+            same = self._corth_exact_equal(prev, curr_arr)
+            if not same:
+                if self._bookkeep:
+                    lib.diis.DIIS.reset(self)
+                self._corth_ref = self._snapshot_corth(curr_arr)
+                return
+            if self.incore is False and not isinstance(prev, np.ndarray):
+                self._corth_ref = self._snapshot_corth(curr_arr)
+        else:
+            self._corth_ref = self._snapshot_corth(curr_arr)
+
+    def reset(self, mol=None):
+        lib.diis.DIIS.reset(self, mol=mol)
+        self._corth_ref = None
+        self._corth_obj = None
+        self._driver_corth_obj = None
 
     def update(self, s, d, f, *args, **kwargs):
-        if d.dtype == cp.complex128:
-            s = s.astype(cp.complex128)
+        if cp.iscomplexobj(d) or cp.iscomplexobj(f):
+            s = s.astype(cp.complex128, copy=False)
+            d = d.astype(cp.complex128, copy=False)
+            f = f.astype(cp.complex128, copy=False)
         errvec = self._sdf_err_vec(s, d, f)
         if self.incore is None:
             mem_avail = get_avail_mem()
@@ -58,6 +210,9 @@ class CDIIS(lib.diis.DIIS):
             if not self.incore:
                 logger.debug(self, 'Large system detected. DIIS intermediates '
                              'are saved in the host memory')
+        # Check Corth AFTER _sdf_err_vec (catching Corth=None auto-regeneration)
+        # and AFTER self.incore is decided (so offloaded snapshots stay on host).
+        self._check_corth_gauge()
         if self.Corth.ndim == 3:
             nao, nmo = self.Corth.shape[-2:]
         else:
@@ -74,7 +229,12 @@ class CDIIS(lib.diis.DIIS):
                 f_prev = asarray(f_prev)
             f_in = f * (1 - self.damp) + f_prev * self.damp
         f_tril = pack_tril(f_in.reshape(-1,nao,nao))
-        xnew = lib.diis.DIIS.update(self, f_tril, xerr=errvec)
+        # Transfer ownership of freshly packed exclusive buffers when base
+        # DIIS.update is unmodified; otherwise honor base-class @wraps hooks.
+        if lib.diis.DIIS.update is lib.diis._ORIG_DIIS_UPDATE:
+            xnew = lib.diis.DIIS._update_owned(self, f_tril, xerr=errvec, own_x=True, own_xerr=True)
+        else:
+            xnew = asarray(lib.diis.DIIS.update(self, f_tril, xerr=errvec))
         if self.rollback > 0 and len(self._bookkeep) == self.space:
             self._bookkeep = self._bookkeep[-self.rollback:]
         return unpack_tril(xnew).reshape(f.shape)

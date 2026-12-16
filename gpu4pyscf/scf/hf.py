@@ -157,6 +157,183 @@ def get_hcore(mol):
         h += get_ecp(mol)
     return h
 
+_NATIVE_CDIIS_UPDATE = diis.CDIIS.update
+
+
+def _is_native_get_fock(mf):
+    '''Identify unmodified built-in gpu4pyscf ``get_fock`` implementations
+    (including ``SCFWithSolvent.get_fock`` chaining to its superclass) without
+    reading mutable class attributes, so runtime class-level monkey-patches or
+    ``@functools.wraps`` overrides are never mistaken for built-ins.'''
+    if 'get_fock' in getattr(mf, '__dict__', {}):
+        return False
+    from gpu4pyscf.scf import diis as _diis_mod
+    check_fn = _diis_mod._is_unmodified_builtin_func
+    specs = (
+        ('gpu4pyscf.scf.hf', 'get_fock'),
+        ('gpu4pyscf.scf.uhf', 'get_fock'),
+        ('gpu4pyscf.scf.rohf', 'ROHF.get_fock'),
+        ('gpu4pyscf.scf.hf_lowmem', 'RHF.get_fock'),
+        ('gpu4pyscf.dft.ucdft', 'CDFT_UKS.get_fock'),
+        ('gpu4pyscf.pbc.scf.khf', 'get_fock'),
+        ('gpu4pyscf.pbc.scf.kuhf', 'get_fock'),
+        ('gpu4pyscf.pbc.scf.ghf', 'GHF.get_fock'),
+        ('gpu4pyscf.pbc.dft.kucdft', 'CDFT_KUKS.get_fock'),
+    )
+    for cls in type(mf).__mro__:
+        if 'get_fock' in cls.__dict__:
+            fn = cls.__dict__['get_fock']
+            if check_fn(fn, 'gpu4pyscf.solvent._attach_solvent', 'SCFWithSolvent.get_fock'):
+                continue
+            return any(check_fn(fn, m, q) for m, q in specs)
+    return False
+
+
+def _can_own_diis_corth(mf, mf_diis, callback=None):
+    '''Return True only when the SCF driver exclusively owns mf_diis and every
+    hook receiving it or the shared x_orth buffer (callback, check_convergence,
+    get_fock, eig/_eigh, DIIS.update) is an unmodified built-in implementation
+    so Corth cannot be mutated in place.'''
+    if callback is not None or getattr(mf, 'callback', None) is not None or getattr(mf, 'check_convergence', None) is not None:
+        return False
+    mf_dict = getattr(mf, '__dict__', {})
+    if 'update' in getattr(mf_diis, '__dict__', {}) or 'eig' in mf_dict or '_eigh' in mf_dict:
+        return False
+    if not _is_native_get_fock(mf):
+        return False
+    import sys
+    from gpu4pyscf.scf import diis as _diis_mod
+    check_fn = _diis_mod._is_unmodified_builtin_func
+    eig_specs = (
+        ('gpu4pyscf.scf.hf', 'SCF.eig'),
+        ('gpu4pyscf.scf.uhf', 'UHF.eig'),
+        ('gpu4pyscf.scf.rohf', 'ROHF.eig'),
+        ('gpu4pyscf.pbc.scf.khf', 'KSCF.eig'),
+        ('gpu4pyscf.pbc.scf.kuhf', 'KUHF.eig'),
+        ('gpu4pyscf.pbc.scf.kghf', 'KGHF.eig'),
+        ('pyscf.scf.hf', 'SCF.eig'),
+        ('pyscf.scf.uhf', 'UHF.eig'),
+        ('pyscf.scf.rohf', 'ROHF.eig'),
+    )
+    for attr_eig in ('eig', '_eigh'):
+        for cls in type(mf).__mro__:
+            if attr_eig in cls.__dict__:
+                fn_e = cls.__dict__[attr_eig]
+                if isinstance(fn_e, staticmethod):
+                    fn_e = fn_e.__func__
+                if not any(check_fn(fn_e, m, q) for m, q in eig_specs):
+                    return False
+                break
+    upd_fn = getattr(getattr(mf_diis, 'update', None), '__func__', None)
+    d_cls = type(mf_diis)
+    if d_cls is diis.CDIIS and upd_fn is _NATIVE_CDIIS_UPDATE:
+        return True
+    lm_mod = sys.modules.get('gpu4pyscf.scf.hf_lowmem')
+    lm_cdiis = getattr(lm_mod, 'CDIIS', None) if lm_mod is not None else None
+    return bool(
+        lm_cdiis is not None
+        and d_cls is lm_cdiis
+        and check_fn(upd_fn, 'gpu4pyscf.scf.hf_lowmem', 'CDIIS.update')
+    )
+
+
+def _is_s_orthonormal_corth(corth, s1e):
+    '''Verify Corth^H @ S @ Corth == I within dtype machine tolerance across
+    2D molecular and 3D k-point (including stack_with_padding) layouts so an
+    external Corth remains valid on the same geometry but resets cleanly when
+    reused across geometry changes.'''
+    if s1e is None:
+        return True
+    c_shape = getattr(corth, 'shape', None)
+    s_shape = getattr(s1e, 'shape', None)
+    if c_shape is None or s_shape is None or len(c_shape) != len(s_shape) or c_shape[:-1] != s_shape[:-1]:
+        return False
+    nmo_c = int(c_shape[-1])
+    nao_c = int(c_shape[-2])
+    if nmo_c <= 0 or nmo_c > nao_c:
+        return False
+    eps_dt = float(np.finfo(np.result_type(corth.dtype, s1e.dtype, np.float32)).eps)
+    orth_tol = float(np.sqrt(eps_dt)) * max(nmo_c, 1)
+    if len(s_shape) == 2:
+        c_gpu = cupy.asarray(corth)
+        s_gpu = cupy.asarray(s1e)
+        gram = sandwich_dot(s_gpu, c_gpu)
+        eye_m = cupy.eye(nmo_c, dtype=gram.dtype)
+        return bool(float(cupy.max(cupy.abs(gram - eye_m))) <= orth_tol)
+    if len(s_shape[1:]) != 2:
+        return False
+    # WHY: sandwich_dot expects 2D Corth, and k-point stack_with_padding pads
+    # trailing [nmo_k : max_nmo] columns with zeros when linear dependency drops
+    # modes at a subset of k-points; validate each 2D k-point slice in place.
+    max_nmo_seen = 0
+    for k in range(int(s_shape[0])):
+        ck = cupy.asarray(corth[k])
+        sk = cupy.asarray(s1e[k])
+        nz = np.flatnonzero(cupy.asnumpy(cupy.any(ck != 0, axis=0)))
+        if len(nz) == 0:
+            return False
+        nmo_k = int(nz[-1]) + 1
+        max_nmo_seen = max(max_nmo_seen, nmo_k)
+        gram_k = sandwich_dot(sk, ck[:, :nmo_k])
+        eye_k = cupy.eye(nmo_k, dtype=gram_k.dtype)
+        if float(cupy.max(cupy.abs(gram_k - eye_k))) > orth_tol:
+            return False
+    return max_nmo_seen == nmo_c
+
+def _refresh_diis_corth(mf_diis, x_orth, s1e=None):
+    '''Refresh driver-managed Corth on a caller-supplied DIIS instance while
+    preserving explicit caller-supplied S-orthonormal Corth projections (e.g.,
+    frozen-core subspaces) on the current geometry.'''
+    if x_orth is None or not hasattr(mf_diis, 'Corth'):
+        return
+    if isinstance(x_orth, list):  # k-point
+        new_corth = stack_with_padding(x_orth)
+    else:
+        new_corth = cupy.asarray(x_orth)
+    cur_corth = mf_diis.Corth
+    driver_corth = getattr(mf_diis, '_driver_corth_obj', None)
+    if cur_corth is not None and cur_corth is not driver_corth:
+        cur_shape = getattr(cur_corth, 'shape', None)
+        if (
+            cur_shape is not None
+            and len(cur_shape) == new_corth.ndim
+            and cur_shape[:-1] == new_corth.shape[:-1]
+            and _is_s_orthonormal_corth(cur_corth, s1e)
+        ):
+            mf_diis._driver_corth_obj = None
+            return
+        if hasattr(mf_diis, 'reset'):
+            mf_diis.reset()
+    same_gauge = False
+    old_ref = getattr(mf_diis, '_corth_ref', None)
+    old_corth = old_ref if old_ref is not None else cur_corth
+    if old_corth is not None:
+        if hasattr(mf_diis, '_corth_exact_equal'):
+            same_gauge = mf_diis._corth_exact_equal(old_corth, new_corth)
+        else:
+            old_arr = cupy.asarray(old_corth)
+            same_gauge = (
+                old_arr.shape == new_corth.shape
+                and bool(cupy.array_equal(old_arr, new_corth))
+            )
+        if not same_gauge and hasattr(mf_diis, 'reset'):
+            mf_diis.reset()
+    mf_diis.Corth = new_corth
+    mf_diis._driver_corth_obj = mf_diis.Corth
+    # Only eagerly snapshot when storage placement is already known (incore != None);
+    # otherwise CDIIS/ODIIS.update will place _corth_ref after deciding offload.
+    # Reuse the existing snapshot on compatible warm restarts with matching
+    # host/device residency to avoid a redundant full-matrix D2H/copy.
+    if hasattr(mf_diis, '_snapshot_corth') and getattr(mf_diis, 'incore', None) is not None:
+        want_host = (mf_diis.incore is False) or isinstance(new_corth, np.ndarray)
+        ref_matches_residency = (
+            same_gauge
+            and old_ref is not None
+            and (isinstance(old_ref, np.ndarray) == want_host)
+        )
+        if not ref_matches_residency:
+            mf_diis._corth_ref = mf_diis._snapshot_corth(new_corth)
+
 def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
              diis_start_cycle=None, level_shift_factor=None, damp_factor=None,
              fock_last=None):
@@ -255,6 +432,7 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
 
     if isinstance(mf.diis, lib.diis.DIIS):
         mf_diis = mf.diis
+        _refresh_diis_corth(mf_diis, x_orth, s1e)
     elif mf.diis:
         assert issubclass(mf.DIIS, lib.diis.DIIS)
         mf_diis = mf.DIIS(mf, mf.diis_file)
@@ -266,6 +444,9 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
             mf_diis.Corth = stack_with_padding(x_orth)
         else:
             mf_diis.Corth = cupy.asarray(x_orth)
+        if _can_own_diis_corth(mf, mf_diis, callback=callback):
+            mf_diis._corth_driver_owned = True
+            mf_diis._corth_obj = mf_diis.Corth
     else:
         mf_diis = None
 
