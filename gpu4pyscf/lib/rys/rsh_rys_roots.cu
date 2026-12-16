@@ -215,16 +215,14 @@ struct SR_GridTaskSpan {
 __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc, SR_GridTaskSpan span)
 {
     setup_context();
-    int tid = global_x;
-    int total_tasks = span.task_start[SR_RYS_MAX_ORDER + 1];
-    if (tid >= total_tasks) return;
-
+    // One block per grid cell, one thread per Chebyshev node.
+    int cell = blockIdx_x;
     int n = 1;
-    while (n < SR_RYS_MAX_ORDER && tid >= span.task_start[n + 1]) {
+    while (n < SR_RYS_MAX_ORDER && cell >= span.task_start[n + 1]) {
         ++n;
     }
     const RysOrderDesc &ord = desc.ord[n];
-    int local = tid - span.task_start[n];
+    int local = cell - span.task_start[n];
     int is_ = local / ord.nt;
     int it = local - is_ * ord.nt;
 
@@ -233,28 +231,29 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
     double s0 = is_ * ord.dsig;
     double s1 = (is_ + 1) * ord.dsig;
 
-    double Fr[SR_RYS_MAX_ORDER][64];
-    double Fw[SR_RYS_MAX_ORDER][64];
-    double rt_tmp[SR_RYS_MAX_ORDER];
-    double wt_tmp[SR_RYS_MAX_ORDER];
-
-    for (int ia = 0; ia < 8; ++ia) {
-        double tau = 0.5 * (t1 - t0) * c_sr_cheb_u8[ia] + 0.5 * (t1 + t0);
-        sr_dd tau_dd = sr_dd_make(tau);
-        sr_dd T_dd = sr_dd_div(sr_dd_mul(sr_dd_make(SR_RYS_CT), tau_dd),
-                               sr_dd_sub(sr_dd_make(1.0), tau_dd));
-        for (int ib = 0; ib < 8; ++ib) {
-            double sig = 0.5 * (s1 - s0) * c_sr_cheb_u8[ib] + 0.5 * (s1 + s0);
-            sr_dd sig_dd = sr_dd_make(sig);
-            sr_dd low_dd = sr_dd_mul(sig_dd, sig_dd);
-            rys_stieltjes_node_dd(n, T_dd, low_dd, rt_tmp, wt_tmp);
-            int ab = ia * 8 + ib;
-            for (int r = 0; r < n; ++r) {
-                Fr[r][ab] = rt_tmp[r];
-                Fw[r][ab] = wt_tmp[r];
-            }
-        }
+    DECLARE_SHARED(double, Fr, [SR_RYS_MAX_ORDER][64]);
+    DECLARE_SHARED(double, Fw, [SR_RYS_MAX_ORDER][64]);
+    int node = threadIdx_x;
+    int ia = node / 8;
+    int ib = node % 8;
+    double tau = 0.5 * (t1 - t0) * c_sr_cheb_u8[ia] + 0.5 * (t1 + t0);
+    double sig = 0.5 * (s1 - s0) * c_sr_cheb_u8[ib] + 0.5 * (s1 + s0);
+    sr_dd tau_dd = sr_dd_make(tau);
+    sr_dd T_dd = sr_dd_div(sr_dd_mul(sr_dd_make(SR_RYS_CT), tau_dd),
+                           sr_dd_sub(sr_dd_make(1.0), tau_dd));
+    sr_dd sig_dd = sr_dd_make(sig);
+    sr_dd low_dd = sr_dd_mul(sig_dd, sig_dd);
+    double rt_tmp[SR_RYS_MAX_ORDER], wt_tmp[SR_RYS_MAX_ORDER];
+    rys_stieltjes_node_dd(n, T_dd, low_dd, rt_tmp, wt_tmp);
+    for (int r = 0; r < n; ++r) {
+        Fr[r][node] = rt_tmp[r];
+        Fw[r][node] = wt_tmp[r];
     }
+    __syncthreads();
+
+    // The first n threads each fit one root-weight pair across all 64 nodes.
+    int r = threadIdx_x;
+    if (r >= n) return;
 
     // Exact integer Chebyshev-to-monomial matrix M7[k][j] = coeff of u^j in T_k(u)
     const int M7[8][8] = {
@@ -270,89 +269,87 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
 
     // 2D Chebyshev DCT-II -> 106-bit DD projection to bivariate reverse-Horner monomials (a=7..0, b=(7-a)..0)
     // Transposed layout: [ord.patch_base + (r * ns + is_) * nt + it][36]
-    for (int r = 0; r < n; ++r) {
-        sr_dd Gr[8][8];
-        sr_dd Gw[8][8];
-        for (int ia = 0; ia < 8; ++ia) {
-            for (int kb = 0; kb < 8; ++kb) {
-                sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
-                for (int ib = 0; ib < 8; ++ib) {
-                    sr_dd t_kb = sr_dd_make(c_sr_T8[kb * 8 + ib]);
-                    sr = sr_dd_add(sr, sr_dd_mul(t_kb, sr_dd_make(Fr[r][ia * 8 + ib])));
-                    sw = sr_dd_add(sw, sr_dd_mul(t_kb, sr_dd_make(Fw[r][ia * 8 + ib])));
-                }
-                Gr[ia][kb] = sr;
-                Gw[ia][kb] = sw;
+    sr_dd Gr[8][8];
+    sr_dd Gw[8][8];
+    for (int ia = 0; ia < 8; ++ia) {
+        for (int kb = 0; kb < 8; ++kb) {
+            sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
+            for (int ib = 0; ib < 8; ++ib) {
+                sr_dd t_kb = sr_dd_make(c_sr_T8[kb * 8 + ib]);
+                sr = sr_dd_add(sr, sr_dd_mul(t_kb, sr_dd_make(Fr[r][ia * 8 + ib])));
+                sw = sr_dd_add(sw, sr_dd_mul(t_kb, sr_dd_make(Fw[r][ia * 8 + ib])));
             }
+            Gr[ia][kb] = sr;
+            Gw[ia][kb] = sw;
         }
-        sr_dd Cr[8][8];
-        sr_dd Cw[8][8];
-        for (int ka = 0; ka <= 7; ++ka) {
-            for (int kb = 0; kb <= 7; ++kb) {
-                if (ka + kb <= 7) {
-                    sr_dd cr = sr_dd_make(0.0), cw = sr_dd_make(0.0);
-                    for (int ia = 0; ia < 8; ++ia) {
-                        sr_dd t_ka = sr_dd_make(c_sr_T8[ka * 8 + ia]);
-                        cr = sr_dd_add(cr, sr_dd_mul(t_ka, Gr[ia][kb]));
-                        cw = sr_dd_add(cw, sr_dd_mul(t_ka, Gw[ia][kb]));
-                    }
-                    Cr[ka][kb] = cr;
-                    Cw[ka][kb] = cw;
-                } else {
-                    Cr[ka][kb] = sr_dd_make(0.0);
-                    Cw[ka][kb] = sr_dd_make(0.0);
-                }
-            }
-        }
-        // Project Chebyshev C -> reverse-Horner monomials H = M7^T * C * M7 in 106-bit sr_dd
-        // (a=7..0, b=(7-a)..0). Monomial Horner avoids local tx[8]/ty[8] arrays and eliminates
-        // register spills in pbc_int3c2e_latsum23_kernel. High-degree terms (5 <= a+b <= 7) have
-        // |H_{a,b}| <= 7.2e-9 on every patch, so storing them in FP32 adds <= 4.3e-16 error while
-        // shrinking each patch from 576B (36 double2) to 416B (11 float4 + 15 double2, -27.8%).
-        sr_dd Tr[8][8];
-        sr_dd Tw[8][8];
-        for (int ka = 0; ka <= 7; ++ka) {
-            for (int jb = 0; jb <= 7 - ka; ++jb) {
-                sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
-                for (int kb = jb; kb <= 7 - ka; ++kb) {
-                    int m = M7[kb][jb];
-                    if (m != 0) {
-                        sr = sr_dd_add(sr, sr_dd_mul(Cr[ka][kb], sr_dd_make((double)m)));
-                        sw = sr_dd_add(sw, sr_dd_mul(Cw[ka][kb], sr_dd_make((double)m)));
-                    }
-                }
-                Tr[ka][jb] = sr;
-                Tw[ka][jb] = sw;
-            }
-        }
-        size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
-        double *out_patch = table_2d + patch_idx * SR_RYS_PATCH_DOUBLES;
-        float *out_f32 = (float *)out_patch;       // 44 floats (21 float2 + 1 zero pad = 176B)
-        double *out_f64 = out_patch + 22;          // 30 doubles (15 double2 = 240B)
-        int fi = 0;
-        int di = 0;
-        for (int ja = 7; ja >= 0; --ja) {
-            for (int jb = 7 - ja; jb >= 0; --jb) {
-                sr_dd hr = sr_dd_make(0.0), hw = sr_dd_make(0.0);
-                for (int ka = ja; ka <= 7 - jb; ++ka) {
-                    int m = M7[ka][ja];
-                    if (m != 0) {
-                        hr = sr_dd_add(hr, sr_dd_mul(Tr[ka][jb], sr_dd_make((double)m)));
-                        hw = sr_dd_add(hw, sr_dd_mul(Tw[ka][jb], sr_dd_make((double)m)));
-                    }
-                }
-                if (ja + jb >= 5) {
-                    out_f32[fi++] = (float)(hr.hi + hr.lo);
-                    out_f32[fi++] = (float)(hw.hi + hw.lo);
-                } else {
-                    out_f64[di++] = hr.hi + hr.lo;
-                    out_f64[di++] = hw.hi + hw.lo;
-                }
-            }
-        }
-        out_f32[42] = 0.0f;
-        out_f32[43] = 0.0f;
     }
+    sr_dd Cr[8][8];
+    sr_dd Cw[8][8];
+    for (int ka = 0; ka <= 7; ++ka) {
+        for (int kb = 0; kb <= 7; ++kb) {
+            if (ka + kb <= 7) {
+                sr_dd cr = sr_dd_make(0.0), cw = sr_dd_make(0.0);
+                for (int ia = 0; ia < 8; ++ia) {
+                    sr_dd t_ka = sr_dd_make(c_sr_T8[ka * 8 + ia]);
+                    cr = sr_dd_add(cr, sr_dd_mul(t_ka, Gr[ia][kb]));
+                    cw = sr_dd_add(cw, sr_dd_mul(t_ka, Gw[ia][kb]));
+                }
+                Cr[ka][kb] = cr;
+                Cw[ka][kb] = cw;
+            } else {
+                Cr[ka][kb] = sr_dd_make(0.0);
+                Cw[ka][kb] = sr_dd_make(0.0);
+            }
+        }
+    }
+    // Project Chebyshev C -> reverse-Horner monomials H = M7^T * C * M7 in 106-bit sr_dd
+    // (a=7..0, b=(7-a)..0). Monomial Horner avoids local tx[8]/ty[8] arrays and eliminates
+    // register spills in pbc_int3c2e_latsum23_kernel. High-degree terms (5 <= a+b <= 7) have
+    // |H_{a,b}| <= 7.2e-9 on every patch, so storing them in FP32 adds <= 4.3e-16 error while
+    // shrinking each patch from 576B (36 double2) to 416B (11 float4 + 15 double2, -27.8%).
+    sr_dd Tr[8][8];
+    sr_dd Tw[8][8];
+    for (int ka = 0; ka <= 7; ++ka) {
+        for (int jb = 0; jb <= 7 - ka; ++jb) {
+            sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
+            for (int kb = jb; kb <= 7 - ka; ++kb) {
+                int m = M7[kb][jb];
+                if (m != 0) {
+                    sr = sr_dd_add(sr, sr_dd_mul(Cr[ka][kb], sr_dd_make((double)m)));
+                    sw = sr_dd_add(sw, sr_dd_mul(Cw[ka][kb], sr_dd_make((double)m)));
+                }
+            }
+            Tr[ka][jb] = sr;
+            Tw[ka][jb] = sw;
+        }
+    }
+    size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
+    double *out_patch = table_2d + patch_idx * SR_RYS_PATCH_DOUBLES;
+    float *out_f32 = (float *)out_patch;       // 44 floats (21 float2 + 1 zero pad = 176B)
+    double *out_f64 = out_patch + 22;          // 30 doubles (15 double2 = 240B)
+    int fi = 0;
+    int di = 0;
+    for (int ja = 7; ja >= 0; --ja) {
+        for (int jb = 7 - ja; jb >= 0; --jb) {
+            sr_dd hr = sr_dd_make(0.0), hw = sr_dd_make(0.0);
+            for (int ka = ja; ka <= 7 - jb; ++ka) {
+                int m = M7[ka][ja];
+                if (m != 0) {
+                    hr = sr_dd_add(hr, sr_dd_mul(Tr[ka][jb], sr_dd_make((double)m)));
+                    hw = sr_dd_add(hw, sr_dd_mul(Tw[ka][jb], sr_dd_make((double)m)));
+                }
+            }
+            if (ja + jb >= 5) {
+                out_f32[fi++] = (float)(hr.hi + hr.lo);
+                out_f32[fi++] = (float)(hw.hi + hw.lo);
+            } else {
+                out_f64[di++] = hr.hi + hr.lo;
+                out_f64[di++] = hw.hi + hw.lo;
+            }
+        }
+    }
+    out_f32[42] = 0.0f;
+    out_f32[43] = 0.0f;
 }
 
 __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, RysTableDesc desc,
@@ -445,8 +442,8 @@ int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
     desc.table_asymp = buf + doubles_2d;
 
     int total_2d_tasks = span.task_start[SR_RYS_MAX_ORDER + 1];
-    auto grid2d = make_grid((total_2d_tasks + 127) / 128);
-    auto blk2d = make_block(128);
+    auto grid2d = make_grid(total_2d_tasks);
+    auto blk2d = make_block(64);
     LAUNCH_KERNEL(init_sr_rys_2d_kernel, grid2d, blk2d, 0, stream, buf, desc, span);
     auto grid1d = make_grid(((last - first + 1) * SR_RYS_NA + 63) / 64);
     auto blk1d = make_block(64);
