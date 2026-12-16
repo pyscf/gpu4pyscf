@@ -129,7 +129,8 @@ def int2c2e_scheme(omega=0, gout_width=None, shm_size=SHM_SIZE, deriv=None,
     nfj = (lj + 1) * (lj + 2) // 2
     order = li + lj + i_inc + j_inc
     nroots = order//2 + 1
-    if mixed_rsh or (omega < 0 and (i_inc or j_inc)):
+    # The derivative kernels still use two quadratures even for pure SR.
+    if omega < 0 and (mixed_rsh or i_inc or j_inc):
         nroots *= 2  # Full-range and LR quadratures
     g_size = (li+1+i_inc) * (lj+1+j_inc)
     unit = g_size*3 + nroots*2 + 4
@@ -223,8 +224,9 @@ class Int2c2eOpt:
         bvkmesh = self.bvkmesh
         bvk_ncells = len(self.bvkmesh_Ls)
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
-        assert isinstance(cell, Mole) or (omega < 0 and lr_factor == 0)
-        mixed_rsh = omega != 0 and lr_factor != 0 and sr_factor != 0
+        if sr_factor == 0:
+            omega = abs(omega)
+        mixed_rsh = omega < 0 and lr_factor != 0
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
             omega, gout_width=60, cache_cart_idx=True, mixed_rsh=mixed_rsh)
@@ -239,13 +241,13 @@ class Int2c2eOpt:
         nao = cell.nao
         out = cp.empty((bvk_ncells, nao, nao))
         sr_desc = None
-        if omega != 0 and lr_factor == 0 and sr_factor != 0:
+        if omega < 0 and lr_factor == 0:
             sr_desc = _get_sr_rys_table(cp.cuda.runtime.getDevice())
         err = libpbc.fill_int2c2e(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.byref(rys_envs), ctypes.c_double(omega),
-            ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
-            sr_desc, ctypes.c_int(shm_size_max),
+            sr_desc, ctypes.byref(rys_envs),
+            ctypes.c_double(omega), ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
+            ctypes.c_int(shm_size_max),
             ctypes.c_int(nbatches_shl_pair),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
             ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),

@@ -5,17 +5,17 @@
 #include "pbc/sr_rys_roots.cuh"
 
 #define KERNEL_ARGS \
-    double *out, PBCIntEnvVars& envs, uint32_t *img_pool, \
+    double *out, const SR_RysTableDesc& sr_desc, PBCIntEnvVars& envs, uint32_t *img_pool, \
     uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size, \
-    ShellTripletTaskInfo *ijk_tasks_info, double omega, const SR_RysTableDesc& sr_desc, \
+    ShellTripletTaskInfo *ijk_tasks_info, double omega, \
     int shm_size, int iprim, int jprim, int kprim, uint32_t *bas_ij_idx, \
     int *ao_pair_loc, int ao_pair_offset, int aux_offset, \
     int nauxbas, int naux, \
     int thread_id, int worker_id, double *shared_memory
 
 #define CALL_UNROLLED_KERNEL(KERNEL) \
-    KERNEL(out, envs, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
-    ijk_tasks_info, omega, sr_desc, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
+    KERNEL(out, sr_desc, envs, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
+    ijk_tasks_info, omega, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
     ao_pair_offset, aux_offset, nauxbas, naux, thread_id, worker_id, shared_memory)
 
 

@@ -305,11 +305,13 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
 
     if intor == 'nuc':
         kern = libpbc.PBCcontract_int3c2e_auxvec
+        sr_args = (int3c2e._get_sr_rys_table(cp.cuda.runtime.getDevice()),)
         nsp_per_block, gout_stride, shm_size = int3c2e.int3c2e_scheme(
-            cache_cart_idx=True, gout_width=29, gout_ndim='ij', deriv=(0,0,0))
+            cache_cart_idx=True, gout_width=29, gout_ndim='ij', short_range=False)
         precision = cell.precision
     elif intor == 'pnucp':
         kern = libpbc.PBCcontract_int3c2e_pvp_auxvec
+        sr_args = ()
         nsp_per_block, gout_stride, shm_size = int3c2e.int3c2e_scheme(
             cache_cart_idx=True, gout_width=29, gout_ndim='ij', deriv=(1,1,0))
         # pnucp introduces second order derivatives. AFT requires higher ke_cutoff
@@ -343,7 +345,7 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
     err = kern(
         ctypes.cast(wj.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
-        ctypes.c_double(-rsdf_omega),
+        ctypes.c_double(-rsdf_omega), *sr_args,
         ctypes.byref(int3c2e_envs),
         ctypes.cast(pool.data.ptr, ctypes.c_void_p),
         ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),

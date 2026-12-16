@@ -303,6 +303,24 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     return n_sr;
 }
 
+__device__ __forceinline__
+int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega,
+                    const SR_RysTableDesc &desc, const double *rjri, const double *Rpq,
+                    double *rw, int nst, int gout_id, int gout_stride)
+{
+    if (gout_id >= nroots) return 0;
+    double xji = rjri[0];
+    double yji = rjri[nst];
+    double zji = rjri[2*nst];
+    double Kab = theta_ij * (xji*xji + yji*yji + zji*zji);
+    double xpq = Rpq[0];
+    double ypq = Rpq[nst];
+    double zpq = Rpq[2*nst];
+    double rr = xpq*xpq + ypq*ypq + zpq*zpq;
+    return sr_rys_roots_coop(nroots, theta, rr, omega, desc, rw, nst,
+                             gout_id, gout_stride, 1.0, Kab);
+}
+
 // Compact precomputed per-(ai, aj, ak) state for nroots = 1
 struct SR_RysPre1 {
     double low2;

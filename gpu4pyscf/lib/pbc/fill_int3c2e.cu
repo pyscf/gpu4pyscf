@@ -254,22 +254,11 @@ while (1) {
                             if (gout_id == 0) {
                                 gx[0] = env[ck+kp] / (aij*ak*sqrt(aij+ak));
                             }
-                            double xpq = Rpq[0*nst_per_block];
-                            double ypq = Rpq[1*nst_per_block];
-                            double zpq = Rpq[2*nst_per_block];
-                            double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                            int r_used = 0;
                             bool active = task_id < num_sub_tasks;
+                            int r_used = 0;
                             if (active) {
-                                double Kab_loc = 0.0;
-                                if (gout_id < nroots) {
-                                    double xjL = rjri[0*nst_per_block];
-                                    double yjL = rjri[1*nst_per_block];
-                                    double zjL = rjri[2*nst_per_block];
-                                    Kab_loc = (ai * aj_aij) * (xjL*xjL + yjL*yjL + zjL*zjL);
-                                }
-                                r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
-                                                           rw, nst_per_block, gout_id, gout_stride, 1.0, Kab_loc);
+                                r_used = sr_rys_roots_3c(nroots, theta, ai * aj_aij, omega, sr_desc,
+                                                         rjri, Rpq, rw, nst_per_block, gout_id, gout_stride);
                             }
                             if (!__syncthreads_or(r_used > 0)) {
                                 continue;

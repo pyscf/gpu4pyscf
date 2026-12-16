@@ -692,7 +692,7 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, auxcell.uniq_l_ctr, aux_batch_size)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            cache_cart_idx=True, gout_width=28, gout_ndim='k')
+            cache_cart_idx=True, gout_width=28, gout_ndim='k', short_range=False)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -719,6 +719,7 @@ class SRInt3c2eOpt:
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-self.omega),
+            _get_sr_rys_table(cp.cuda.runtime.getDevice()),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -770,7 +771,7 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, auxcell.uniq_l_ctr, aux_batch_size)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            cache_cart_idx=True, gout_width=29, gout_ndim='ij')
+            cache_cart_idx=True, gout_width=29, gout_ndim='ij', short_range=False)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -798,6 +799,7 @@ class SRInt3c2eOpt:
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-self.omega),
+            _get_sr_rys_table(cp.cuda.runtime.getDevice()),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
