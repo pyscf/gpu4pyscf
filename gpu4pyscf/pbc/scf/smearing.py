@@ -44,12 +44,6 @@ def smearing(mf, sigma=None, method=SMEARING_METHOD, mu0=None, fix_spin=False):
     return lib.set_class(_SmearingKSCF(mf, sigma, method, mu0, fix_spin),
                          (_SmearingKSCF, mf.__class__))
 
-def _partition_occ(mo_occ, mo_energy_kpts):
-    dims = [e.size for e in mo_energy_kpts]
-    offsets = np.cumsum(dims)
-    mo_occ_kpts = np.split(mo_occ, offsets[:-1])
-    return mo_occ_kpts
-
 def _get_grad_tril(mo_coeff_kpts, mo_occ_kpts, fock):
     nmo = mo_occ_kpts.shape[-1]
     i, j = cp.tril_indices(nmo, -1)
@@ -59,11 +53,24 @@ def _get_grad_tril(mo_coeff_kpts, mo_occ_kpts, fock):
 
 class _SmearingKSCF(mol_smearing._SmearingSCF):
     def get_occ(self, mo_energy_kpts=None, mo_coeff_kpts=None):
-        '''Label the occupancies for each orbital for sampled k-points.
+        '''Assign smeared occupations across an equally weighted k-point mesh.
 
-        This is a k-point version of scf.hf.SCF.get_occ
+        For KRHF/KRKS, ``mo_energy_kpts`` has shape (nkpts, nmo). KUHF/KUKS
+        adds a leading spin axis. Energies and chemical potentials are in
+        Hartree. Pass the matching coefficients (..., nao, nmo) to identify
+        zero columns left by overlap projection. With explicit energies alone
+        there is no way to distinguish finite padding from physical levels.
+        With neither argument, use the stored energies and coefficients.
+
+        By default one chemical potential fixes the total electron count over
+        the mesh. For unrestricted calculations with ``fix_spin``, solve for
+        the two spin populations separately. Supplying ``mu0`` fixes the
+        chemical potential instead, so the electron count can change.
+
+        Return a CuPy array in the input energy layout, with zero occupation
+        on discarded orbitals. Store the smearing entropy per cell in
+        ``self.entropy``.
         '''
-        from gpu4pyscf.pbc import scf
         if hasattr(self, '_get_gate_occ'):
             return self._get_gate_occ(mo_energy_kpts, mo_coeff_kpts)
         if (self.sigma == 0) or (not self.sigma) or (not self.smearing_method):
@@ -85,76 +92,59 @@ class _SmearingKSCF(mol_smearing._SmearingSCF):
         else:
             nkpts = len(kpts)
 
-        mo_energy_kpts = mo_energy_kpts.get()
-        if self.fix_spin and is_uhf: # spin separated fermi level
-            mo_es = mo_energy_kpts.reshape(2, -1)
-            nocc = self.nelec
-            if self.mu0 is None:
-                mu_a, occa = mol_smearing._smearing_optimize(f_occ, mo_es[0], nocc[0], sigma)
-                mu_b, occb = mol_smearing._smearing_optimize(f_occ, mo_es[1], nocc[1], sigma)
-            else:
-                if np.isscalar(self.mu0):
-                    mu_a = mu_b = self.mu0
-                elif len(self.mu0) == 2:
-                    mu_a, mu_b = self.mu0
-                else:
-                    raise TypeError(f'Unsupported mu0: {self.mu0}')
-                occa = f_occ(mu_a, mo_es[0], sigma)
-                occb = f_occ(mu_b, mo_es[1], sigma)
-            mu = [mu_a, mu_b]
-            mo_occs = [occa, occb]
-            self.entropy  = self._get_entropy(mo_es[0], mo_occs[0], mu[0])
-            self.entropy += self._get_entropy(mo_es[1], mo_occs[1], mu[1])
-            self.entropy /= nkpts
+        if mo_energy_kpts is None:
+            mo_energy_kpts = self.mo_energy
+            if mo_coeff_kpts is None:
+                mo_coeff_kpts = self.mo_coeff
+        if mo_coeff_kpts is not None:
+            # KSCF.eig keeps a rectangular spectrum even if the overlap rank
+            # varies with k. Its padding energies are finite, so use the zero
+            # coefficient columns, not an energy threshold. Mark a temporary
+            # spectrum on device to avoid transferring a separate mask.
+            active = cp.any(mo_coeff_kpts, axis=-2)
+            mo_energy_kpts = cp.where(active, mo_energy_kpts, cp.inf)
 
-            if self.verbose >= logger.INFO:
-                fermi = (mol_smearing._get_fermi(mo_es[0], nocc[0]),
-                         mol_smearing._get_fermi(mo_es[1], nocc[1]))
-                logger.debug(self, '    Alpha-spin Fermi level %g  Sum mo_occ_kpts = %s  should equal nelec = %s',
-                             fermi[0], mo_occs[0].sum(), nocc[0])
-                logger.debug(self, '    Beta-spin  Fermi level %g  Sum mo_occ_kpts = %s  should equal nelec = %s',
-                             fermi[1], mo_occs[1].sum(), nocc[1])
-                logger.info(self, '    sigma = %g  Optimized mu_alpha = %.12g  entropy = %.12g',
-                            sigma, mu[0], self.entropy)
-                logger.info(self, '    sigma = %g  Optimized mu_beta  = %.12g  entropy = %.12g',
-                            sigma, mu[1], self.entropy)
-
-            mo_occ_kpts =(_partition_occ(mo_occs[0], mo_energy_kpts[0]),
-                          _partition_occ(mo_occs[1], mo_energy_kpts[1]))
+        # The solver counts unit-capacity states. For nine electrons, a
+        # restricted calculation needs 4.5 per spin: rounding to 5 would
+        # produce ten electrons when the spin degeneracy is restored.
+        weight = 2 if is_rhf else 1
+        if self.fix_spin and is_uhf:
+            targets = self.nelec
         else:
-            nocc = nelectron = self.mol.tot_electrons(nkpts)
-            mo_es = mo_energy_kpts.ravel()
-            if is_rhf:
-                nocc = (nelectron + 1) // 2
+            targets = (self.mol.tot_electrons(nkpts) / weight,)
+        if self.mu0 is None or np.isscalar(self.mu0):
+            mus = (self.mu0,) * len(targets)
+        elif len(targets) == 2 and len(self.mu0) == 2:
+            mus = self.mu0
+        else:
+            raise TypeError(f'Unsupported mu0: {self.mu0}')
 
-            if self.mu0 is None:
-                mu, mo_occs = mol_smearing._smearing_optimize(f_occ, mo_es, nocc, sigma)
+        # One row per chemical potential. Flattening both spins into one row
+        # lets electrons redistribute between them when fix_spin is false.
+        energies = mo_energy_kpts.get().reshape(len(targets), -1)
+        occupations = np.zeros_like(energies)
+        entropy = 0.
+        for i, (nocc, mu) in enumerate(zip(targets, mus)):
+            # Exclude padding from both the capacity and the entropy sum.
+            # Scatter back into the original slots so k and MO indices survive.
+            valid = energies[i] != np.inf
+            es = energies[i, valid]
+            if mu is None:
+                mu, occ = mol_smearing._smearing_optimize(f_occ, es, nocc, sigma)
             else:
-                # If mu0 is given, fix mu instead of electron number. XXX -Chong Sun
-                mu = self.mu0
-                assert np.isscalar(mu)
-                mo_occs = f_occ(mu, mo_es, sigma)
-            self.entropy = self._get_entropy(mo_es, mo_occs, mu) / nkpts
-            if is_rhf:
-                mo_occs *= 2
-                self.entropy *= 2
-
-            if self.verbose >= logger.INFO:
-                fermi = mol_smearing._get_fermi(mo_es, nocc)
-                logger.debug(self, '    Fermi level %g  Sum mo_occ_kpts = %s  should equal nelec = %s',
-                             fermi, mo_occs.sum(), nelectron)
-                logger.info(self, '    sigma = %g  Optimized mu = %.12g  entropy = %.12g',
-                            sigma, mu, self.entropy)
-
-            if is_uhf:
-                # mo_es_a and mo_es_b may have different dimensions for
-                # different k-points
-                nmo_a = mo_energy_kpts[0].size
-                mo_occ_kpts = (_partition_occ(mo_occs[:nmo_a], mo_energy_kpts[0]),
-                               _partition_occ(mo_occs[nmo_a:], mo_energy_kpts[1]))
-            else:
-                mo_occ_kpts = _partition_occ(mo_occs, mo_energy_kpts)
-        return cp.array(mo_occ_kpts)
+                occ = f_occ(mu, es, sigma)
+            occupations[i, valid] = weight * occ
+            entropy += self._get_entropy(es, occ, mu)
+            if self.verbose >= logger.DEBUG and 0 < nocc <= es.size:
+                logger.debug(self, '    Fermi level %g  Sum mo_occ_kpts = %g',
+                             mol_smearing._get_fermi(es, nocc), weight * occ.sum())
+            logger.info(self, '    sigma = %g  mu%s = %.12g', sigma,
+                        ('_alpha', '_beta')[i] if len(targets) == 2 else '', mu)
+        # _get_entropy takes probabilities in [0, 1], before spin weighting.
+        # Only entropy is reported per cell; occupations retain the mesh sum.
+        self.entropy = weight * entropy / nkpts
+        logger.info(self, '    entropy = %.12g', self.entropy)
+        return cp.asarray(occupations.reshape(mo_energy_kpts.shape))
 
     def get_grad(self, mo_coeff_kpts, mo_occ_kpts, fock=None):
         if hasattr(self, '_get_gate_grad'):
