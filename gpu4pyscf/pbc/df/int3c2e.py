@@ -39,7 +39,7 @@ from gpu4pyscf.df.int3c2e_bdiv import (
     int3c2e_scheme as mol_int3c2e_scheme)
 from gpu4pyscf.pbc.df.ft_ao import (
     libpbc, most_diffuse_pgto, FTOpt, ft_ao_scheme)
-from gpu4pyscf.pbc.df.int2c2e import _estimate_sr_2c2e_rcut
+from gpu4pyscf.pbc.df.int2c2e import _estimate_sr_2c2e_rcut, _get_sr_rys_table
 from gpu4pyscf.pbc.tools.k2gamma import double_translation_indices
 from gpu4pyscf.pbc.lib.kpts_helper import (
     kpts_to_bvkmesh, conj_images_in_bvk_cell, conj_kpts, _normalize_kpts, _get_kmesh,
@@ -54,7 +54,6 @@ __all__ = [
 libpbc.bvk_ovlp_img_counts.restype = ctypes.c_int
 libpbc.bvk_ovlp_img_idx.restype = ctypes.c_int
 libpbc.PBCsr_int3c2e_latsum23.restype = ctypes.c_int
-libpbc.PBC_configure_sr_rys_table.restype = ctypes.c_int
 libpbc.PBCcontract_int3c2e_dm.restype = ctypes.c_int
 libpbc.PBCcontract_int3c2e_auxvec.restype = ctypes.c_int
 libpbc.PBCpair_recontraction_info.restype = ctypes.c_int
@@ -468,10 +467,6 @@ class SRInt3c2eOpt:
                 dd_ft_opt.img_idx = img_idx
                 dd_ft_opt.img_offsets = img_offsets
                 logger.debug(cell, 'Separated %d diffuse shell pairs', len(bas_ij_idx))
-        if self.omega != 0:
-            self._allow_sr_fallback = _configure_sr_rys_bounds(self.cell, self.auxcell, self.omega)
-        else:
-            self._allow_sr_fallback = True
         return self
 
     @property
@@ -564,13 +559,8 @@ class SRInt3c2eOpt:
         auxcell = self.auxcell
         bvk_ncells = np.prod(self.bvkmesh)
 
-        # Keep allow_fallback=False whenever all basis combinations fit in the 1*n
-        # SR table; enabling it unconditionally forces short_range=True (2*nroots
-        # shared-memory rw slots), which halves nsp_per_block on high-L triplets
-        # such as (0,0|3), (2,1|3), and (1,0|4), and adds a per-image block barrier.
-        allow_fallback = _configure_sr_rys_bounds(cell, auxcell, self.omega)
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            gout_width=GOUT_WIDTH, cache_cart_idx=True, short_range=allow_fallback)
+            gout_width=GOUT_WIDTH, cache_cart_idx=True, short_range=False)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -611,6 +601,7 @@ class SRInt3c2eOpt:
         int3c2e_envs = self.int3c2e_envs
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
+        sr_desc = _get_sr_rys_table(cp.cuda.runtime.getDevice())
         kern = libpbc.PBCsr_int3c2e_latsum23
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
@@ -637,7 +628,7 @@ class SRInt3c2eOpt:
             batch_img_offsets = img_offsets[p0:p1+1]
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(-self.omega),
+                ctypes.c_double(-self.omega), sr_desc,
                 ctypes.byref(int3c2e_envs),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -845,114 +836,6 @@ class SRInt3c2eOpt:
 def _conc_locs(ao_loc1, ao_loc2):
     comp_loc = np.append(ao_loc1[:-1], ao_loc1[-1] + ao_loc2)
     return cp.array(comp_loc, dtype=np.int32)
-
-def _shell_exp_bounds_by_l(mol, l_cap):
-    exp_min = np.full(l_cap + 1, np.inf, dtype=np.float64)
-    exp_max = np.zeros(l_cap + 1, dtype=np.float64)
-    if mol.nbas == 0:
-        return exp_min, exp_max
-    bas = mol._bas
-    env = mol._env
-    for sh in range(mol.nbas):
-        l = int(bas[sh, ANG_OF])
-        if l > l_cap:
-            continue
-        nprim = int(bas[sh, NPRIM_OF])
-        pexp = int(bas[sh, PTR_EXP])
-        exps = env[pexp:pexp + nprim]
-        emin = float(exps.min())
-        emax = float(exps.max())
-        if emin < exp_min[l]:
-            exp_min[l] = emin
-        if emax > exp_max[l]:
-            exp_max[l] = emax
-    return exp_min, exp_max
-
-def _configure_sr_rys_bounds(cell, auxcell, omega):
-    '''Compute exact per-order [low_min(n), low_max(n)] bounds for 3c2e+2c2e and configure GPU SR table.
-
-    Returns allow_fallback (bool). Keeping allow_fallback=False when all orders fit in the
-    1*n table (n <= 8, low_min >= 0.0035) avoids three runtime penalties even when no triplet
-    actually falls back: (1) 2*nroots shared-memory rw allocation that halves nsp_per_block on
-    some (li,lj|lk) triplets, (2) an extra __syncthreads_or barrier per primitive-image step,
-    and (3) preventing idle gout_id >= nroots lanes from exiting sr_rys_roots_coop early.
-    '''
-    om = abs(float(omega))
-    if om == 0.0:
-        return True
-    om2 = om * om
-    low_min = np.ones(9, dtype=np.float64)
-    low_max = np.zeros(9, dtype=np.float64)
-    n_max_needed = 1
-    allow_fb = False
-
-    aux_emin, aux_emax = _shell_exp_bounds_by_l(auxcell, L_AUX_MAX)
-    # Include 2c2e (aux | aux) bounds so subsequent/prior sr_int2c2e shares the exact same table
-    for lk1 in range(L_AUX_MAX + 1):
-        if aux_emax[lk1] <= 0.0:
-            continue
-        for lk2 in range(lk1, L_AUX_MAX + 1):
-            if aux_emax[lk2] <= 0.0:
-                continue
-            n = (lk1 + lk2) // 2 + 1
-            if n > n_max_needed:
-                n_max_needed = n
-            if n < 1 or n > 8:
-                if n > 8:
-                    allow_fb = True
-                continue
-            th_max = (aux_emax[lk1] * aux_emax[lk2]) / (aux_emax[lk1] + aux_emax[lk2])
-            th_min = (aux_emin[lk1] * aux_emin[lk2]) / (aux_emin[lk1] + aux_emin[lk2])
-            lo = om / math.sqrt(th_max + om2)
-            hi = om / math.sqrt(th_min + om2)
-            if lo < low_min[n]:
-                low_min[n] = lo
-            if hi > low_max[n]:
-                low_max[n] = hi
-
-    if cell is not None:
-        ao_emin, ao_emax = _shell_exp_bounds_by_l(cell, LMAX)
-        for li in range(LMAX + 1):
-            if ao_emax[li] <= 0.0:
-                continue
-            for lj in range(li, LMAX + 1):
-                if ao_emax[lj] <= 0.0:
-                    continue
-                aij_max = ao_emax[li] + ao_emax[lj]
-                aij_min = ao_emin[li] + ao_emin[lj]
-                for lk in range(L_AUX_MAX + 1):
-                    if aux_emax[lk] <= 0.0:
-                        continue
-                    n = (li + lj + lk) // 2 + 1
-                    if n > n_max_needed:
-                        n_max_needed = n
-                    if n < 1 or n > 8:
-                        if n > 8:
-                            allow_fb = True
-                        continue
-                    th_max = (aij_max * aux_emax[lk]) / (aij_max + aux_emax[lk])
-                    th_min = (aij_min * aux_emin[lk]) / (aij_min + aux_emin[lk])
-                    lo = om / math.sqrt(th_max + om2)
-                    hi = om / math.sqrt(th_min + om2)
-                    if lo < low_min[n]:
-                        low_min[n] = lo
-                    if hi > low_max[n]:
-                        low_max[n] = hi
-
-    n_cfg = min(n_max_needed, 8)
-    for n in range(1, n_cfg + 1):
-        if low_min[n] <= low_max[n] and low_min[n] < 0.0035:
-            allow_fb = True
-
-    rc = libpbc.PBC_configure_sr_rys_table(
-        ctypes.c_int(n_cfg),
-        low_min.ctypes.data_as(ctypes.c_void_p),
-        low_max.ctypes.data_as(ctypes.c_void_p),
-        ctypes.c_int(int(allow_fb)),
-        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-    if rc != 0:
-        raise RuntimeError('PBC_configure_sr_rys_table failed')
-    return allow_fb
 
 def int3c2e_scheme(*, shm_size=SHM_SIZE, gout_width=None, gout_ndim='ijk',
                    deriv=None, cache_cart_idx=False, short_range=True):

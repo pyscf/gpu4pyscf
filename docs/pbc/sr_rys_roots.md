@@ -1,4 +1,4 @@
-# Short-Range Rys Quadrature via Basis-Bounded 2D Tabulation
+# Short-Range Rys Quadrature via 2D Tabulation
 
 Implementation: `gpu4pyscf/lib/pbc/sr_rys_roots.cuh`, `gpu4pyscf/lib/pbc/sr_rys_roots.cu`, wired into `fill_int3c2e.cu`, `unrolled_int3c2e.cu`, `fill_int2c2e.cu`, `gpu4pyscf/pbc/df/int3c2e.py`, and `gpu4pyscf/pbc/df/int2c2e.py`.
 
@@ -41,7 +41,7 @@ Integrals with $Y > 44.0$ (`SR_RYS_Y_CUTOFF`, $e^{-44} \approx 7.8 \times 10^{-2
 ## 3. Choice of Tabulation Coordinates: $(\tau(T), \sqrt{\text{low}})$
 
 The 2D regular table is parameterized by
-$$\tau = \frac{T}{T + c_T} \in \left[0, \frac{T_{\text{cut}}(n)}{T_{\text{cut}}(n) + c_T}\right] \quad (c_T = 22.0), \qquad \sigma = \sqrt{\text{low}} \in [\sqrt{\text{low}_{\text{lo}}}, \sqrt{\text{low}_{\text{hi}}}].$$
+$$\tau = \frac{T}{T + c_T} \in \left[0, \frac{T_{\text{cut}}(n)}{T_{\text{cut}}(n) + c_T}\right] \quad (c_T = 22.0), \qquad \sigma = \sqrt{\text{low}} \in [0,1].$$
 
 - **Why $T = (1-\text{low}^2)x$ instead of $x$ or $Y$?**
   - The weight $e^{-T v(u)}$ on $v \in [0, 1]$ decays strictly with $T$. Parameterizing by $x = T/(1-\text{low}^2)$ stretches arbitrarily as $\text{low} \to 1$, while $Y = \text{low}^2 x$ collapses as $\text{low} \to 0$.
@@ -51,7 +51,7 @@ $$\tau = \frac{T}{T + c_T} \in \left[0, \frac{T_{\text{cut}}(n)}{T_{\text{cut}}(
   - In $v(u) = \frac{u(2\,\text{low} + (1-\text{low})u)}{1+\text{low}}$, the transition from quadratic $v(u) \approx u^2$ ($\text{low} \to 0$, full-range Rys) to linear $v(u) \approx u$ ($\text{low} > 0$) induces a **square-root boundary layer** in $\tilde{r}_j, \tilde{w}_j$ near $\text{low} = 0$.
   - A uniform grid in $\text{low}$ fails near small $\text{low}$ (tight core primitives) unless hundreds of bins are spent near $0$.
   - A $\log(\text{low})$ grid over-allocates bins to tiny core $\text{low}$ and under-resolves the valence region $\text{low} \in [0.1, 0.9]$.
-  - $\sigma = \sqrt{\text{low}}$ matches the boundary-layer scaling ($\Delta\text{low} \approx 2\sigma\,\Delta\sigma$), giving nearly uniform polynomial approximation error from $\text{low} = 0.0035$ up to $0.995$ with a single step size $\Delta\sigma \le 0.025$.
+  - $\sigma = \sqrt{\text{low}}$ matches the boundary-layer scaling ($\Delta\text{low} \approx 2\sigma\,\Delta\sigma$). The maximum spacing is $0.025$ for orders 1–4 and $0.022$ for orders 5–8 to resolve the last patches below $T_{\text{cut}}$.
 
 ---
 
@@ -75,40 +75,18 @@ Total degree $D = 7$ is the sweet spot for $\le 10^{-15}$ accuracy: lower degree
 
 ---
 
-## 5. `low` Caps, Basis / $\omega$ Coverage & Fallback
+## 5. Lazy initialization and reuse
 
-From $\text{low} = |\omega| / \sqrt{\theta + \omega^2}$, the covered reduced exponent $\theta = \frac{\alpha_{ij}\alpha_k}{\alpha_{ij}+\alpha_k}$ (3c2e) or $\frac{\alpha_i\alpha_j}{\alpha_i+\alpha_j}$ (2c2e) is $\theta = \omega^2 (1/\text{low}^2 - 1)$:
+Both Python paths use `_get_sr_rys_table(device_id)`, which caches the descriptor with `lru_cache` per GPU. The 2c2e helper requests a descriptor only for pure SR integrals. The 3c2e helper requests one when creating the evaluator and reuses it for every batch. Both pass the opaque descriptor pointer to their respective C fill functions.
 
-| Cap | Value | Equivalent $\theta$ bound | $\omega = 0.1$ | $\omega = 0.2$ | $\omega = 0.3$ |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Lower cap** (`SR_RYS_LOW_CORE`) | `0.0035` | $\theta_{\max} \approx 8.16 \times 10^4\,\omega^2$ | $\theta \le 8.2 \times 10^2$ | $\theta \le 3.3 \times 10^3$ | $\theta \le 7.3 \times 10^3$ |
-| **Upper cap** | `0.995` | $\theta_{\min} \approx 1.01 \times 10^{-2}\,\omega^2$ | $\theta \ge 1.0 \times 10^{-4}$ | $\theta \ge 4.0 \times 10^{-4}$ | $\theta \ge 9.1 \times 10^{-4}$ |
+The first call to `PBC_get_sr_rys_desc` on each GPU builds the 2D and asymptotic tables for all orders $n=1,\ldots,8$ over $0\le\text{low}\le1$. The orbital and auxiliary angular momentum limits of 4 and 6 require at most 8 roots for 3c2e and 7 for 2c2e. Both fill kernels share the same allocation across basis sets, geometries and values of $\omega$.
 
-- **Basis-bounded configuration (`_configure_sr_rys_bounds`)**: Scans exact min/max primitive exponents per angular momentum shell ($l_i, l_j \le 4$, $l_k \le 6$) for both 3c2e and 2c2e pairs to compute tight per-order $[\text{low}_{\min}(n), \text{low}_{\max}(n)]$ ($n \le 8$). `PBC_configure_sr_rys_table` pads each range by $[0.97\,\text{low}_{\min},\, 1.03\,\text{low}_{\max}]$ clamped to $[0.0035, 0.995]$, and caches one table per GPU device (reusing it across compatible calls and rebuilding if a compact valence system follows a bloated core table).
-- **Coverage & fallback**: Standard pseudopotential/valence bases ($\alpha \sim 0.05\text{–}100$) and light/medium all-electron bases ($\alpha$ up to several thousand) fit entirely inside `[0.0035, 0.995]`. Heavy all-electron core shells with $\theta > \theta_{\max}$ ($\text{low} < 0.0035$) or orders $n > 8$ automatically set `allow_fallback = 1` and fall back to `rys_roots_rs` only for out-of-band inputs.
+The host holds a mutex during initialization and synchronizes the requesting stream before publishing the descriptor. Subsequent calls retrieve the cached descriptor without synchronizing the stream. The allocation remains on the device for the lifetime of the process.
 
----
+## 6. Table size and construction
 
-## 6. Estimated Table Size & Construction Cost
+The regular grid has $n_t=\lceil T_{\text{cut}}/(T_{\text{cut}}+22)/0.011\rceil$ bins in $\tau$ and $n_s=40$ bins in $\sigma$ for orders 1–4 or $46$ for orders 5–8. Each of the $n_t n_s$ GPU tasks per order evaluates 64 Chebyshev nodes and generates coefficients for all $n$ roots.
 
-### 6.1 Memory Formula & Rough Estimates
+The regular table uses 416 bytes per root per patch. The asymptotic table uses 58 bins of 128 bytes per root. The combined allocation per GPU is
 
-Per order $n \in \{1, \dots, n_{\max}\}$ ($T_{\text{cut}}(n) = 35 + 5n$):
-$$n_t(n) = \max\!\left(48,\; \left\lceil \frac{T_{\text{cut}}(n)/(T_{\text{cut}}(n)+22)}{0.0110} \right\rceil\right) \in [59, 71], \qquad n_s(n) = \max\!\left(2,\; \left\lceil \frac{\sqrt{\text{low}_{\text{hi}}(n)} - \sqrt{\text{low}_{\text{lo}}(n)}}{0.025} \right\rceil\right).$$
-
-$$\text{Bytes} = \underbrace{\sum_{n=1}^{n_{\max}} n \cdot n_s(n) \cdot n_t(n) \times 416\text{ B}}_{\text{2D regular table}} \;+\; \underbrace{\frac{n_{\max}(n_{\max}+1)}{2} \times 58 \times 128\text{ B}}_{\text{1D asymptotic table}}.$$
-
-Rough upper-bound estimates assuming AO and auxiliary exponents span $[\alpha_{\min}, \alpha_{\max}]$ ($\theta \in [\frac{2}{3}\alpha_{\min}, \frac{2}{3}\alpha_{\max}]$ for 3c2e) uniformly across all orders $n = 1 \dots n_{\max}$ (in practice, high-$L$ shells have narrower exponent ranges so actual tables are slightly smaller):
-
-| Basis regime ($[\alpha_{\min}, \alpha_{\max}]$) | $\omega$ | Active orders | Padded `low` band | $n_s$ | 2D patch tasks | 1D table | Est. GPU memory |
-| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| Valence / PP (`[0.05, 50]`) | `0.2` | $n = 1\dots 5$ | `[0.034, 0.76]` | 28 | ~8,900 | 109 KB | **~11 MB** |
-| Valence / PP (`[0.05, 50]`) | `0.3` | $n = 1\dots 5$ | `[0.050, 0.88]` | 29 | ~9,200 | 109 KB | **~11 MB** |
-| All-electron (`[0.05, 5000]`) | `0.2` | $n = 1\dots 5$ | `[0.0035, 0.76]` | 33 | ~10,500 | 109 KB | **~13 MB** |
-| All-electron (`[0.05, 5000]`) | `0.2` | $n = 1\dots 8$ | `[0.0035, 0.76]` | 33 | ~17,400 | 261 KB | **~32 MB** |
-
-### 6.2 On-the-Fly GPU Construction Cost
-
-- **Parallelization**: `init_sr_rys_2d_kernel` launches 1 GPU thread per `(n, is_, it)` patch (`128` threads/block, ~9k–17k threads); `init_sr_rys_1d_asymp_kernel` launches 1 GPU thread per `(n, ia)` bin (`64` threads/block, `58 * n_max` threads).
-- **Per-patch work**: 64 Chebyshev nodes × 96-point Stieltjes orthogonalization in 106-bit `sr_dd` ($O(64 \cdot 96 \cdot n)$ double-double ops) + $8\times 8$ Chebyshev projection, outputting all $n$ roots simultaneously per `(is_, it)` thread.
-- **Amortized overhead**: Table initialization runs on the GPU in a few milliseconds (negligible compared to integral evaluation) and is cached per GPU device (`PerDeviceSRTable`), so subsequent `sr_int3c2e` / `sr_int2c2e` calls with compatible bounds incur **0 ms** rebuild cost.
+$$\sum_{n=1}^{8} n\left(416\,n_s(n)\,n_t(n) + 128\times58\right) = 45{,}297{,}664\ \text{bytes} \approx 43.2\ \text{MiB}.$$

@@ -30,11 +30,28 @@ from gpu4pyscf.lib.cupy_helper import contract
 from gpu4pyscf.pbc.lib.kpts_helper import conj_images_in_bvk_cell
 
 
+def test_sr_rys_endpoints():
+    libpbc = int3c2e.libpbc
+    low = np.array([0., 1e-8, 0.000426, 0.0035, 0.999, 1.])
+    t = np.zeros_like(low)
+    for n in range(1, 9):
+        roots = np.empty((low.size, 2*n))
+        weights = np.empty_like(roots)
+        used = np.empty(low.size, dtype=np.int32)
+        args = [arr.ctypes.data_as(ctypes.c_void_p) for arr in (t, low, roots, weights, used)]
+        assert libpbc.PBC_eval_sr_rys_test(n, t.size, ctypes.c_double(0.11), *args) == 0
+        np.testing.assert_array_equal(used[:-1], n)
+        assert used[-1] == 0
+        for k in range(2*n):
+            moment = (weights * roots**k).sum(axis=1)
+            ref = (1 - low**(2*k+1)) / (2*k+1)
+            np.testing.assert_allclose(moment, ref, atol=2e-15, rtol=0)
+
+
 def test_sr_rys_asymptotic_transition():
     from scipy.special import erfcx
 
     libpbc = int3c2e.libpbc
-    assert libpbc.PBC_configure_sr_rys_table(8, None, None, 0, None) == 0
     for n in range(1, 9):
         # Sample bin centers and edges on both sides of the large-T switch.
         t = 35 + 5*n + np.repeat([-1e-6, 1e-6], 4)

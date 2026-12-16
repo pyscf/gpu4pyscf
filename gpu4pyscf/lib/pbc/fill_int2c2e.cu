@@ -64,8 +64,8 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
         li = bas[ish0*BAS_SLOTS+ANG_OF];
         lj = bas[jsh0*BAS_SLOTS+ANG_OF];
         nroots = (li + lj) / 2 + 1;
-        if (omega < 0 && !(lr_factor == 0.0 && sr_factor != 0.0)) {
-            nroots *= 2; // general RSH with both LR and SR
+        if (omega != 0 && lr_factor != 0 && sr_factor != 0) {
+            nroots *= 2;
         }
         nao = envs.ao_loc[envs.nbas];
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
@@ -81,13 +81,11 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
     int nfij = nfi * nfj;
     int stride_j = li + 1;
     int g_size = stride_j * (lj + 1);
-    bool pure_sr = (omega < 0 && lr_factor == 0.0 && sr_factor != 0.0);
-    int rw_cap = (pure_sr && sr_desc.allow_fallback) ? (2 * nroots) : nroots;
     int gx_len = g_size * nsp_per_block;
     double *rw = shared_memory + sp_id;
-    double *gx = shared_memory + nsp_per_block * rw_cap*2 + sp_id;
-    double *Rpq = shared_memory + nsp_per_block * (g_size*3+rw_cap*2) + sp_id;
-    int *idx_i = (int*)(shared_memory + nsp_per_block*(g_size*3+rw_cap*2+4));
+    double *gx = shared_memory + nsp_per_block * nroots*2 + sp_id;
+    double *Rpq = shared_memory + nsp_per_block * (g_size*3+nroots*2) + sp_id;
+    int *idx_i = (int*)(shared_memory + nsp_per_block*(g_size*3+nroots*2+4));
     int *idx_j = idx_i + nfi * 3;
     if (thread_id < nfi * 3) {
         idx_i[thread_id] = lex_xyz_address(li, thread_id) * nsp_per_block;
@@ -153,8 +151,7 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
                     gx[0] = cicj / (ai*aj*sqrt(aij));
                 }
                 double rr = Rpq[3*nsp_per_block];
-                int n_loop = nroots;
-                if (pure_sr) {
+                if (sr_desc.table_2d != nullptr) {
                     int r_used = 0;
                     if (pair_ij < shl_pair1) {
                         r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
@@ -168,20 +165,11 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
                     if (!__syncthreads_or(r_used > 0)) {
                         continue;
                     }
-                    if (sr_desc.allow_fallback && __syncthreads_or(r_used > nroots)) {
-                        if (r_used <= nroots) {
-                            for (int r = nroots + gout_id; r < 2 * nroots; r += gout_stride) {
-                                rw[(2 * r) * nsp_per_block] = 0.0;
-                                rw[(2 * r + 1) * nsp_per_block] = 0.0;
-                            }
-                        }
-                        n_loop = 2 * nroots;
-                    }
                 } else {
                     rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
                                     nsp_per_block, gout_stride, gout_id);
                 }
-                for (int irys = 0; irys < n_loop; ++irys) {
+                for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (gout_id == 0) {
                         gx[gx_len*2] = rw[(irys*2+1)*nsp_per_block];
@@ -227,24 +215,19 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
 
 extern "C" {
 int fill_int2c2e(double *out, PBCIntEnvVars *envs,
-                 double omega, double lr_factor, double sr_factor, int shm_size,
+                 double omega, double lr_factor, double sr_factor,
+                 const SR_RysTableDesc *sr_desc, int shm_size,
                  int nbatches_shl_pair, int *shl_pair_offsets,
                  uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
 {
     if (nbatches_shl_pair == 0) {
         return 0;
     }
-    SR_RysTableDesc sr_desc = {};
-    if (omega < 0 && lr_factor == 0.0 && sr_factor != 0.0) {
-        if (PBC_get_sr_rys_desc(&sr_desc, stream) != 0) {
-            return 1;
-        }
-    }
     cudaFuncSetAttribute(pbc_int2c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int2c2e_kernel, blocks, threads, shm_size, stream,
-            out, *envs, omega, lr_factor, sr_factor, sr_desc,
+            out, *envs, omega, lr_factor, sr_factor, sr_desc ? *sr_desc : SR_RysTableDesc{},
             shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

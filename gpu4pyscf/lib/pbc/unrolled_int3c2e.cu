@@ -90,22 +90,19 @@ void int3c2e_000(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double r_arr[2], w_arr[2];
-                int nr = sr_rys_roots1_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
-                for (int irys = 0; irys < nr; ++irys) {
-                    gout[0] += fac * w_arr[irys];
+                double r_arr[1], w_arr[1];
+                if (sr_rys_roots1_eval(theta, rr, Kab, pre, r_arr, w_arr)) {
+                    gout[0] += fac * w_arr[0];
                 }
             }
         }
 
-        int bvk_naux = naux * ncells;
         int k_cell_id = (ksh - bvk_nbas) / nauxbas;
         int ksh_cell0 = ksh - k_cell_id * nauxbas;
         size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
         int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
         double *j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
         j3c[0] += gout[0];
-        (void)bvk_naux;
     }
 }
 
@@ -180,11 +177,10 @@ void int3c2e_100(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double r_arr[2], w_arr[2];
-                int nr = sr_rys_roots1_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
-                for (int irys = 0; irys < nr; ++irys) {
-                    double rt_aij = r_arr[irys] * inv_aa * ak;
-                    double fw = fac * w_arr[irys];
+                double r_arr[1], w_arr[1];
+                if (sr_rys_roots1_eval(theta, rr, Kab, pre, r_arr, w_arr)) {
+                    double rt_aij = r_arr[0] * inv_aa * ak;
+                    double fw = fac * w_arr[0];
                     gout[0] += (xjxi * aj_aij - xpq * rt_aij) * fw;
                     gout[1] += (yjyi * aj_aij - ypq * rt_aij) * fw;
                     gout[2] += (zjzi * aj_aij - zpq * rt_aij) * fw;
@@ -278,10 +274,10 @@ void int3c2e_110(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double r_arr[4], w_arr[4];
-                int nr = sr_rys_roots2_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
+                double r_arr[2], w_arr[2];
+                if (!sr_rys_roots2_eval(theta, rr, Kab, pre, r_arr, w_arr)) continue;
                 double fac1 = fac;
-                for (int irys = 0; irys < nr; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = w_arr[irys];
                     double rt = r_arr[irys];
                     double rt_aa = rt * inv_aa;
@@ -398,11 +394,10 @@ void int3c2e_001(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double r_arr[2], w_arr[2];
-                int nr = sr_rys_roots1_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
-                for (int irys = 0; irys < nr; ++irys) {
-                    double rt_ak = r_arr[irys] * inv_aa * aij;
-                    double fw = fac * w_arr[irys];
+                double r_arr[1], w_arr[1];
+                if (sr_rys_roots1_eval(theta, rr, Kab, pre, r_arr, w_arr)) {
+                    double rt_ak = r_arr[0] * inv_aa * aij;
+                    double fw = fac * w_arr[0];
                     gout[0] += (xpq * rt_ak) * fw;
                     gout[1] += (ypq * rt_ak) * fw;
                     gout[2] += (zpq * rt_ak) * fw;
@@ -494,10 +489,10 @@ void int3c2e_101(KERNEL_ARGS)
                 double ypq = yij - env[rk+1] - img_coords[kL*3+1];
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                double r_arr[4], w_arr[4];
-                int nr = sr_rys_roots2_eval(theta, rr, omega, Kab, pre, r_arr, w_arr);
+                double r_arr[2], w_arr[2];
+                if (!sr_rys_roots2_eval(theta, rr, Kab, pre, r_arr, w_arr)) continue;
                 double fac1 = fac;
-                for (int irys = 0; irys < nr; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = w_arr[irys];
                     double rt = r_arr[irys];
                     double rt_aa = rt * inv_aa;
@@ -556,9 +551,6 @@ int int3c2e_unrolled(double *out, double omega, const SR_RysTableDesc& sr_desc,
                      int ao_pair_offset, int aux_offset, int nauxbas, int naux,
                      int thread_id, int worker_id, double *shared_memory)
 {
-    if (omega >= 0) {
-        return 0;
-    }
     int kij_type = lk*25 + li*5 + lj;
     switch (kij_type) {
     case 0: // li=0 lj=0 lk=0

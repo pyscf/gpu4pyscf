@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <math.h>
+#include <map>
 #include <mutex>
 #include "pbc/sr_rys_roots.cuh"
 
@@ -578,11 +579,11 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
 {
     setup_context();
     int tid = global_x;
-    int total_tasks = span.task_start[desc.n_max_active + 1];
+    int total_tasks = span.task_start[SR_RYS_MAX_ORDER + 1];
     if (tid >= total_tasks) return;
 
     int n = 1;
-    while (n < desc.n_max_active && tid >= span.task_start[n + 1]) {
+    while (n < SR_RYS_MAX_ORDER && tid >= span.task_start[n + 1]) {
         ++n;
     }
     const SR_RysOrderDesc &ord = desc.ord[n];
@@ -592,8 +593,8 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, SR_RysTableDesc d
 
     double t0 = it * ord.dtau;
     double t1 = (it + 1) * ord.dtau;
-    double s0 = ord.sig_min + is_ * ord.dsig;
-    double s1 = ord.sig_min + (is_ + 1) * ord.dsig;
+    double s0 = is_ * ord.dsig;
+    double s1 = (is_ + 1) * ord.dsig;
 
     double Fr[SR_RYS_MAX_ORDER][64];
     double Fw[SR_RYS_MAX_ORDER][64];
@@ -721,9 +722,7 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, SR_RysTa
 {
     setup_context();
     int tid = global_x;
-    int n_orders = desc.n_max_active;
-    if (n_orders <= 0) return;
-    int total_tasks = n_orders * SR_RYS_NA;
+    int total_tasks = SR_RYS_MAX_ORDER * SR_RYS_NA;
     if (tid >= total_tasks) return;
 
     int ord_idx = tid / SR_RYS_NA;
@@ -802,106 +801,22 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, SR_RysTa
 
 namespace {
 struct PerDeviceSRTable {
-    double *d_buf = nullptr;
-    size_t cap_doubles = 0;
-    size_t active_bytes = 0;
-    bool initialized = false;
     SR_RysTableDesc desc = {};
+    size_t bytes = 0;
 };
 
 static std::mutex s_sr_mutex;
-static PerDeviceSRTable s_dev_tables[16];
-} // namespace
+static std::map<int, PerDeviceSRTable> s_dev_tables;
 
-extern "C" {
-
-int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
-                               const double *low_max_per_n, int allow_fallback,
-                               cudaStream_t stream)
+static int init_sr_rys_table(PerDeviceSRTable &table, cudaStream_t stream)
 {
-    if (n_max_req < 1) {
-        n_max_req = 1;
-    }
-    if (n_max_req > SR_RYS_MAX_ORDER) {
-        n_max_req = SR_RYS_MAX_ORDER;
-        allow_fallback = 1;
-    }
-
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lock(s_sr_mutex);
-    PerDeviceSRTable &st = s_dev_tables[dev & 15];
-
-    double req_lo[SR_RYS_MAX_ORDER + 1];
-    double req_hi[SR_RYS_MAX_ORDER + 1];
-    for (int n = 1; n <= n_max_req; ++n) {
-        double lo = low_min_per_n ? low_min_per_n[n] : SR_RYS_LOW_CORE;
-        double hi = low_max_per_n ? low_max_per_n[n] : 0.96;
-        if (lo > hi) {
-            lo = 0.25;
-            hi = 0.26;
-        } else {
-            if (lo < SR_RYS_LOW_CORE) {
-                lo = SR_RYS_LOW_CORE;
-                allow_fallback = 1;
-            } else {
-                lo = fmax(SR_RYS_LOW_CORE, 0.97 * lo);
-            }
-            hi = fmin(0.995, fmax(lo + 2e-3, 1.03 * hi));
-        }
-        req_lo[n] = lo;
-        req_hi[n] = hi;
-    }
-
-    if (st.initialized && st.desc.n_max_active >= n_max_req) {
-        bool covered = true;
-        bool bloated = (st.desc.n_max_active > n_max_req + 1);
-        for (int n = 1; n <= n_max_req; ++n) {
-            if (req_lo[n] < st.desc.ord[n].low_lo || req_hi[n] > st.desc.ord[n].low_hi) {
-                covered = false;
-                break;
-            }
-            if (req_lo[n] > 4.0 * st.desc.ord[n].low_lo && st.desc.ord[n].low_lo < 0.03 && req_lo[n] > 0.06) {
-                bloated = true;
-            }
-        }
-        if (covered && !bloated) {
-            st.desc.allow_fallback = allow_fallback;
-            return 0;
-        }
-        bool compatible = !bloated;
-        int n_overlap = (n_max_req < st.desc.n_max_active) ? n_max_req : st.desc.n_max_active;
-        for (int n = 1; n <= n_overlap; ++n) {
-            if (req_lo[n] < 0.4 * st.desc.ord[n].low_lo || st.desc.ord[n].low_lo < 0.4 * req_lo[n]) {
-                compatible = false;
-            }
-        }
-        if (compatible) {
-            for (int n = 1; n <= n_overlap; ++n) {
-                req_lo[n] = fmin(req_lo[n], st.desc.ord[n].low_lo);
-                req_hi[n] = fmax(req_hi[n], st.desc.ord[n].low_hi);
-            }
-            if (st.desc.n_max_active > n_max_req) {
-                for (int n = n_max_req + 1; n <= st.desc.n_max_active; ++n) {
-                    req_lo[n] = st.desc.ord[n].low_lo;
-                    req_hi[n] = st.desc.ord[n].low_hi;
-                }
-                n_max_req = st.desc.n_max_active;
-            }
-        }
-    }
-
-    SR_RysTableDesc new_desc = {};
-    new_desc.n_max_active = n_max_req;
-    new_desc.allow_fallback = allow_fallback;
-
+    SR_RysTableDesc desc = {};
     SR_GridTaskSpan span = {};
-    span.task_start[1] = 0;
     int patch_cursor = 0;
     int asymp_slice_cursor = 0;
 
-    for (int n = 1; n <= n_max_req; ++n) {
-        SR_RysOrderDesc &ord = new_desc.ord[n];
+    for (int n = 1; n <= SR_RYS_MAX_ORDER; ++n) {
+        SR_RysOrderDesc &ord = desc.ord[n];
         ord.tcut = 35.0 + 5.0 * n;
         double tau_max = ord.tcut / (ord.tcut + SR_RYS_CT);
         ord.nt = (int)ceil(tau_max / 0.0110);
@@ -909,15 +824,10 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
         ord.dtau = tau_max / ord.nt;
         ord.inv_dtau = ord.nt / tau_max;
 
-        ord.low_lo = req_lo[n];
-        ord.low_hi = req_hi[n];
-        double sig_min = sqrt(ord.low_lo);
-        double sig_max = sqrt(ord.low_hi);
-        ord.sig_min = sig_min;
-        ord.ns = (int)ceil((sig_max - sig_min) / 0.025);
-        if (ord.ns < 2) ord.ns = 2;
-        ord.dsig = (sig_max - sig_min) / ord.ns;
-        ord.inv_dsig = ord.ns / (sig_max - sig_min);
+        // Higher orders need finer sigma spacing near the large-T transition.
+        ord.ns = n >= 5 ? 46 : 40;
+        ord.dsig = 1.0 / ord.ns;
+        ord.inv_dsig = ord.ns;
 
         ord.patch_base = patch_cursor;
         ord.asymp_base = asymp_slice_cursor;
@@ -931,81 +841,57 @@ int PBC_configure_sr_rys_table(int n_max_req, const double *low_min_per_n,
     size_t doubles_asymp = (size_t)asymp_slice_cursor * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES;
     size_t total_doubles = doubles_2d + doubles_asymp;
 
-    if (total_doubles > st.cap_doubles) {
-        if (st.d_buf != nullptr) {
-            cudaFree(st.d_buf);
-            st.d_buf = nullptr;
-        }
-        cudaError_t err = cudaMalloc((void **)&st.d_buf, total_doubles * sizeof(double));
-        if (err != cudaSuccess) {
-            fprintf(stderr, "CUDA Error allocating SR Rys table (%zu bytes): %s\n",
-                    total_doubles * sizeof(double), cudaGetErrorString(err));
-            return 1;
-        }
-        st.cap_doubles = total_doubles;
-    }
-
-    new_desc.table_2d = st.d_buf;
-    new_desc.table_asymp = st.d_buf + doubles_2d;
-
-    int total_2d_tasks = span.task_start[n_max_req + 1];
-    if (total_2d_tasks > 0) {
-        auto grid2d = make_grid((total_2d_tasks + 127) / 128);
-        auto blk2d = make_block(128);
-        LAUNCH_KERNEL(init_sr_rys_2d_kernel, grid2d, blk2d, 0, stream,
-                      st.d_buf, new_desc, span);
-    }
-    int total_asymp_tasks = n_max_req * SR_RYS_NA;
-    if (total_asymp_tasks > 0) {
-        auto grid1d = make_grid((total_asymp_tasks + 63) / 64);
-        auto blk1d = make_block(64);
-        LAUNCH_KERNEL(init_sr_rys_1d_asymp_kernel, grid1d, blk1d, 0, stream,
-                      st.d_buf + doubles_2d, new_desc);
-    }
-    cudaError_t err = cudaGetLastError();
+    double *buf = nullptr;
+    cudaError_t err = cudaMalloc((void **)&buf, total_doubles * sizeof(double));
     if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error initializing SR Rys table: %s\n", cudaGetErrorString(err));
+        fprintf(stderr, "CUDA Error allocating SR Rys table (%zu bytes): %s\n",
+                total_doubles * sizeof(double), cudaGetErrorString(err));
         return 1;
     }
+    desc.table_2d = buf;
+    desc.table_asymp = buf + doubles_2d;
 
-    st.desc = new_desc;
-    st.active_bytes = total_doubles * sizeof(double);
-    st.initialized = true;
+    int total_2d_tasks = span.task_start[SR_RYS_MAX_ORDER + 1];
+    auto grid2d = make_grid((total_2d_tasks + 127) / 128);
+    auto blk2d = make_block(128);
+    LAUNCH_KERNEL(init_sr_rys_2d_kernel, grid2d, blk2d, 0, stream, buf, desc, span);
+    auto grid1d = make_grid((SR_RYS_MAX_ORDER * SR_RYS_NA + 63) / 64);
+    auto blk1d = make_block(64);
+    LAUNCH_KERNEL(init_sr_rys_1d_asymp_kernel, grid1d, blk1d, 0, stream,
+                  buf + doubles_2d, desc);
+    err = cudaGetLastError();
+    // Publish the table only after both kernels finish, so other streams can use it.
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error initializing SR Rys table: %s\n", cudaGetErrorString(err));
+        cudaFree(buf);
+        return 1;
+    }
+    table.desc = desc;
+    table.bytes = total_doubles * sizeof(double);
     return 0;
 }
+} // namespace
 
-int PBC_get_sr_rys_desc(SR_RysTableDesc *out_desc, cudaStream_t stream)
+extern "C" {
+
+int PBC_get_sr_rys_desc(const SR_RysTableDesc **out_desc, cudaStream_t stream)
 {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    {
-        std::lock_guard<std::mutex> lock(s_sr_mutex);
-        PerDeviceSRTable &st = s_dev_tables[dev & 15];
-        if (st.initialized) {
-            *out_desc = st.desc;
-            return 0;
-        }
-    }
-    // Fallback default initialization if C entry point was invoked without Python preconfiguration
-    double def_lo[SR_RYS_MAX_ORDER + 1];
-    double def_hi[SR_RYS_MAX_ORDER + 1];
-    for (int n = 0; n <= SR_RYS_MAX_ORDER; ++n) {
-        def_lo[n] = SR_RYS_LOW_CORE;
-        def_hi[n] = 0.96;
-    }
-    int rc = PBC_configure_sr_rys_table(SR_RYS_MAX_ORDER, def_lo, def_hi, 1, stream);
-    if (rc != 0) return rc;
+    int dev;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 1;
     std::lock_guard<std::mutex> lock(s_sr_mutex);
-    *out_desc = s_dev_tables[dev & 15].desc;
+    PerDeviceSRTable &table = s_dev_tables[dev];
+    if (!table.desc.table_2d && init_sr_rys_table(table, stream) != 0) return 1;
+    *out_desc = &table.desc;
     return 0;
 }
 
 size_t PBC_sr_rys_table_bytes(void)
 {
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     std::lock_guard<std::mutex> lock(s_sr_mutex);
-    return s_dev_tables[dev & 15].active_bytes;
+    return s_dev_tables[dev].bytes;
 }
 
 __global__ static void test_eval_sr_rys_kernel(int n, int M, double omega,
@@ -1019,9 +905,15 @@ __global__ static void test_eval_sr_rys_kernel(int n, int M, double omega,
     double T = T_in[idx];
     double low = low_in[idx];
     double oml2 = (1.0 - low) * (1.0 + low);
-    double theta = (omega * omega) * oml2 / (low * low);
+    // At low = 0 use the Coulomb limit. At low = 1 the interval is empty.
+    if (low == 1.0) {
+        n_used_out[idx] = 0;
+        return;
+    }
+    if (low == 0.0) omega = 0.0;
+    double theta = low == 0.0 ? 1.0 : (omega * omega) * oml2 / (low * low);
     double rr = (T / oml2) / theta;
-    double rw_loc[32];
+    double rw_loc[2 * SR_RYS_MAX_ORDER];
     int n_used = sr_rys_roots_coop<false>(n, theta, rr, -fabs(omega), desc, rw_loc, 1, 0, 1, 1.0);
     n_used_out[idx] = n_used;
     for (int k = 0; k < n_used; ++k) {
@@ -1034,7 +926,7 @@ int PBC_eval_sr_rys_test(int n, int M, double omega,
                          const double *h_T, const double *h_low,
                          double *h_r, double *h_w, int *h_n_used)
 {
-    SR_RysTableDesc desc;
+    const SR_RysTableDesc *desc;
     int rc = PBC_get_sr_rys_desc(&desc, 0);
     if (rc != 0) return rc;
     double *d_T = nullptr, *d_low = nullptr, *d_r = nullptr, *d_w = nullptr;
@@ -1051,7 +943,7 @@ int PBC_eval_sr_rys_test(int n, int M, double omega,
     auto grid = make_grid((M + 127) / 128);
     auto blk = make_block(128);
     LAUNCH_KERNEL(test_eval_sr_rys_kernel, grid, blk, 0, 0,
-                  n, M, omega, desc, d_T, d_low, d_r, d_w, d_nu);
+                  n, M, omega, *desc, d_T, d_low, d_r, d_w, d_nu);
     cudaMemcpy(h_r, d_r, (size_t)M * 2 * n * sizeof(double), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_w, d_w, (size_t)M * 2 * n * sizeof(double), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_n_used, d_nu, M * sizeof(int), cudaMemcpyDeviceToHost);
