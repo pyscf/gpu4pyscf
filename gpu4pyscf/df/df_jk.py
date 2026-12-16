@@ -33,6 +33,7 @@ from gpu4pyscf.scf.jk import _check_rsh_factors
 from gpu4pyscf.scf import ghf
 from gpu4pyscf.lib.cupy_helper import asarray, ndarray, get_avail_mem
 from gpu4pyscf.lib import multi_gpu
+from gpu4pyscf.dft.numint import VV10EmulationMode
 num_devices = multi_gpu.num_devices
 
 def density_fit(mf, auxbasis=None, with_df=None, only_dfj=False):
@@ -324,7 +325,8 @@ class _DFHF:
                     else:
                         assert ni.libxc.is_nlc(self.nlc)
                         xc = self.nlc
-                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm)
+                    vv10_emulation_mode = getattr(self, "_vv10_emulation_mode", VV10EmulationMode.FULL_DOUBLE)
+                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm, vv10_emulation_mode=vv10_emulation_mode)
                     exc += enlc
                     vxc += vnlc
                     log.debug('nelec with nlc grids = %s', n)
@@ -368,7 +370,8 @@ class _DFHF:
                     else:
                         assert ni.libxc.is_nlc(self.nlc)
                         xc = self.nlc
-                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm)
+                    vv10_emulation_mode = getattr(self, "_vv10_emulation_mode", VV10EmulationMode.FULL_DOUBLE)
+                    n, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm, vv10_emulation_mode=vv10_emulation_mode)
                     exc += enlc
                     vxc += vnlc
                     log.debug('nelec with nlc grids = %s', n)
@@ -418,8 +421,8 @@ class _DFHF:
                         else:
                             assert ni.libxc.is_nlc(self.nlc)
                             xc = self.nlc
-                        n_nlc, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm,
-                                                      hermi=hermi, max_memory=max_memory)
+                        vv10_emulation_mode = getattr(self, "_vv10_emulation_mode", VV10EmulationMode.FULL_DOUBLE)
+                        n_nlc, enlc, vnlc = ni.nr_nlc_vxc(mol, self.nlcgrids, xc, dm, hermi=hermi, max_memory=max_memory, vv10_emulation_mode=vv10_emulation_mode)
                         exc += enlc
                         vxc += vnlc
                         log.debug('nelec with nlc grids = %s', n_nlc)
