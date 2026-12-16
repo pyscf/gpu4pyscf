@@ -39,6 +39,7 @@ from gpu4pyscf.lib.diis import DIIS as LibDIIS
 from gpu4pyscf.scf import diis as diis_mod
 from gpu4pyscf.scf import hf as hf_mod
 
+ssscf_fast_mod = importlib.import_module('gpu4pyscf.scf.ssscf_fast')
 
 
 class TestDIISAndHFHooks(unittest.TestCase):
@@ -304,24 +305,102 @@ class TestDIISAndHFHooks(unittest.TestCase):
         try:
             hf_mod.SCF.diis_space = 3
             self.assertTrue(hf_mod._has_custom_diis_space(scf.RHF(mol)))
+            self.assertEqual(scf.ssscf_fast(scf.RHF(mol)).diis_space, 3)
         finally:
             hf_mod.SCF.diis_space = orig_base_sp
 
+        # PYSCF_CONFIG_FILE scf_hf_SCF_diis_space overrides ODIIS default_space.
+        with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False) as tf:
+            tf.write('scf_hf_SCF_diis_space = 9\n')
+            cfg_path = tf.name
+        try:
+            env = dict(os.environ, PYSCF_CONFIG_FILE=cfg_path)
+            out = subprocess.check_output(
+                [sys.executable, '-c',
+                 'from pyscf import gto; from gpu4pyscf import scf; '
+                 'm = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=0); '
+                 'print(scf.ssscf_fast(scf.RHF(m)).diis_space)'],
+                env=env, text=True,
+            ).strip()
+            self.assertEqual(int(out), 9)
+        finally:
+            os.unlink(cfg_path)
 
 
 class TestAlgorithmPrimitives(unittest.TestCase):
     """Focused unit tests for Gram-sinc rotation, host offload aliasing, validation, and CD probe."""
 
+    def test_gram_sinc_and_best_state_offload_alias(self):
+        # 1) Gram-sinc min(nocc, nvir) rotation preserves complex S-orthonormality when nocc >> nvir.
+        rng = np.random.default_rng(7)
+        q, _ = np.linalg.qr(rng.standard_normal((16, 16)) + 1j * rng.standard_normal((16, 16)))
+        c_gpu = cp.asarray(q)
+        k_vo = cp.asarray((rng.standard_normal((1, 15)) + 1j * rng.standard_normal((1, 15))) * 0.2)
+        c_rot = ssscf_fast_mod._gram_sinc_rotate_contiguous_gpu(c_gpu, 15, k_vo)
+        self.assertLess(float(cp.max(cp.abs(c_rot.conj().T @ c_rot - cp.eye(16)))), 1e-13)
+        c_sub = ssscf_fast_mod.apply_unitary_mo_rotation_gpu(
+            cp.eye(4), [(0, np.array([0]), np.array([1]), cp.array([[0.3]]))], 0.5
+        )
+        self.assertEqual(c_sub.shape, (4, 4))
+        np.testing.assert_allclose(cp.asnumpy(c_sub[:, 2:]), np.eye(4)[:, 2:], atol=1e-14)
+
+        # 2) best_state host offload releases GPU refs and preserves v_solvent is ws.v alias & fixed matrices.
+        fixed_s = cp.eye(2)
+        ws_v_orig = cp.eye(2) * 2.0
+        ws_q_orig = cp.asarray([1.0, -1.0])
+        ws = SimpleNamespace(e=cp.asarray(-0.25), v=ws_v_orig, e_cds=None, _intermediates={'S': fixed_s, 'q': ws_q_orig})
+        mf_solv = SimpleNamespace(scf_summary={}, with_solvent=ws)
+        bs_gpu = ssscf_fast_mod._snapshot_best_state(
+            mf_solv, cp.eye(2), cp.zeros(2), cp.zeros(2), cp.eye(2),
+            tag_array(cp.eye(2), v_solvent=ws_v_orig), 0.0, to_host=False,
+        )
+        self.assertIs(bs_gpu[4].v_solvent, bs_gpu[6]['ws_v'])
+        ref_v = weakref.ref(bs_gpu[6]['ws_v'])
+        ref_q = weakref.ref(bs_gpu[6]['ws_inter']['q'])
+        bs_host = ssscf_fast_mod._offload_best_state_to_host(bs_gpu)
+        del bs_gpu
+        gc.collect()
+        self.assertIsNone(ref_v())
+        self.assertIsNone(ref_q())
+        self.assertIs(bs_host[4][2]['v_solvent'], bs_host[6]['ws_v'])
+        self.assertIs(bs_host[6]['ws_inter']['S'], fixed_s)
+        ws.v = cp.zeros((2, 2))
+        ws._intermediates['q'] = cp.zeros(2)
+        _, _, _, _, vhf_r, _ = ssscf_fast_mod._restore_best_state(mf_solv, bs_host)
+        self.assertIs(vhf_r.v_solvent, ws.v)
+        self.assertAlmostEqual(float(cp.max(cp.abs(ws.v - ws_v_orig))), 0.0, places=12)
+
+
+        # Custom subclass get_grad override is honored inside GDM convergence hooks.
+        mol_oh = gto.M(atom='O 0 0 0; H 0 0 0.97', basis='6-31g', spin=1, verbose=0)
+
+        class _ZeroGradUHF(scf.uhf.UHF):
+            def get_grad(self, mo_coeff, mo_occ, fock=None):
+                g = super().get_grad(mo_coeff, mo_occ, fock)
+                return g * 0.0
+
+        mf_zg = _ZeroGradUHF(mol_oh)
+        mf_zg.chkfile = None
+        mf_zg.max_cycle = 3
+        seen_gnorms = []
+        mf_zg.check_convergence = lambda env: (seen_gnorms.append(env['norm_gorb']) or (env['cycle'] >= 2 and env['norm_gorb'] == 0.0))
+        sv_zg = scf.ssscf_fast(mf_zg)
+        sv_zg.step_limit = 1
+        sv_zg.max_n_lbfgs_record = 0
+        sv_zg.kernel()
+        self.assertTrue(mf_zg.converged)
+        self.assertEqual(seen_gnorms[-1], 0.0)
+
     def test_unsupported_modes_and_superheavy_ano_fallback(self):
         mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
         from gpu4pyscf.scf import hf_lowmem
         for bad_mf in (hf_lowmem.RHF(mol), scf.RHF(mol).newton()):
-            for wrap in (scf.odiis,):
+            for wrap in (scf.odiis, scf.ssscf_fast):
                 with self.assertRaises(NotImplementedError):
                     wrap(bad_mf)
         mf_mom = scf.RHF(mol)
         mf_mom.get_occ = lambda mo_energy=None, mo_coeff=None: cp.array([2.0, 0.0])
-        for wrap in (scf.odiis,):
+        for wrap in (scf.odiis, scf.ssscf_fast):
             with self.assertRaises(NotImplementedError):
                 wrap(mf_mom)
 
@@ -451,7 +530,7 @@ class TestODIISE2E(unittest.TestCase):
         # dump_chk=False skips creating/overwriting chkfile across all 3 wrappers.
         with tempfile.TemporaryDirectory() as td:
             chk_p = os.path.join(td, 'no_write.chk')
-            for wrap_fn in (scf.odiis,):
+            for wrap_fn in (scf.odiis, scf.ssscf_fast):
                 mf_nc = scf.RHF(mol)
                 mf_nc.chkfile = chk_p
                 wrap_fn(mf_nc).kernel(dump_chk=False)
@@ -530,6 +609,95 @@ class TestODIISE2E(unittest.TestCase):
         self.assertIn(0, nvec_deltas)
         self.assertGreater(max(oda_mix_norms), 1e-3)
         self.assertAlmostEqual(e_od, e_ref, places=7)
+
+
+class TestSSSCFFastE2E(unittest.TestCase):
+    """Representative E2E tests for SSSCF_FAST (<= 5 molecules)."""
+
+    def test_ssscf_fast_saddle_escape_and_symmetry_control(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 3.0', basis='sto-3g', verbose=0)
+        mf_r = scf.RHF(mol)
+        mf_r.chkfile = None
+        e_rhf = float(mf_r.kernel())
+        dm_sym = cp.asarray(mf_r.make_rdm1()) * 0.5
+        dm_sym = cp.stack([dm_sym, dm_sym], axis=0)
+
+        # Default break_symmetry=True escapes the closed-shell saddle to broken-symmetry UHF minimum.
+        mf_u = scf.UHF(mol)
+        mf_u.chkfile = None
+        sv = scf.ssscf_fast(mf_u)
+        e_u = float(sv.kernel(dm0=dm_sym))
+        self.assertTrue(mf_u.converged)
+        self.assertLess(e_u, e_rhf - 0.15)
+
+        # break_symmetry=False strictly preserves closed-shell symmetry from symmetric dm0.
+        mf_sym = scf.UHF(mol)
+        mf_sym.chkfile = None
+        e_sym = float(scf.ssscf_fast(mf_sym, break_symmetry=False).kernel(dm0=dm_sym))
+        self.assertTrue(mf_sym.converged)
+        self.assertAlmostEqual(e_sym, e_rhf, places=7)
+
+    def test_ssscf_fast_oh_true_minimum_and_empty_alpha_channel(self):
+        # Tight OH/UKS/PBE true minimum control against DFT grid noise.
+        mol_oh = gto.M(atom='O 0 0 0; H 0 0 0.97', basis='sto-3g', spin=1, verbose=0)
+        mf_oh = dft.UKS(mol_oh, xc='PBE')
+        mf_oh.conv_tol = 1e-11
+        mf_oh.chkfile = None
+        scf.ssscf_fast(mf_oh).kernel()
+        self.assertTrue(mf_oh.converged)
+
+        # Empty alpha channel (H2+ spin=-1): default DIIS exit & forced GDM publish positive HOMO-LUMO gap.
+        mol_h2m = gto.M(atom='H 0 0 0; H 0 0 1.5', basis='6-31g', charge=1, spin=-1, verbose=0)
+        mf_d = scf.UHF(mol_h2m)
+        mf_d.chkfile = None
+        cb_gaps = []
+        mf_d.callback = lambda env: cb_gaps.append(float(env['mf'].scf_summary['gap']))
+        scf.ssscf_fast(mf_d).kernel()
+        self.assertTrue(mf_d.converged)
+        self.assertTrue(cb_gaps and all(g >= 0.0 for g in cb_gaps) and cb_gaps[-1] > 10.0)
+        self.assertGreater(mf_d.scf_summary['gap'], 10.0)
+
+        mf_g = scf.UHF(mol_h2m)
+        mf_g.chkfile = None
+        sv_g = scf.ssscf_fast(mf_g)
+        sv_g.step_limit = 1
+        sv_g.kernel()
+        self.assertTrue(mf_g.converged and sv_g.switched_to_gdm)
+        self.assertGreater(mf_g.scf_summary['gap'], 10.0)
+
+    def test_ssscf_fast_gdm_handoff_hooks_and_solvent_rollback(self):
+        # Forced GDM handoff on H2O checks level_shift, callback cycle range, and scf_summary['gap'].
+        mol_w = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        mf_w = scf.RHF(mol_w)
+        mf_w.chkfile = None
+        mf_w.level_shift = 0.2
+        cb_cycles = []
+        mf_w.callback = lambda env: cb_cycles.append((env['cycle'], bool(env['scf_conv'])))
+        sv_w = scf.ssscf_fast(mf_w)
+        sv_w.step_limit = 1
+        sv_w.kernel()
+        self.assertTrue(mf_w.converged and sv_w.switched_to_gdm)
+        self.assertTrue(cb_cycles and cb_cycles[-1][1] and cb_cycles[-1][0] < mf_w.cycles)
+        me, occ = cp.asnumpy(mf_w.mo_energy), cp.asnumpy(mf_w.mo_occ)
+        exp_gap = (float(np.min(me[occ <= 0.5])) - float(np.max(me[occ > 0.5]))) * HARTREE2EV
+        self.assertAlmostEqual(mf_w.scf_summary['gap'], exp_gap, places=5)
+
+        # IEF-PCM convergence + exception rollback preserves original solvent state.
+        mf_pcm = dft.RKS(mol_w, xc='pbe').density_fit().PCM()
+        mf_pcm.chkfile = None
+        scf.ssscf_fast(mf_pcm).kernel()
+        self.assertTrue(mf_pcm.converged)
+        v_saved = cp.asnumpy(mf_pcm.with_solvent.v).copy()
+        orig_veff = mf_pcm.get_veff
+        mf_pcm.get_veff = lambda *a, **kw: (mf_pcm.with_solvent.v.fill(0.0) or (_ for _ in ()).throw(RuntimeError('trial abort')))
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'trial abort'):
+                with ssscf_fast_mod._preserve_mf_state(mf_pcm):
+                    mf_pcm.get_veff()
+        finally:
+            mf_pcm.__dict__.pop('get_veff', None)
+        self.assertIs(mf_pcm.get_veff.__func__, orig_veff.__func__)
+        np.testing.assert_allclose(cp.asnumpy(mf_pcm.with_solvent.v), v_saved, atol=1e-14)
 
 
 

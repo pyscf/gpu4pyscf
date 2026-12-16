@@ -18,6 +18,7 @@ from .uhf import UHF
 from .ghf import GHF
 from .rohf import ROHF
 from .odiis import ODIIS, odiis
+from .ssscf_fast import SSSCF_FAST, ssscf_fast
 from . import dispersion
 
 def HF(mol, *args):
