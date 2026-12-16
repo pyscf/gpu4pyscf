@@ -57,10 +57,10 @@ $$\tau = \frac{T}{T + c_T} \in \left[0, \frac{T_{\text{cut}}(n)}{T_{\text{cut}}(
 
 ### 4.1 Inner Quadrature Nodes (Stieltjes Orthogonalization)
 
-At every interpolation node, orthogonal polynomial recurrence coefficients are computed in **106-bit double-double (`sr_dd`)** arithmetic via Stieltjes 3-term recurrence and symmetric tridiagonal QR (`sr_tql2_first_row_dd`) using fixed **96-point composite Gauss-Legendre rules** (3 panels of 32 nodes, precomputed in 106-bit `hi + lo`):
+At each interpolation node, the Stieltjes recurrence constructs a symmetric tridiagonal matrix in double-double arithmetic. The QL routine `sr_tql2_first_row_dd` computes its eigenvalues and the first row of its eigenvector matrix. The Gauss-Legendre nodes and weights are stored as `hi + lo` pairs.
 
-- **2D regular nodes** ($u \in [0, 1]$): $[0, 0.08] \cup [0.08, 0.35] \cup [0.35, 1.0]$ — panel clustering near $u = 0$ resolves steep $e^{-T v(u)}$ decay up to $T = 75$ ($n = 8$).
-- **1D asymptotic nodes** ($s \in [0, 18]$): $[0, 1.2] \cup [1.2, 4.5] \cup [4.5, 18.0]$ — $e^{-18^2} = e^{-324} \approx 10^{-141}$ makes upper truncation negligible.
+- **2D short-range and regular full-range tables** use a 52-point Gauss-Legendre rule on $u \in [0, 1]$.
+- **1D short-range asymptotic table** uses 32 nodes on each of $[0, 1.2]$, $[1.2, 4.5]$, and $[4.5, 18]$, for 96 nodes in total. The exponential factor at the upper limit is $e^{-324} \approx 10^{-141}$.
 
 ### 4.2 Interpolation Nodes, Polynomial Degree & Accuracy
 
