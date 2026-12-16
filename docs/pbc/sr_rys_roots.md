@@ -1,7 +1,5 @@
 # Short-Range Rys Quadrature via 2D Tabulation
 
-Implementation: `gpu4pyscf/lib/rys/rsh_rys_roots.cuh`, `gpu4pyscf/lib/rys/rsh_rys_roots.cu`, wired into `fill_int3c2e.cu`, `unrolled_int3c2e.cu`, `contract_int3c2e.cu`, `fill_int2c2e.cu`, `gpu4pyscf/pbc/df/int3c2e.py`, and `gpu4pyscf/pbc/df/int2c2e.py`.
-
 ## 1. Motivation
 
 For the short-range Coulomb kernel $\operatorname{erfc}(\omega r_{12}) / r_{12}$ ($\omega < 0$ in PySCF convention), the standard Boys/Rys integral is

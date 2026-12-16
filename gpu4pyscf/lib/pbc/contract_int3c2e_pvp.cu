@@ -17,7 +17,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include "gvhf-rys/rys_roots.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
 #include "int3c2e_create_tasks.cuh"
@@ -25,7 +25,8 @@
 #define GOUT_WIDTH      29
 
 __global__ static
-void contract_int3c2e_pvp_auxvec_kernel(double *out, double *auxvec, double omega, PBCIntEnvVars envs,
+void contract_int3c2e_pvp_auxvec_kernel(double *out, double *auxvec, double omega,
+                                        RysTableDesc sr_desc, PBCIntEnvVars envs,
                                         uint32_t *img_pool, ShellTripletTaskInfo *task_pool,
                                         uint32_t *bas_ij_idx, int *ksh_offsets,
                                         int *img_idx, uint32_t *sp_img_offsets,
@@ -99,7 +100,7 @@ while (1) {
         lj = bas[jsh*BAS_SLOTS+ANG_OF];
         lk = bas[ksh*BAS_SLOTS+ANG_OF];
         int lij = li + lj + 2;
-        nroots = ((lij + lk) / 2 + 1) * 2;
+        nroots = (lij + lk) / 2 + 1;
         iprim = bas[ish*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh*BAS_SLOTS+NPRIM_OF];
@@ -199,8 +200,10 @@ while (ksh0_cell0 < ksh1_cell0) {
                             double rr_ij = xjLxi * xjLxi + yjLyi * yjLyi + zjLzi * zjLzi;
                             double theta_ij = ai * aj_aij;
                             double Kab = theta_ij * rr_ij;
-                            double cicj = PI_FAC * env[ci+ip] * env[cj+jp];
-                            fac_ij = exp(-Kab) * cicj;
+                            if (Kab <= SR_RYS_KAB_CUTOFF) {
+                                double cicj = PI_FAC * env[ci+ip] * env[cj+jp];
+                                fac_ij = exp(-Kab) * cicj;
+                            }
                         }
                         double xij = xjLxi * aj_aij + xi;
                         double yij = yjLyi * aj_aij + yi;
@@ -226,15 +229,19 @@ while (ksh0_cell0 < ksh1_cell0) {
                         if (gout_id == 0) {
                             gx[0] = env[ck+kp] / (aij*ak*sqrt(aij+ak));
                         }
-                        double xpq = Rpq[0*nst_per_block];
-                        double ypq = Rpq[1*nst_per_block];
-                        double zpq = Rpq[2*nst_per_block];
-                        double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                        rys_roots_rs(nroots, theta, rr, omega, rw, nst_per_block, gout_id, gout_stride);
+                        bool active = task_id < num_sub_tasks;
+                        int r_used = 0;
+                        if (active) {
+                            r_used = sr_rys_roots_3c(nroots, theta, ai * aj_aij, omega, sr_desc,
+                                                     rjri, Rpq, rw, nst_per_block, gout_id, gout_stride);
+                        }
+                        if (!__syncthreads_or(r_used > 0)) {
+                            continue;
+                        }
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj + 2;
-                            BUILD_3C_GXYZ(lj+1, lk, nst_per_block, task_id < num_sub_tasks);
-                            if (task_id < num_sub_tasks) {
+                            BUILD_3C_GXYZ(lj+1, lk, nst_per_block, active);
+                            if (active) {
                                 int nfk = c_nf[lk];
                                 for (int k = 0; k < nfk; ++k) {
                                     int kx = _c_cartesian_lexical_xyz[idx_k+k*3+0];
@@ -329,7 +336,8 @@ while (ksh0_cell0 < ksh1_cell0) {
 }
 
 extern "C" {
-int PBCcontract_int3c2e_pvp_auxvec(double *out, double *auxvec, double omega, PBCIntEnvVars *envs,
+int PBCcontract_int3c2e_pvp_auxvec(double *out, double *auxvec, double omega,
+                                   const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
                                    uint32_t *pool, ShellTripletTaskInfo *task_pool, int *head,
                                    int shm_size, int npairs, int nbatches_ksh, int nauxbas,
                                    uint32_t *bas_ij_idx, int *ksh_offsets,
@@ -343,7 +351,7 @@ int PBCcontract_int3c2e_pvp_auxvec(double *out, double *auxvec, double omega, PB
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( contract_int3c2e_pvp_auxvec_kernel, blocks, threads, shm_size, stream,
-            out, auxvec, omega, *envs, pool, task_pool, bas_ij_idx, ksh_offsets,
+            out, auxvec, omega, *sr_desc, *envs, pool, task_pool, bas_ij_idx, ksh_offsets,
             img_idx, img_offsets, gout_stride_lookup, nauxbas,
             diffuse_exps, diffuse_coefs, log_cutoff,
             head, npairs, nbatches_ksh);

@@ -308,19 +308,18 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
 
     if intor == 'nuc':
         kern = libpbc.PBCcontract_int3c2e_auxvec
-        sr_args = (_get_rys_table(lmax + laux // 2 + 1),)
-        nsp_per_block, gout_stride, shm_size = int3c2e.int3c2e_scheme(
-            cache_cart_idx=True, gout_width=29, gout_ndim='ij', short_range=False)
+        deriv = (0, 0, 0)
         precision = cell.precision
     elif intor == 'pnucp':
         kern = libpbc.PBCcontract_int3c2e_pvp_auxvec
-        sr_args = ()
-        nsp_per_block, gout_stride, shm_size = int3c2e.int3c2e_scheme(
-            cache_cart_idx=True, gout_width=29, gout_ndim='ij', deriv=(1,1,0))
+        deriv = (1, 1, 0)
         # pnucp introduces second order derivatives. AFT requires higher ke_cutoff
         precision = cell.precision * 1e-2
     else:
         raise NotImplementedError
+    sr_desc = _get_rys_table(lmax + (laux + sum(deriv)) // 2 + 1)
+    nsp_per_block, gout_stride, shm_size = int3c2e.int3c2e_scheme(
+        cache_cart_idx=True, gout_width=29, gout_ndim='ij', deriv=deriv, short_range=False)
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
     bas_ij_idx = cell.aggregate_shl_pairs(int3c2e_opt.bas_ij_cache, 1000000)[0]
 
@@ -346,7 +345,7 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
     err = kern(
         ctypes.cast(wj.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
-        ctypes.c_double(-rsdf_omega), *sr_args,
+        ctypes.c_double(-rsdf_omega), sr_desc,
         ctypes.byref(int3c2e_envs),
         ctypes.cast(pool.data.ptr, ctypes.c_void_p),
         ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
