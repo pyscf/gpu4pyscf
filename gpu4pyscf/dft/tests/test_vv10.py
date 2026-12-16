@@ -144,6 +144,53 @@ class KnownValues(unittest.TestCase):
         }
         self._check_emulation(ref, mol_unrestricted, restricted=False, density_fitting=True)
 
+    def test_vv10_enlc_tag(self):
+        mol = pyscf.M(
+            atom = "He 0 0 0",
+            basis = "6-31g",
+            verbose = 0,
+        )
+
+        mf = rks.RKS(mol, xc = "wB97M-V")
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] > 0
+
+        mf = rks.RKS(mol, xc = "wB97M-V").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] > 0
+
+        mf = uks.UKS(mol, xc = "wB97M-V")
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] > 0
+
+        mf = uks.UKS(mol, xc = "wB97M-V").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] > 0
+
+        mf = rks.RKS(mol, xc = "PBE")
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] == 0
+
+        mf = rks.RKS(mol, xc = "PBE").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] == 0
+
+        mf = uks.UKS(mol, xc = "PBE")
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] == 0
+
+        mf = uks.UKS(mol, xc = "PBE").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary and mf.scf_summary['enlc'] == 0
+
 if __name__ == '__main__':
     print('Full Tests for VV10 Emulation')
     unittest.main()

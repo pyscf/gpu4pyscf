@@ -61,6 +61,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
     if ks.grids.coords is None:
         rks.initialize_grids(ks, mol, dm)
     ni = ks._numint
+    enlc = 0
 
     if hermi == 2:  # because rho = 0
         n, exc, vxc = 0, 0, 0
@@ -110,7 +111,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
             vhf += asarray(vhf_last.vj)
         vxc += vhf
     t0 = log.timer('veff', *t0)
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, vj=vhf)
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, enlc=enlc, vj=vhf)
     return vxc
 
 
