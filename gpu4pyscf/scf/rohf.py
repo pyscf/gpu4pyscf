@@ -91,6 +91,9 @@ def canonicalize(mf, mo_coeff, mo_occ, fock=None):
     mo_e = tag_array(mo_e, mo_ea=mo_ea, mo_eb=mo_eb)
     return mo_e, mo_coeff
 
+_ROHF_GET_OCC_IMPL = hf.return_cupy_array(rohf_cpu.ROHF.get_occ)
+
+
 class ROHF(hf.RHF):
     from gpu4pyscf.lib.utils import to_cpu, to_gpu, device
 
@@ -99,7 +102,8 @@ class ROHF(hf.RHF):
     get_jk = hf.RHF.get_jk
     scf = kernel = hf.RHF.kernel
     # FIXME: Needs more tests for get_fock and get_occ
-    get_occ = hf.return_cupy_array(rohf_cpu.ROHF.get_occ)
+    def get_occ(self, mo_energy=None, mo_coeff=None):
+        return _ROHF_GET_OCC_IMPL(self, mo_energy, mo_coeff)
     get_hcore = hf.RHF.get_hcore
     get_ovlp = hf.RHF.get_ovlp
     init_guess_by_huckel     = hf.return_cupy_array(rohf_cpu.ROHF.init_guess_by_huckel)
@@ -185,8 +189,15 @@ class ROHF(hf.RHF):
 # To Get orbital energy in get_occ, we saved alpha and beta fock, because
 # Roothaan effective Fock cannot provide correct orbital energy with `eig`
 # TODO, check other treatment  J. Chem. Phys. 133, 141102
-        focka = h1e + vhf[0]
-        fockb = h1e + vhf[1]
+        # Build one contiguous (2, nao, nao) spin Fock array and expose slices
+        # as focka/fockb so native ODIIS receives oda_fock directly without an
+        # extra 2*nao^2 cp.stack copy per cycle, while custom DIIS subclasses
+        # retain the (focka, fockb) tuple contract.
+        if isinstance(vhf, (tuple, list)):
+            fock_ab = cupy.stack([cupy.asarray(h1e) + cupy.asarray(v) for v in vhf], axis=0)
+        else:
+            fock_ab = cupy.asarray(h1e) + cupy.asarray(vhf)
+        focka, fockb = fock_ab[0], fock_ab[1]
         f = get_roothaan_fock((focka,fockb), dm, s1e)
         if cycle < 0 and diis is None:  # Not inside the SCF iteration
             return f
@@ -199,8 +210,26 @@ class ROHF(hf.RHF):
         dm_tot = dm[0] + dm[1]
         if damp_factor is not None:
             raise NotImplementedError('ROHF Fock-damping')
+        is_native_odiis = (
+            diis is not None
+            and type(diis) is hf.diis.ODIIS
+            and 'update' not in getattr(diis, '__dict__', {})
+            and getattr(getattr(diis, 'update', None), '__func__', None) is hf._NATIVE_ODIIS_UPDATE
+        )
+        oda_fock_arg = fock_ab if is_native_odiis else (focka, fockb)
         if diis and cycle >= diis_start_cycle:
-            f = diis.update(s1e, dm_tot, f, self, h1e, vhf, f_prev=fock_last)
+            # Pass spin-resolved (dm_a, dm_b) and (focka, fockb) alongside Roothaan
+            # effective Fock f so ODIIS evaluates exact spin-summed ODA slopes
+            # Tr[dD_a F_a + dD_b F_b] instead of approximate Tr[dD_tot F_roothaan].
+            f = hf._call_diis_update(
+                diis, s1e, dm_tot, f, self, h1e, vhf, fock_last,
+                oda_dm=dm, oda_fock=oda_fock_arg,
+            )
+        elif diis and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
+            diis.record_raw_fock(
+                dm_tot, f, self, h1e, vhf,
+                oda_dm=dm, oda_fock=oda_fock_arg,
+            )
 
         if level_shift_factor is None:
             level_shift_factor = self.level_shift
@@ -255,8 +284,13 @@ class ROHF(hf.RHF):
         return self._transfer_attrs_(dft.ROKS(self.mol, xc=xc))
 
 
+
+
 class HF1e(ROHF):
     def kernel(self, *args):
+        # Preserve the caller-selected DIIS instance before rejecting HF1e.
+        from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+        _validate_direct_odiis_entry(self)
         logger.info(self, '\n')
         logger.info(self, '******** 1 electron system ********')
         h = self.get_hcore()

@@ -158,7 +158,127 @@ def get_hcore(mol):
     return h
 
 _NATIVE_CDIIS_UPDATE = diis.CDIIS.update
+_NATIVE_ODIIS_UPDATE = diis.ODIIS.update
 
+
+def _effective_update_signature(upd):
+    '''Return the effective inspect.Signature for a DIIS.update callable.
+
+    WHY: Walk ``__wrapped__`` through standard transparent forwarding
+    decorators (``(*args, **kwargs)``, ``(s, d, f, *a, **kw)``, or
+    ``(s, d, f, mf, h, v, **kw)`` whose explicit positional count does not
+    exceed the wrapped callable's positional capacity) while stopping at any
+    explicit-adapter wrapper that declares strictly more positional arguments
+    than its inner helper (e.g., a 6-arg adapter with ``@functools.wraps``
+    around a 3-arg legacy update). When a single-layer wrapper explicitly
+    declares ``f_prev`` alongside ``*args`` / ``**kw``, synthesize a signature
+    preserving ``f_prev`` while bounding positional and keyword forwarding to
+    the wrapped callable's actual capacity.
+    '''
+    import inspect
+    self_obj = getattr(upd, '__self__', None)
+    cur = upd
+    seen = set()
+    seen_refs = []
+    sig_cur = None
+    while cur is not None:
+        cur_self = getattr(cur, '__self__', None)
+        if cur_self is not None:
+            self_obj = cur_self
+        key = getattr(cur, '__func__', cur)
+        if id(key) in seen:
+            break
+        seen.add(id(key))
+        seen_refs.append(key)
+        try:
+            sig_cur = inspect.signature(cur, follow_wrapped=False)
+        except (TypeError, ValueError):
+            return sig_cur
+        if not hasattr(cur, '__wrapped__'):
+            return sig_cur
+        cur_params = list(sig_cur.parameters.values())
+        cur_has_varpos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in cur_params)
+        cur_has_var = cur_has_varpos or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in cur_params
+        )
+        cur_has_fprev = 'f_prev' in sig_cur.parameters
+        if not cur_has_var:
+            return sig_cur
+        nxt = getattr(cur, '__wrapped__', None)
+        if self_obj is not None and nxt is not None and getattr(nxt, '__self__', None) is None:
+            if hasattr(nxt, '__get__'):
+                nxt = nxt.__get__(self_obj, type(self_obj))
+        if nxt is None:
+            return sig_cur
+        try:
+            sig_nxt = inspect.signature(nxt, follow_wrapped=False)
+        except (TypeError, ValueError):
+            return sig_cur
+        cur_pos_params = [
+            p for p in cur_params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        nxt_params = list(sig_nxt.parameters.values())
+        nxt_has_varpos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in nxt_params)
+        nxt_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in nxt_params)
+        nxt_pos_params = [
+            p for p in nxt_params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        # Stop at an adapting outer wrapper that consumes more non-f_prev
+        # positional args than its wrapped non-varpos helper (e.g., 6-arg +
+        # *args wrapping 3-arg), while still letting (s, d, f, f_prev=None, **kw)
+        # bound **kw to the wrapped callable.
+        cur_non_fprev_pos_n = sum(1 for p in cur_pos_params if p.name != 'f_prev')
+        if (not nxt_has_varpos) and cur_non_fprev_pos_n > len(nxt_pos_params):
+            return sig_cur
+        if cur_has_fprev:
+            # WHY: A single-layer @wraps wrapper that explicitly consumes f_prev
+            # while forwarding *args/**kw must keep f_prev while bounding both
+            # positional arity (to avoid stuffing extra args into a 3-arg inner)
+            # and **kw forwarding (so ROHF oda_dm/oda_fock kwargs do not crash a
+            # non-varkw wrapped update).
+            # Reserve all outer parameter names (including KEYWORD_ONLY such as
+            # mf=None) so synthesized wrapped positional slots never collide.
+            used_names = {p.name for p in cur_params}
+            pos_out = list(cur_pos_params)
+            if cur_has_varpos and not nxt_has_varpos:
+                has_prev_default = any(p.default is not inspect.Parameter.empty for p in pos_out)
+                for idx in range(len(cur_pos_params), len(nxt_pos_params)):
+                    np_i = nxt_pos_params[idx]
+                    pname = np_i.name
+                    if pname in used_names or pname == 'f_prev':
+                        pname = f'_pos_{idx}'
+                        while pname in used_names:
+                            pname = f'_{pname}'
+                    used_names.add(pname)
+                    pdef = np_i.default
+                    if has_prev_default and pdef is inspect.Parameter.empty:
+                        pdef = None
+                    if pdef is not inspect.Parameter.empty:
+                        has_prev_default = True
+                    pos_out.append(
+                        inspect.Parameter(
+                            pname,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            default=pdef,
+                        )
+                    )
+            elif cur_has_varpos:
+                pos_out.extend(p for p in cur_params if p.kind == inspect.Parameter.VAR_POSITIONAL)
+            kw_out = [p for p in cur_params if p.kind == inspect.Parameter.KEYWORD_ONLY]
+            kw_names = used_names | {p.name for p in kw_out}
+            cur_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cur_params)
+            if cur_has_varkw:
+                for np_k in nxt_params:
+                    if np_k.kind == inspect.Parameter.KEYWORD_ONLY and np_k.name not in kw_names:
+                        kw_out.append(np_k)
+                        kw_names.add(np_k.name)
+                if nxt_has_varkw:
+                    kw_out.extend(p for p in cur_params if p.kind == inspect.Parameter.VAR_KEYWORD)
+            return sig_cur.replace(parameters=pos_out + kw_out)
+        cur = nxt
+    return sig_cur
 
 def _is_native_get_fock(mf):
     '''Identify unmodified built-in gpu4pyscf ``get_fock`` implementations
@@ -226,7 +346,9 @@ def _can_own_diis_corth(mf, mf_diis, callback=None):
                 break
     upd_fn = getattr(getattr(mf_diis, 'update', None), '__func__', None)
     d_cls = type(mf_diis)
-    if d_cls is diis.CDIIS and upd_fn is _NATIVE_CDIIS_UPDATE:
+    if (d_cls is diis.CDIIS and upd_fn is _NATIVE_CDIIS_UPDATE) or (
+        d_cls is diis.ODIIS and upd_fn is _NATIVE_ODIIS_UPDATE
+    ):
         return True
     lm_mod = sys.modules.get('gpu4pyscf.scf.hf_lowmem')
     lm_cdiis = getattr(lm_mod, 'CDIIS', None) if lm_mod is not None else None
@@ -236,6 +358,56 @@ def _can_own_diis_corth(mf, mf_diis, callback=None):
         and check_fn(upd_fn, 'gpu4pyscf.scf.hf_lowmem', 'CDIIS.update')
     )
 
+
+def _needs_fock_last(mf, mf_diis, callback=None):
+    '''Return True only when the SCF loop genuinely consumes fock_last.
+
+    WHY: Retaining the previous Fock matrix across mf.get_veff holds an
+    extra full AO matrix (e.g., 576 MB for 6000-AO UHF) in GPU VRAM.
+    Unmodified native CDIIS and ODIIS with damp=None, diis_damp < 1e-6, and no
+    user callback/check_convergence never read external f_prev (ODIIS manages
+    its own raw/output Fock history), matching upstream peak-VRAM behavior
+    while preserving fock_last whenever a hook could dynamically enable damping.
+    '''
+    if mf.damp is not None or (not _is_native_get_fock(mf)):
+        return True
+    if (
+        callback is not None
+        or getattr(mf, 'callback', None) is not None
+        or callable(getattr(mf, 'check_convergence', None))
+    ):
+        return True
+    if mf_diis is None:
+        return False
+    upd = getattr(mf_diis, 'update', None)
+    # WHY: Built-in ODIIS manages its own unshifted raw/output Fock history
+    # (including when diis_damp > 0, offloading to host under tight VRAM) and
+    # never reads external f_prev; dropping outer fock_last across mf.get_veff
+    # saves 576-864 MB on large UHF/ROHF systems.
+    if (
+        type(mf_diis) is diis.ODIIS
+        and 'update' not in getattr(mf_diis, '__dict__', {})
+        and 'record_raw_fock' not in getattr(mf_diis, '__dict__', {})
+        and getattr(upd, '__func__', None) is _NATIVE_ODIIS_UPDATE
+    ):
+        return False
+    if abs(getattr(mf_diis, 'damp', 0) or 0) >= 1e-6:
+        return True
+    if (
+        type(mf_diis) is diis.CDIIS
+        and 'update' not in getattr(mf_diis, '__dict__', {})
+        and getattr(upd, '__func__', None) is _NATIVE_CDIIS_UPDATE
+    ):
+        return False
+    if callable(upd):
+        import inspect
+        sig = _effective_update_signature(upd)
+        if sig is None:
+            return False
+        for p in sig.parameters.values():
+            if p.name == 'f_prev' or p.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+    return False
 
 def _is_s_orthonormal_corth(corth, s1e):
     '''Verify Corth^H @ S @ Corth == I within dtype machine tolerance across
@@ -334,6 +506,83 @@ def _refresh_diis_corth(mf_diis, x_orth, s1e=None):
         if not ref_matches_residency:
             mf_diis._corth_ref = mf_diis._snapshot_corth(new_corth)
 
+_ORIG_SCF_DIIS_SPACE = hf_cpu.SCF.diis_space
+
+def _has_custom_diis_space(mf):
+    '''Detect explicit diis_space overrides on mf, any subclass above SCF, or
+    PySCF global config (PYSCF_CONFIG_FILE ``scf_hf_SCF_diis_space``) so a
+    DIIS class default_space (e.g., ODIIS.default_space=15) never silently
+    overrides user-configured diis_space.'''
+    if 'diis_space' in mf.__dict__:
+        return True
+    from pyscf import __config__ as pyscf_config
+    if hasattr(pyscf_config, 'scf_hf_SCF_diis_space') or hasattr(__config__, 'scf_hf_SCF_diis_space'):
+        return True
+    for cls in type(mf).__mro__:
+        if cls is SCF:
+            return SCF.diis_space != _ORIG_SCF_DIIS_SPACE
+        if 'diis_space' in cls.__dict__:
+            return True
+    return False
+
+def _call_diis_update(diis_obj, s1e, dm, f, mf, h1e, vhf, fock_last, **diis_kwargs):
+    '''Forward SCF context (mf, h1e, vhf, f_prev, ...) to CDIIS/ODIIS and
+    PySCF-standard DIIS subclasses while preserving legacy 3-argument
+    ``update(s, d, f)``, keyword-only ``f_prev``, and standard transparent
+    ``@functools.wraps`` decorators. Opaque multi-layer forwarding proxies
+    should expose an accurate ``__signature__``.'''
+    upd = getattr(diis_obj, 'update', None)
+    if callable(upd):
+        import inspect
+        sig = _effective_update_signature(upd)
+        if sig is not None:
+            params = list(sig.parameters.values())
+            pos_names = [
+                p.name for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            has_conflict_pos4 = (
+                len(pos_names) >= 4
+                and (pos_names[3] == 'f_prev' or pos_names[3] in diis_kwargs)
+            )
+            # Bind candidate signatures inside try/except TypeError, then invoke
+            # upd() once outside the catch so runtime TypeError inside user code
+            # propagates unmodified.
+            candidates = []
+            if not has_conflict_pos4:
+                candidates.append(((s1e, dm, f, mf, h1e, vhf), {'f_prev': fock_last, **diis_kwargs}))
+                if diis_kwargs:
+                    candidates.append(((s1e, dm, f, mf, h1e, vhf), {'f_prev': fock_last}))
+                candidates.append(((s1e, dm, f, mf, h1e, vhf), {}))
+            fprev_param = sig.parameters.get('f_prev')
+            if fprev_param is not None:
+                if fprev_param.kind in (
+                    inspect.Parameter.KEYWORD_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    if diis_kwargs:
+                        candidates.append(((s1e, dm, f), {'f_prev': fock_last, **diis_kwargs}))
+                    candidates.append(((s1e, dm, f), {'f_prev': fock_last}))
+                elif fprev_param.kind == inspect.Parameter.POSITIONAL_ONLY and len(pos_names) >= 4 and pos_names[3] == 'f_prev':
+                    candidates.append(((s1e, dm, f, fock_last), {}))
+            elif has_varkw:
+                if diis_kwargs:
+                    candidates.append(((s1e, dm, f), {'f_prev': fock_last, **diis_kwargs}))
+                candidates.append(((s1e, dm, f), {'f_prev': fock_last}))
+            candidates.append(((s1e, dm, f), {}))
+            call_plan = None
+            for c_args, c_kw in candidates:
+                try:
+                    sig.bind(*c_args, **c_kw)
+                except TypeError:
+                    continue
+                call_plan = (c_args, c_kw)
+                break
+            if call_plan is not None:
+                return upd(*call_plan[0], **call_plan[1])
+    return diis_obj.update(s1e, dm, f)
+
 def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
              diis_start_cycle=None, level_shift_factor=None, damp_factor=None,
              fock_last=None):
@@ -353,10 +602,15 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         diis_start_cycle = mf.diis_start_cycle
     if damp_factor is None:
         damp_factor = mf.damp
+    # Preserve the raw unshifted, undamped Fock matrix for pre-DIIS energy-aware
+    # history recording (e.g., ODIIS ODA slopes) before damping/level-shifting.
+    f_raw = f
     if damp_factor is not None and 0 <= cycle < diis_start_cycle-1 and fock_last is not None:
         f = damping(f, fock_last, damp_factor)
     if diis is not None and cycle >= diis_start_cycle:
-        f = diis.update(s1e, dm, f, mf, h1e, vhf, f_prev=fock_last)
+        f = _call_diis_update(diis, s1e, dm, f, mf, h1e, vhf, fock_last)
+    elif diis is not None and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
+        diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
 
     if level_shift_factor is None:
         level_shift_factor = mf.level_shift
@@ -385,6 +639,9 @@ def energy_elec(mf, dm=None, h1e=None, vhf=None):
 
 def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
            dump_chk=True, dm0=None, callback=None, conv_check=True, **kwargs):
+    # Reject unsupported ODIIS drivers before integral work or checkpoint writes.
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     conv_tol = mf.conv_tol
     mol = mf.mol
     verbose = mf.verbose
@@ -402,9 +659,25 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         mo_coeff = cupy.asarray(dm0.mo_coeff)
         mo_occ = cupy.asarray(dm0.mo_occ)
         dm0 = cupy.asarray(dm0, order='C')
-        dm0 = tag_array(dm0, mo_occ=mo_occ, mo_coeff=mo_coeff)
+        if (mf.istype('UHF') or mf.istype('ROHF')) and dm0.ndim == 2:
+            # Split 2D closed-shell dm0 into (2, nao, nao) spin blocks before the
+            # first get_veff so direct-SCF uhf._trace_ecoul (also used by ROHF/ROKS)
+            # receives a 3D dm_last on Cycle 1.
+            dm_half = dm0 * .5
+            dm0 = cupy.stack((dm_half, dm_half), axis=0)
+            del dm_half
+            if mo_coeff.ndim == 2 and mo_occ.ndim == 1:
+                mo_coeff = cupy.stack((mo_coeff, mo_coeff), axis=0)
+                mo_occ = cupy.stack((mo_occ * .5, mo_occ * .5), axis=0)
+                dm0 = tag_array(dm0, mo_occ=mo_occ, mo_coeff=mo_coeff)
+        else:
+            dm0 = tag_array(dm0, mo_occ=mo_occ, mo_coeff=mo_coeff)
     else:
         dm0 = cupy.asarray(dm0, order='C')
+        if (mf.istype('UHF') or mf.istype('ROHF')) and dm0.ndim == 2:
+            dm_half = dm0 * .5
+            dm0 = cupy.stack((dm_half, dm_half), axis=0)
+            del dm_half
 
     assert isinstance(dm0, cupy.ndarray)
 
@@ -431,12 +704,20 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         return scf_conv, e_tot, mo_energy, mo_coeff, mo_occ
 
     if isinstance(mf.diis, lib.diis.DIIS):
+        # WHY: Preserve caller-supplied DIIS instances and compatible warm
+        # history without blind reset(), matching PySCF warm-start semantics.
+        # Refresh Corth via _refresh_diis_corth so any orthogonalizer shape,
+        # basis, or column-sign gauge change clears stale MO-basis errors.
         mf_diis = mf.diis
         _refresh_diis_corth(mf_diis, x_orth, s1e)
     elif mf.diis:
         assert issubclass(mf.DIIS, lib.diis.DIIS)
         mf_diis = mf.DIIS(mf, mf.diis_file)
-        mf_diis.space = mf.diis_space
+        has_custom_space = _has_custom_diis_space(mf)
+        if has_custom_space or not hasattr(mf_diis, 'default_space'):
+            mf_diis.space = mf.diis_space
+            if has_custom_space and hasattr(mf_diis, '_auto_space'):
+                mf_diis._auto_space = False
         mf_diis.rollback = mf.diis_space_rollback
         mf_diis.damp = mf.diis_damp
         # CDIIS just require a C that's orthonormal (C.T@S@C==I), and X satisfies that.
@@ -449,6 +730,16 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
             mf_diis._corth_obj = mf_diis.Corth
     else:
         mf_diis = None
+    # Initialize per-run energy/secant state on energy-aware DIIS subclasses
+    # (e.g., ODIIS) so ODA avoids redundant energy_elec evaluations and warm-
+    # started instances clear stale secant pairs while keeping Pulay vectors.
+    if mf_diis is not None:
+        if hasattr(mf_diis, 'begin_trajectory'):
+            mf_diis.begin_trajectory(float(e_tot))
+        elif hasattr(mf_diis, '_e0') and (
+            (not isinstance(mf.diis, lib.diis.DIIS)) or mf_diis._e0 is None
+        ):
+            mf_diis._e0 = float(e_tot)
 
     dump_chk = dump_chk and mf.chkfile is not None
     if dump_chk:
@@ -464,12 +755,15 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         dm_last = dm
         last_hf_e = e_tot
 
+        if mf_diis is not None and hasattr(mf_diis, '_e_curr'):
+            mf_diis._e_curr = float(e_tot)
         fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis, fock_last=fock_last)
         t1 = log.timer_debug1('DIIS', *t0)
         mo_energy, mo_coeff = mf.eig(fock, s1e, x=x_orth)
-        if (mf.damp is not None or
-                (mf_diis is not None and abs(getattr(mf_diis, 'damp', 0) or 0) >= 1e-6)):
+        if _needs_fock_last(mf, mf_diis, callback=callback):
             fock_last = fock
+        else:
+            fock_last = None
         fock = None
         t1 = log.timer_debug1('eig', *t1)
 
@@ -573,6 +867,10 @@ def energy_tot(mf, dm=None, h1e=None, vhf=None):
     return e_tot
 
 def scf(mf, dm0=None, **kwargs):
+    # WHY: Validate direct mf.DIIS=ODIIS / mf.diis=ODIIS() BEFORE mf.build() so
+    # unsupported periodic KSCF objects never reset prebuilt GDF _cderi caches.
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     cput0 = logger.init_timer(mf)
 
     mf.dump_flags()
@@ -1398,7 +1696,9 @@ class SCF(pyscf_lib.StreamObject):
         elif self.diis:
             log.info('DIIS = %s', self.DIIS)
             log.info('diis_start_cycle = %d', self.diis_start_cycle)
-            log.info('diis_space = %d', self.diis_space)
+            diis_space = (self.diis_space if _has_custom_diis_space(self)
+                          else getattr(self.DIIS, 'default_space', self.diis_space))
+            log.info('diis_space = %d', diis_space)
             log.info('diis_damp = %g', self.diis_damp)
         else:
             log.info('DIIS disabled')

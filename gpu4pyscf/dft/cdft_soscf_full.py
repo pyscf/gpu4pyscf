@@ -166,6 +166,9 @@ class CDFTSecondOrderUHF(_SecondOrderUHF):
         '''
         Main loop for the Coupled Newton-KKT optimization.
         '''
+        # Reject unsupported ODIIS drivers before integral work or checkpoint writes.
+        from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+        _validate_direct_odiis_entry(self)
         log = logger.new_logger(self, self.verbose)
         cput0 = log.init_timer()
         self.dump_flags()

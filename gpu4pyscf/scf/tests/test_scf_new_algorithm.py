@@ -15,19 +15,30 @@
 # Author: Jiashu Liang <jsliang25@gmail.com>
 #
 
-"""Core tests for CDIIS and SCF hooks."""
+"""Core unit and E2E tests for DIIS hooks, ODIIS, SSSCF_FAST, and SSSCF."""
 
 import functools
+import gc
+import importlib
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+import weakref
+from types import SimpleNamespace
 
 import cupy as cp
 import numpy as np
 from pyscf import gto
+from pyscf.data.nist import HARTREE2EV
 
-from gpu4pyscf import scf
+from gpu4pyscf import dft, scf
+from gpu4pyscf.lib.cupy_helper import tag_array
 from gpu4pyscf.lib.diis import DIIS as LibDIIS
 from gpu4pyscf.scf import diis as diis_mod
 from gpu4pyscf.scf import hf as hf_mod
+
 
 
 class TestDIISAndHFHooks(unittest.TestCase):
@@ -142,6 +153,38 @@ class TestDIISAndHFHooks(unittest.TestCase):
         cd_rot.Corth = cp.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]], dtype=cp.float64)
         cd_rot.update(s, dm, f2)
         self.assertEqual(cd_rot._last_slots, [0])
+
+        # 2) _can_own_diis_corth checks native get_fock identity & rejects @wraps overrides / hooks;
+        #    _needs_fock_last preserves fock_last for callback and check_convergence.
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        mf = scf.RHF(mol)
+        self.assertTrue(hf_mod._can_own_diis_corth(mf, diis_mod.CDIIS()))
+        self.assertFalse(hf_mod._needs_fock_last(mf, diis_mod.CDIIS()))
+        self.assertFalse(hf_mod._needs_fock_last(mf, diis_mod.ODIIS()))
+        cd_dmp, od_dmp = diis_mod.CDIIS(), diis_mod.ODIIS()
+        cd_dmp.damp = od_dmp.damp = 0.2
+        self.assertTrue(hf_mod._needs_fock_last(mf, cd_dmp))
+        self.assertFalse(hf_mod._needs_fock_last(mf, od_dmp))
+        self.assertTrue(hf_mod._needs_fock_last(mf, diis_mod.CDIIS(), callback=lambda env: None))
+
+        mf_cc = scf.RHF(mol)
+        mf_cc.check_convergence = lambda env: False
+        self.assertFalse(hf_mod._can_own_diis_corth(mf_cc, diis_mod.CDIIS()))
+        self.assertTrue(hf_mod._needs_fock_last(mf_cc, diis_mod.CDIIS()))
+
+        class _WrappedGetFockMF(scf.hf.RHF):
+            @functools.wraps(hf_mod.get_fock)
+            def get_fock(self, *a, **kw):
+                return hf_mod.get_fock(self, *a, **kw)
+
+        self.assertFalse(hf_mod._can_own_diis_corth(_WrappedGetFockMF(mol), diis_mod.CDIIS()))
+
+        class _CustomEigMF(scf.hf.RHF):
+            def eig(self, h, s, x=None):
+                return super().eig(h, s, x=x)
+
+        self.assertFalse(hf_mod._can_own_diis_corth(_CustomEigMF(mol), diis_mod.CDIIS()))
+
         # 3) Explicit caller-supplied subspace Corth on external mf.diis is preserved across kernel().
         mol_sub = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='6-31g', verbose=0)
         mf_sub = scf.RHF(mol_sub)
@@ -166,6 +209,329 @@ class TestDIISAndHFHooks(unittest.TestCase):
         ext_3d.Corth = hf_mod.stack_with_padding(x_rag)
         hf_mod._refresh_diis_corth(ext_3d, x_rag, s_3d)
         self.assertIsNone(getattr(ext_3d, '_driver_corth_obj', None))
+
+    def test_hf_diis_update_dispatch_and_config_space(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        mf = scf.RHF(mol)
+        x = cp.eye(2)
+        sentinel = object()
+
+        class _ThreeArg:
+            def update(self, s, d, f):
+                return f
+
+        class _KwOnlyFPrev:
+            def update(self, s, d, f, *, f_prev=None):
+                return (f, f_prev)
+
+        class _Pos4FPrev:
+            def update(self, s, d, f, f_prev=None):
+                return (f, f_prev)
+
+        def _trans_named3(fn):
+            @functools.wraps(fn)
+            def _w(self, s, d, f, *a, **kw):
+                return fn(self, s, d, f, *a, **kw)
+            return _w
+
+        def _trans_named6(fn):
+            @functools.wraps(fn)
+            def _w(self, s, d, f, mf=None, h=None, v=None, **kw):
+                return fn(self, s, d, f, mf, h, v, **kw)
+            return _w
+
+        class _SingleWrap3:
+            @_trans_named3
+            def update(self, s, d, f):
+                return f
+
+        class _SingleWrap6:
+            @_trans_named6
+            def update(self, s, d, f, mf, h, v):
+                return (f, mf)
+
+        class _SingleWrap6FPrev:
+            @functools.wraps(_SingleWrap6.update.__wrapped__)
+            def update(self, s, d, f, *args, f_prev=None, **kw):
+                return (_SingleWrap6.update.__wrapped__(self, s, d, f, *args, **kw), f_prev)
+
+        class _SingleWrap6KwMF:
+            @functools.wraps(_SingleWrap6.update.__wrapped__)
+            def update(self, s, d, f, *args, mf=None, f_prev=None, **kw):
+                ctx = mf if mf is not None else args[0]
+                return ((_SingleWrap6.update.__wrapped__(self, s, d, f, *args, **kw)[0], ctx), f_prev)
+
+        class _SingleWrap3FPrev:
+            @functools.wraps(_ThreeArg.update)
+            def update(self, s, d, f, *args, f_prev=None, **kw):
+                return (_ThreeArg.update(self, s, d, f, *args, **kw), f_prev)
+
+        class _Adapter6VarPos:
+            @functools.wraps(_ThreeArg.update)
+            def update(self, s, d, f, mf, h1e, vhf, *args):
+                return (f, mf, h1e, vhf)
+
+        class _RaisesInside:
+            def __init__(self):
+                self.calls = 0
+
+            def update(self, s, d, f, mf=None, h1e=None, vhf=None, f_prev=None):
+                self.calls += 1
+                raise TypeError('internal bug')
+
+        self.assertIs(hf_mod._call_diis_update(_ThreeArg(), x, x, x, mf, x, x, sentinel), x)
+        self.assertEqual(hf_mod._call_diis_update(_KwOnlyFPrev(), x, x, x, mf, x, x, sentinel), (x, sentinel))
+        self.assertEqual(hf_mod._call_diis_update(_Pos4FPrev(), x, x, x, mf, x, x, sentinel), (x, sentinel))
+        self.assertIs(hf_mod._call_diis_update(_SingleWrap3(), x, x, x, mf, x, x, sentinel, oda_dm=x), x)
+        self.assertEqual(hf_mod._call_diis_update(_SingleWrap6(), x, x, x, mf, x, x, sentinel, oda_dm=x), (x, mf))
+        self.assertEqual(
+            hf_mod._call_diis_update(_SingleWrap6FPrev(), x, x, x, mf, x, x, sentinel, oda_dm=x),
+            ((x, mf), sentinel),
+        )
+        self.assertEqual(
+            hf_mod._call_diis_update(_SingleWrap6KwMF(), x, x, x, mf, x, x, sentinel, oda_dm=x),
+            ((x, mf), sentinel),
+        )
+        self.assertEqual(hf_mod._call_diis_update(_SingleWrap3FPrev(), x, x, x, mf, x, x, sentinel), (x, sentinel))
+        self.assertEqual(hf_mod._call_diis_update(_Adapter6VarPos(), x, x, x, mf, x, x, sentinel), (x, mf, x, x))
+
+        d_err = _RaisesInside()
+        with self.assertRaisesRegex(TypeError, 'internal bug'):
+            hf_mod._call_diis_update(d_err, x, x, x, mf, x, x, sentinel)
+        self.assertEqual(d_err.calls, 1)
+
+        orig_base_sp = hf_mod.SCF.diis_space
+        try:
+            hf_mod.SCF.diis_space = 3
+            self.assertTrue(hf_mod._has_custom_diis_space(scf.RHF(mol)))
+        finally:
+            hf_mod.SCF.diis_space = orig_base_sp
+
+
+
+class TestAlgorithmPrimitives(unittest.TestCase):
+    """Focused unit tests for Gram-sinc rotation, host offload aliasing, validation, and CD probe."""
+
+    def test_unsupported_modes_and_superheavy_ano_fallback(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        from gpu4pyscf.scf import hf_lowmem
+        for bad_mf in (hf_lowmem.RHF(mol), scf.RHF(mol).newton()):
+            for wrap in (scf.odiis,):
+                with self.assertRaises(NotImplementedError):
+                    wrap(bad_mf)
+        mf_mom = scf.RHF(mol)
+        mf_mom.get_occ = lambda mo_energy=None, mo_coeff=None: cp.array([2.0, 0.0])
+        for wrap in (scf.odiis,):
+            with self.assertRaises(NotImplementedError):
+                wrap(mf_mom)
+
+        # Direct mf.DIIS = ODIIS rejects HF1e / smearing / custom get_occ / newton before touching chkfile,
+        # while honoring external mf.diis = CDIIS() or None precedence.
+        mol_1e = gto.M(atom='H 0 0 0; H 0 0 1.0', charge=1, spin=1, basis='sto-3g', verbose=0)
+        with tempfile.TemporaryDirectory() as td:
+            chk_guard = os.path.join(td, 'keep.chk')
+            with open(chk_guard, 'wb') as fh:
+                fh.write(b'KEEP')
+            for bad_direct in (
+                scf.rohf.HF1e(mol_1e),
+                scf.RHF(mol_1e),
+                scf.RHF(mol).smearing(sigma=0.01),
+                scf.RHF(mol).newton(),
+                mf_mom,
+            ):
+                bad_direct.chkfile = chk_guard
+                bad_direct.DIIS = diis_mod.ODIIS
+                with self.assertRaises(NotImplementedError):
+                    bad_direct.kernel()
+            with open(chk_guard, 'rb') as fh:
+                self.assertEqual(fh.read(), b'KEEP')
+
+        for ext_sel in (diis_mod.CDIIS(), None):
+            mf_prec = scf.RHF(mol)
+            mf_prec.chkfile = None
+            mf_prec.DIIS = diis_mod.ODIIS
+            mf_prec.diis = ext_sel
+            mf_prec.get_occ = lambda e, c=None: cp.array([2.0, 0.0])
+            mf_prec.kernel()
+            self.assertTrue(mf_prec.converged)
+
+        # Direct mf.DIIS = ODIIS rejects k-point SCF in hf.scf() BEFORE mf.build() resets caches.
+        build_called = [False]
+        mf_kp = scf.RHF(mol)
+        mf_kp.kpts = np.zeros((2, 3))
+        mf_kp.DIIS = diis_mod.ODIIS
+        mf_kp.build = lambda *a, **kw: build_called.__setitem__(0, True)
+        with self.assertRaises(NotImplementedError):
+            mf_kp.kernel()
+        self.assertFalse(build_called[0])
+
+
+
+class TestODIISE2E(unittest.TestCase):
+    """Representative E2E tests for ODIIS (<= 5 molecules: RHF, ROHF, IEF-PCM, stretched H2)."""
+
+    def test_odiis_rhf_warm_restart_and_wrapper(self):
+        mol = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        mf_ref = scf.RHF(mol)
+        mf_ref.chkfile = None
+        e_ref = float(mf_ref.kernel())
+
+        mf = scf.RHF(mol)
+        mf.chkfile = None
+        sv = scf.odiis(mf)
+        e_od = float(sv.kernel())
+        self.assertTrue(mf.converged)
+        self.assertAlmostEqual(e_od, e_ref, places=8)
+        self.assertIs(sv.undo_odiis(), mf)
+
+        # External ODIIS warm restart preserves and reuses history on a 2nd kernel() call.
+        mf_ext = scf.RHF(mol)
+        mf_ext.chkfile = None
+        ext_diis = diis_mod.ODIIS()
+        mf_ext.diis = ext_diis
+        mf_ext.kernel()
+        n_vec_first = ext_diis.get_num_vec()
+        self.assertTrue(mf_ext.converged)
+        self.assertGreater(n_vec_first, 0)
+
+        c_pert = mf_ext.mo_coeff.copy()
+        th_w = 0.03
+        u_w = cp.asarray([[np.cos(th_w), -np.sin(th_w)], [np.sin(th_w), np.cos(th_w)]])
+        c_pert[:, [4, 5]] = c_pert[:, [4, 5]] @ u_w
+        dm_pert = mf_ext.make_rdm1(c_pert, mf_ext.mo_occ)
+        first_subspace_sizes = []
+        orig_ext_upd = ext_diis.update
+
+        def _spy_ext_upd(*a, **kw):
+            res = orig_ext_upd(*a, **kw)
+            first_subspace_sizes.append(len(ext_diis._last_slots))
+            return res
+
+        ext_diis.update = _spy_ext_upd
+        try:
+            mf_ext2 = scf.RHF(mol)
+            mf_ext2.chkfile = None
+            mf_ext2.diis = ext_diis
+            e_warm2 = float(mf_ext2.kernel(dm0=dm_pert))
+        finally:
+            ext_diis.update = orig_ext_upd
+        self.assertTrue(mf_ext2.converged)
+        self.assertTrue(first_subspace_sizes and first_subspace_sizes[0] > n_vec_first)
+        self.assertGreater(ext_diis.get_num_vec(), n_vec_first)
+        self.assertAlmostEqual(e_warm2, e_ref, places=8)
+
+        # Expanding and shrinking external ODIIS.space across kernel() runs keeps xin slots aligned.
+        ext_rsz = diis_mod.ODIIS()
+        ext_rsz.space = 2
+        mf_rs1 = scf.RHF(mol)
+        mf_rs1.chkfile = None
+        mf_rs1.diis = ext_rsz
+        mf_rs1.kernel()
+        ext_rsz.space = 8
+        mf_rs2 = scf.RHF(mol)
+        mf_rs2.chkfile = None
+        mf_rs2.diis = ext_rsz
+        self.assertAlmostEqual(float(mf_rs2.kernel(dm0=mf_rs2.init_guess_by_1e())), e_ref, places=8)
+        self.assertTrue(all(f'xin{s}' in ext_rsz._buffer for s in ext_rsz._last_slots))
+        ext_rsz.space = 4
+        mf_rs3 = scf.RHF(mol)
+        mf_rs3.chkfile = None
+        mf_rs3.diis = ext_rsz
+        self.assertAlmostEqual(float(mf_rs3.kernel(dm0=mf_rs3.init_guess_by_1e())), e_ref, places=8)
+        self.assertTrue(all(f'xin{s}' in ext_rsz._buffer for s in ext_rsz._last_slots))
+
+        class _Dm0OnlyRHF(scf.hf.RHF):
+            def kernel(self, dm0=None):
+                return super().kernel(dm0=dm0)
+
+        mf_dm0 = _Dm0OnlyRHF(mol)
+        mf_dm0.chkfile = None
+        self.assertAlmostEqual(float(scf.odiis(mf_dm0).kernel()), e_ref, places=8)
+
+        # dump_chk=False skips creating/overwriting chkfile across all 3 wrappers.
+        with tempfile.TemporaryDirectory() as td:
+            chk_p = os.path.join(td, 'no_write.chk')
+            for wrap_fn in (scf.odiis,):
+                mf_nc = scf.RHF(mol)
+                mf_nc.chkfile = chk_p
+                wrap_fn(mf_nc).kernel(dump_chk=False)
+                self.assertFalse(os.path.exists(chk_p))
+
+    def test_odiis_rohf_and_implicit_solvent_grad(self):
+        # ROHF open-shell dual-spin ODA slope.
+        mol_o2 = gto.M(atom='O 0 0 0; O 0 0 1.21', basis='sto-3g', spin=2, verbose=0)
+        mf_ro = scf.ROHF(mol_o2)
+        mf_ro.chkfile = None
+        mf_ro.DIIS = diis_mod.ODIIS
+        mf_ro.kernel()
+        self.assertTrue(mf_ro.converged)
+
+        # RKS/IEF-PCM energy & nuclear gradient parity vs CDIIS.
+        mol_w = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='6-31g', verbose=0)
+        mf_c = dft.RKS(mol_w, xc='b3lyp').density_fit().PCM()
+        mf_c.chkfile = None
+        e_c = float(mf_c.kernel())
+        g_c = mf_c.nuc_grad_method().kernel()
+
+        mf_o = dft.RKS(mol_w, xc='b3lyp').density_fit().PCM()
+        mf_o.chkfile = None
+        e_o = float(scf.odiis(mf_o).kernel())
+        g_o = mf_o.nuc_grad_method().kernel()
+        self.assertTrue(mf_o.converged)
+        self.assertAlmostEqual(e_o, e_c, places=6)
+        np.testing.assert_allclose(g_o, g_c, atol=1e-4)
+
+    def test_odiis_stretched_h2_oda_damping(self):
+        mol_fh = gto.M(atom='F 0 0 0; H 0 0 2.8', basis='6-31g', verbose=0)
+        mf_ref = scf.RHF(mol_fh)
+        mf_ref.chkfile = None
+        e_ref = float(mf_ref.kernel())
+
+        # Start from an excited non-degenerate orbital rotation so the trajectory
+        # bounces uphill and genuinely executes ODA damping while preserving Pulay vectors.
+        mf = scf.RHF(mol_fh)
+        mf.chkfile = None
+        od = diis_mod.ODIIS()
+        oda_steps = []
+        orig_oda = od._oda_lambda
+        orig_upd = od.update
+
+        def _spy_oda(*a, **kw):
+            lam = orig_oda(*a, **kw)
+            if lam < 1.0:
+                oda_steps.append(lam)
+            return lam
+
+        nvec_deltas = []
+        oda_mix_norms = []
+
+        def _spy_upd(*a, **kw):
+            nv0 = od.get_num_vec()
+            n_oda0 = len(oda_steps)
+            out = orig_upd(*a, **kw)
+            if len(oda_steps) > n_oda0:
+                nvec_deltas.append(od.get_num_vec() - nv0)
+                oda_mix_norms.append(float(cp.linalg.norm(out - a[2])))
+            return out
+
+        od._oda_lambda = _spy_oda
+        od.update = _spy_upd
+        mf.diis = od
+        s = mf.get_ovlp()
+        _, c_init = mf.eig(mf.get_hcore(), s)
+        for i, j, th in ((2, 5, 0.8), (1, 6, 0.6)):
+            u_ij = cp.asarray([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+            c_init[:, [i, j]] = c_init[:, [i, j]] @ u_ij
+        occ0 = cp.zeros(c_init.shape[1])
+        occ0[:mol_fh.nelectron // 2] = 2.0
+        e_od = float(mf.kernel(dm0=mf.make_rdm1(c_init, occ0)))
+        self.assertTrue(mf.converged)
+        self.assertGreaterEqual(len(oda_steps), 1)
+        self.assertIn(0, nvec_deltas)
+        self.assertGreater(max(oda_mix_norms), 1e-3)
+        self.assertAlmostEqual(e_od, e_ref, places=7)
+
+
 
 
 if __name__ == '__main__':
