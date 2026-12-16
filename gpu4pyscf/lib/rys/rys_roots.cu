@@ -125,7 +125,7 @@ __global__ static void eval_rys_kernel(RysDesc desc, int n, int count, double om
     setup_context();
     int i = global_x;
     if (i >= count * n) return;
-    int roots = omega < 0 && lr != 0 ? 2*n : n;
+    int roots = rys_two_rules(omega, lr, sr) ? 2*n : n;
     rys_roots_for_k(desc, roots, 1., x[i / n], rw + (i / n) * 2*roots, omega, lr, sr, 1, n, i % n);
 }
 

@@ -25,7 +25,7 @@ from collections import Counter
 from pyscf.gto import ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD, PTR_COEFF
 from pyscf import lib, gto
 from pyscf.scf import _vhf
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _get_rys_table, _rsh_rys_envs
 from gpu4pyscf.lib.cupy_helper import (
     load_library, condense, transpose_sum, hermi_triu, asarray, ndarray)
 from gpu4pyscf.lib.utils import nearest_power2 as _nearest_power2
@@ -842,9 +842,8 @@ class _VHFOpt:
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
-            rys_envs = self.rys_envs
-            if omega < 0 and lr_factor == 0:
-                rys_envs.rys = _get_rys_table(2 * min(LMAX, uniq_l.max()) + 1)
+            rys_envs = _rsh_rys_envs(
+                self.rys_envs, 2 * min(LMAX, uniq_l.max()) + 1, omega, lr_factor, sr_factor)
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
             workers = gpu_specs['multiProcessorCount']
@@ -1146,7 +1145,7 @@ def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
 
     This function returns (omega, lr_factor, sr_factor) that are compatible for
     rys_contract_k CUDA kernel. In this kernel, omega<0 indicates that SR
-    contribution is present. Only mixed operators require two rules.
+    contribution is present. Mixed operators use one rule for LR/SR in [0.2, 7].
     '''
     if omega is None:
         omega = mol.omega

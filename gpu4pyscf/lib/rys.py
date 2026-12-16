@@ -13,13 +13,16 @@
 # limitations under the License.
 
 import ctypes
+import weakref
 from threading import Lock
 import cupy as cp
 from gpu4pyscf.lib.cupy_helper import load_library
 
 librys = load_library('librys')
+librys.free_mixed_rys_table.restype = None
 
 _rys_tables = {}
+_mixed_tables = {}
 _rys_lock = Lock()
 
 
@@ -29,10 +32,20 @@ class RysDesc(ctypes.Structure):
                 ('sr', ctypes.c_void_p)]
 
 
-def _get_rys_table(nroots=0):
-    """Return the current GPU's tables, extending SR through nroots if requested."""
+def _rys_two_rules(omega, lr_factor, sr_factor):
+    """Keep in sync with rys_two_rules in rsh_rys_roots.cuh."""
+    return (omega < 0 and lr_factor != 0 and
+            (sr_factor == 0 or not .2 <= lr_factor / sr_factor <= 7.))
+
+
+def _get_rys_table(nroots=0, lr_factor=0., sr_factor=1.):
+    """Request regular, SR or mixed quadrature on the current GPU.
+
+    nroots=0 requests only regular quadrature. The second pointer holds
+    the operator-specific 2D table. Its shape depends only on LR/SR.
+    """
     if not 0 <= nroots <= 10:
-        raise ValueError('SR Rys tables support 1 to 10 roots')
+        raise ValueError('Rys tables support 1 to 10 roots')
     device = cp.cuda.runtime.getDevice()
     with _rys_lock:
         stream = ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
@@ -44,6 +57,27 @@ def _get_rys_table(nroots=0):
                 raise RuntimeError('Failed to initialize regular Rys table')
             _rys_tables[device] = tables, RysDesc(regular, None), 0
         tables, desc, ready = _rys_tables[device]
+        if nroots and lr_factor:
+            if lr_factor == sr_factor or _rys_two_rules(-1., lr_factor, sr_factor):
+                return desc
+            ratio = lr_factor / sr_factor
+            old_ratio, old, initialized = _mixed_tables.get(device, (None, None, 0))
+            if ratio != old_ratio:
+                initialized = 0
+            if nroots <= initialized:
+                return old
+            ptr = ctypes.c_void_p()
+            previous = ctypes.c_void_p(old.sr) if initialized else None
+            err = librys.init_mixed_rys_table(
+                ctypes.byref(ptr), previous, ctypes.c_int(initialized + 1),
+                ctypes.c_int(nroots), ctypes.c_double(ratio), stream)
+            if err:
+                raise RuntimeError('Failed to initialize mixed-range Rys table')
+            mixed = RysDesc(desc.regular, ptr)
+            # Deferred evaluators retain the previous descriptor until their last launch.
+            weakref.finalize(mixed, librys.free_mixed_rys_table, ptr).atexit = False
+            _mixed_tables[device] = ratio, mixed, nroots
+            return mixed
         if nroots > ready:
             sr = ctypes.c_void_p()
             err = librys.init_sr_rys_table(
@@ -53,3 +87,17 @@ def _get_rys_table(nroots=0):
             desc.sr = sr
             _rys_tables[device] = tables, desc, nroots
         return desc
+
+
+def _rsh_rys_envs(envs, nroots, omega, lr_factor, sr_factor):
+    if omega >= 0 or _rys_two_rules(omega, lr_factor, sr_factor):
+        return envs
+    desc = _get_rys_table(nroots, lr_factor, sr_factor)
+    if lr_factor:
+        # ctypes copies pointer values into the environment. Keep the descriptor
+        # alive and isolate it from other operators using the same optimizer.
+        local = type(envs).from_buffer_copy(envs)
+        local._rys_refs = envs, desc
+        envs = local
+    envs.rys = desc
+    return envs

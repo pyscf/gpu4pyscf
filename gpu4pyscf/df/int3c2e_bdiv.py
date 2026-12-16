@@ -26,7 +26,7 @@ from pyscf.lib.parameters import ANGULAR
 from pyscf import gto
 from pyscf.gto.mole import (
     ANG_OF, ATOM_OF, PTR_COORD, PTR_EXP, NPRIM_OF, NCTR_OF, conc_env)
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _get_rys_table, _rsh_rys_envs, _rys_two_rules
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     load_library, contract, dist_matrix, asarray, hermi_triu, transpose_sum,
@@ -181,7 +181,7 @@ class Int3c2eOpt:
         omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            short_range=omega < 0 and lr_factor != 0, gout_width=54, cache_cart_idx=True)
+            short_range=_rys_two_rules(omega, lr_factor, sr_factor), gout_width=54, cache_cart_idx=True)
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
@@ -271,9 +271,8 @@ class Int3c2eOpt:
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers * POOL_SIZE + 1)
         kern = libvhf_rys.fill_int3c2e
-        int3c2e_envs = self.int3c2e_envs
-        if omega < 0 and lr_factor == 0:
-            int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1)
+        int3c2e_envs = _rsh_rys_envs(
+            self.int3c2e_envs, lmax + laux // 2 + 1, omega, lr_factor, sr_factor)
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
             pair_split0 = pair_splits[shl_pair_batch_id]
@@ -882,9 +881,8 @@ def _int3c2e_ip1_evaluator(int3c2e_opt, scheme, batch_size,
     aux_splits = splits_by_blocksize(aux_loc[ksh_offsets_cpu], batch_size)
     aux_offsets = aux_loc[ksh_offsets_cpu[aux_splits]]
     kern = getattr(libvhf_rys, kern)
-    int3c2e_envs = int3c2e_opt.int3c2e_envs
-    if omega < 0 and lr_factor == 0:
-        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
+    int3c2e_envs = _rsh_rys_envs(
+        int3c2e_opt.int3c2e_envs, lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
 
     def evaluate_j3c(batch_id, out=None):
         aux_split0 = aux_splits[batch_id]

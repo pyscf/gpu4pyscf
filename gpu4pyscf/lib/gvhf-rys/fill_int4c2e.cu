@@ -400,7 +400,7 @@ int RYS_fill_int4c2e(double *out, int nao_pairs,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     int stride_j = li + 1;

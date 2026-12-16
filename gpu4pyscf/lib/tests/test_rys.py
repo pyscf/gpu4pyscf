@@ -54,13 +54,14 @@ def test_rys_operators():
     # The test kernel sets theta=1, so a = omega / sqrt(1 + omega**2).
     omega = .4
     a = omega / np.sqrt(1 + omega**2)
-    x = np.array([0., .01, 1., 20., 60., 100.])
+    x = np.array([0., .01, 1., 20., 60., 100., 100.0001, 250., 1e4])
     x_gpu = cp.asarray(x)
     for n in (1, 4, 9, 10):
-        for sr, lr in [(1., 0.), (0., -.6), (.4, .4), (.19, .65), (.7, -.2), (0., 0.)]:
+        for sr, lr, rules in [(1., 0., 1), (0., -.6, 1), (.4, .4, 1), (.19, .65, 1),
+                              (-.19, -.65, 1), (.1, .9, 2), (.7, -.2, 2), (0., 0., 1)]:
             om = 0. if sr == lr else (-omega if sr else omega)
-            desc = _get_rys_table(n if om < 0 and lr == 0 else 0)
-            count = 2*n if sr and lr and sr != lr else n
+            desc = _get_rys_table(n if om < 0 else 0, lr, sr)
+            count = rules * n
             rw = cp.full((x.size, count, 2), cp.nan)
             err = librys.eval_rys_test(
                 ctypes.byref(desc), n, x.size, ctypes.c_double(om),
@@ -68,6 +69,9 @@ def test_rys_operators():
                 ctypes.c_void_p(rw.data.ptr), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             assert err == 0
             r, w = rw.get().transpose(2, 0, 1)
+            if sr != lr and sr * lr > 0 and rules == 1:
+                assert (np.diff(r, axis=1) > 0).all()
+                assert ((r > 0) & (r < 1) & (w * sr > 0)).all()
             for k in range(2*n):
                 m = k + .5
                 full = hyp1f1(m, m+1, -x) / (2*k+1)

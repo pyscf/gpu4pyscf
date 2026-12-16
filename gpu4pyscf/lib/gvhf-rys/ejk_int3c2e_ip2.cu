@@ -76,7 +76,7 @@ void ejk_int3c2e_ipip_kernel(double *ejk, double *dm, double *density_auxvec,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj + 2;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0 && lr_factor != 0) {
+        if (rys_two_rules(omega, lr_factor, sr_factor)) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];

@@ -212,7 +212,9 @@ struct SR_GridTaskSpan {
     int task_start[SR_RYS_MAX_ORDER + 2];
 };
 
-__global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc, SR_GridTaskSpan span)
+template <bool MIXED>
+__global__ static void init_rsh_rys_2d_kernel(double *table_2d, RysTableDesc desc,
+                                                SR_GridTaskSpan span, double ratio)
 {
     setup_context();
     // One block per grid cell, one thread per Chebyshev node.
@@ -239,12 +241,17 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
     double tau = 0.5 * (t1 - t0) * c_sr_cheb_u8[ia] + 0.5 * (t1 + t0);
     double sig = 0.5 * (s1 - s0) * c_sr_cheb_u8[ib] + 0.5 * (s1 + s0);
     sr_dd tau_dd = sr_dd_make(tau);
-    sr_dd T_dd = sr_dd_div(sr_dd_mul(sr_dd_make(SR_RYS_CT), tau_dd),
+    sr_dd T_dd = sr_dd_div(sr_dd_mul(sr_dd_make(MIXED ? MIX_RYS_CT : SR_RYS_CT), tau_dd),
                            sr_dd_sub(sr_dd_make(1.0), tau_dd));
     sr_dd sig_dd = sr_dd_make(sig);
     sr_dd low_dd = sr_dd_mul(sig_dd, sig_dd);
+    if (MIXED) {
+        if (sig < .25) low_dd = sr_dd_make((8./3)*sig*sig);
+        else if (sig > .75) low_dd = sr_dd_make(1. - (8./3)*(1.-sig)*(1.-sig));
+        else low_dd = sr_dd_make((4.*sig - .5)/3.);
+    }
     double rt_tmp[SR_RYS_MAX_ORDER], wt_tmp[SR_RYS_MAX_ORDER];
-    rys_stieltjes_node_dd(n, T_dd, low_dd, rt_tmp, wt_tmp);
+    rys_stieltjes_node_dd<MIXED>(n, T_dd, low_dd, rt_tmp, wt_tmp, ratio);
     for (int r = 0; r < n; ++r) {
         Fr[r][node] = rt_tmp[r];
         Fw[r][node] = wt_tmp[r];
@@ -267,8 +274,9 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
         { 0,  -7,   0,   56,   0, -112,  0, 64}
     };
 
-    // 2D Chebyshev DCT-II -> 106-bit DD projection to bivariate reverse-Horner monomials (a=7..0, b=(7-a)..0)
-    // Transposed layout: [ord.patch_base + (r * ns + is_) * nt + it][36]
+    // Truncate the 2D Chebyshev expansion before converting to monomials.
+    constexpr int degree = MIXED ? 9 : 7;
+    constexpr int fp32_start = MIXED ? 6 : 5;
     sr_dd Gr[8][8];
     sr_dd Gw[8][8];
     for (int ia = 0; ia < 8; ++ia) {
@@ -287,7 +295,7 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
     sr_dd Cw[8][8];
     for (int ka = 0; ka <= 7; ++ka) {
         for (int kb = 0; kb <= 7; ++kb) {
-            if (ka + kb <= 7) {
+            if (ka + kb <= degree) {
                 sr_dd cr = sr_dd_make(0.0), cw = sr_dd_make(0.0);
                 for (int ia = 0; ia < 8; ++ia) {
                     sr_dd t_ka = sr_dd_make(c_sr_T8[ka * 8 + ia]);
@@ -303,16 +311,12 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
         }
     }
     // Project Chebyshev C -> reverse-Horner monomials H = M7^T * C * M7 in 106-bit sr_dd
-    // (a=7..0, b=(7-a)..0). Monomial Horner avoids local tx[8]/ty[8] arrays and eliminates
-    // register spills in pbc_int3c2e_latsum23_kernel. High-degree terms (5 <= a+b <= 7) have
-    // |H_{a,b}| <= 7.2e-9 on every patch, so storing them in FP32 adds <= 4.3e-16 error while
-    // shrinking each patch from 576B (36 double2) to 416B (11 float4 + 15 double2, -27.8%).
     sr_dd Tr[8][8];
     sr_dd Tw[8][8];
     for (int ka = 0; ka <= 7; ++ka) {
-        for (int jb = 0; jb <= 7 - ka; ++jb) {
+        for (int jb = 0; jb <= min(7, degree - ka); ++jb) {
             sr_dd sr = sr_dd_make(0.0), sw = sr_dd_make(0.0);
-            for (int kb = jb; kb <= 7 - ka; ++kb) {
+            for (int kb = jb; kb <= min(7, degree - ka); ++kb) {
                 int m = M7[kb][jb];
                 if (m != 0) {
                     sr = sr_dd_add(sr, sr_dd_mul(Cr[ka][kb], sr_dd_make((double)m)));
@@ -324,22 +328,22 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
         }
     }
     size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
-    double *out_patch = table_2d + patch_idx * SR_RYS_PATCH_DOUBLES;
-    float *out_f32 = (float *)out_patch;       // 44 floats (21 float2 + 1 zero pad = 176B)
-    double *out_f64 = out_patch + 22;          // 30 doubles (15 double2 = 240B)
+    double *out_patch = table_2d + patch_idx * (MIXED ? MIX_RYS_PATCH_DOUBLES : SR_RYS_PATCH_DOUBLES);
+    float *out_f32 = (float *)out_patch;
+    double *out_f64 = out_patch + (MIXED ? 28 : 22);
     int fi = 0;
     int di = 0;
     for (int ja = 7; ja >= 0; --ja) {
-        for (int jb = 7 - ja; jb >= 0; --jb) {
+        for (int jb = min(7, degree - ja); jb >= 0; --jb) {
             sr_dd hr = sr_dd_make(0.0), hw = sr_dd_make(0.0);
-            for (int ka = ja; ka <= 7 - jb; ++ka) {
+            for (int ka = ja; ka <= min(7, degree - jb); ++ka) {
                 int m = M7[ka][ja];
                 if (m != 0) {
                     hr = sr_dd_add(hr, sr_dd_mul(Tr[ka][jb], sr_dd_make((double)m)));
                     hw = sr_dd_add(hw, sr_dd_mul(Tw[ka][jb], sr_dd_make((double)m)));
                 }
             }
-            if (ja + jb >= 5) {
+            if (ja + jb >= fp32_start) {
                 out_f32[fi++] = (float)(hr.hi + hr.lo);
                 out_f32[fi++] = (float)(hw.hi + hw.lo);
             } else {
@@ -348,8 +352,7 @@ __global__ static void init_sr_rys_2d_kernel(double *table_2d, RysTableDesc desc
             }
         }
     }
-    out_f32[42] = 0.0f;
-    out_f32[43] = 0.0f;
+    if (!MIXED) out_f32[42] = out_f32[43] = 0.0f;
 }
 
 __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, RysTableDesc desc,
@@ -389,6 +392,63 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, RysTable
 }
 
 extern "C" {
+
+// An extended table copies the existing orders. Previously returned descriptors
+// can still be used by other streams and by deferred integral evaluators.
+int init_mixed_rys_table(RysTableDesc **device, const RysTableDesc *previous,
+                         int first, int last, double ratio, cudaStream_t stream)
+{
+    if (first < 1 || first > last || last > RYS_MAX_ROOTS) return 1;
+    RysTableDesc desc = {};
+    SR_GridTaskSpan span = {};
+    int patches = 0;
+    for (int n = 1; n <= RYS_MAX_ROOTS; ++n) {
+        RysOrderDesc &ord = desc.ord[n];
+        ord.nt = n == 1 ? 100 : 88;
+        ord.ns = n == 1 ? 256 : 224 + 24 * (n > 6 ? n-6 : 0);
+        ord.dtau = MIX_RYS_CUT / (MIX_RYS_CUT + MIX_RYS_CT) / ord.nt;
+        ord.inv_dtau = 1. / ord.dtau;
+        ord.dsig = 1. / ord.ns;
+        ord.patch_base = patches;
+        if (n <= last) patches += n * ord.nt * ord.ns;
+        span.task_start[n+1] = span.task_start[n];
+        if (first <= n && n <= last) span.task_start[n+1] += ord.nt * ord.ns;
+    }
+
+    constexpr size_t offset = (sizeof(RysTableDesc) + 127) / 128 * 128;
+    constexpr size_t patch_bytes = MIX_RYS_PATCH_DOUBLES * sizeof(double);
+    char *buf = nullptr;
+    cudaError_t err = cudaMalloc((void **)&buf, offset + patches * patch_bytes);
+    if (err != cudaSuccess) return 1;
+    double *data = reinterpret_cast<double *>(buf + offset);
+    desc.table_2d = data;
+    if (first > 1) {
+        err = cudaMemcpyAsync(data, reinterpret_cast<const char *>(previous) + offset,
+                              desc.ord[first].patch_base * patch_bytes, cudaMemcpyDeviceToDevice, stream);
+    }
+    if (err == cudaSuccess) {
+        auto grid = make_grid(span.task_start[last+1]);
+        auto block = make_block(64);
+        LAUNCH_KERNEL(init_rsh_rys_2d_kernel<true>, grid, block, 0, stream, data, desc, span, ratio);
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(buf, &desc, sizeof(desc), cudaMemcpyHostToDevice, stream);
+    }
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error initializing mixed Rys table: %s\n", cudaGetErrorString(err));
+        cudaFree(buf);
+        return 1;
+    }
+    *device = reinterpret_cast<RysTableDesc *>(buf);
+    return 0;
+}
+
+void free_mixed_rys_table(RysTableDesc *device)
+{
+    cudaFree(device);
+}
 
 int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int last,
                       cudaStream_t stream)
@@ -443,7 +503,7 @@ int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int l
     int total_2d_tasks = span.task_start[SR_RYS_MAX_ORDER + 1];
     auto grid2d = make_grid(total_2d_tasks);
     auto blk2d = make_block(64);
-    LAUNCH_KERNEL(init_sr_rys_2d_kernel, grid2d, blk2d, 0, stream, buf, desc, span);
+    LAUNCH_KERNEL(init_rsh_rys_2d_kernel<false>, grid2d, blk2d, 0, stream, buf, desc, span, 0.);
     auto grid1d = make_grid(((last - first + 1) * SR_RYS_NA + 63) / 64);
     auto blk1d = make_block(64);
     LAUNCH_KERNEL(init_sr_rys_1d_asymp_kernel, grid1d, blk1d, 0, stream,

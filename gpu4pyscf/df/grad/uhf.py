@@ -16,7 +16,7 @@ import ctypes
 import numpy as np
 import cupy as cp
 from pyscf import lib
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import contract, asarray, ndarray, get_avail_mem
@@ -132,7 +132,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
 
     # contract the derivatives and the pseudo DM/rho
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=omega < 0 and lr_factor != 0, gout_width=54, deriv=(1,0,0))
+        short_range=_rys_two_rules(omega, lr_factor, sr_factor), gout_width=54, deriv=(1,0,0))
     gout_stride = cp.asarray(gout_stride, dtype=np.int32)
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
@@ -156,9 +156,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     if j_factor != 0:
         dm = mol.apply_C_mat_CT(dm[0]+dm[1])
 
-    int3c2e_envs = int3c2e_opt.int3c2e_envs
-    if omega < 0 and lr_factor == 0:
-        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
+    int3c2e_envs = _rsh_rys_envs(
+        int3c2e_opt.int3c2e_envs, lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     aux0 = aux1 = 0
     buf = cp.empty((nao_pair*batch_size))

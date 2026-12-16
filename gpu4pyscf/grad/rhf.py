@@ -20,7 +20,7 @@ import cupy as cp
 import cupy
 from pyscf import lib, gto
 from pyscf.grad import rhf as rhf_grad_cpu
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
 from gpu4pyscf.grad.dispersion import get_dispersion
 from gpu4pyscf.gto.ecp import get_ecp_ip
 from gpu4pyscf.lib import utils
@@ -97,7 +97,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    mixed_rsh = omega < 0 and lr_factor != 0
+    mixed_rsh = _rys_two_rules(omega, lr_factor, sr_factor)
     schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)], mixed_rsh=mixed_rsh)
                for t in tasks}
     tasks = iter(tasks)
@@ -119,9 +119,8 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
         bas_pair_cache = {k: [cp.asarray(x) for x in v]
                           for k, v in vhfopt.bas_pair_cache.items()}
 
-        rys_envs = vhfopt.rys_envs
-        if omega < 0 and lr_factor == 0:
-            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 1)
+        rys_envs = _rsh_rys_envs(
+            vhfopt.rys_envs, 2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)

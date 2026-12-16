@@ -25,7 +25,7 @@ import numpy as np
 from pyscf.hessian import rhf as rhf_hess_cpu
 from pyscf import lib, gto
 from pyscf.gto import ATOM_OF
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
 from gpu4pyscf.gto.ecp import get_ecp_ip, get_ecp_ipip
 from gpu4pyscf.scf import cphf, j_engine
 from gpu4pyscf.lib.cupy_helper import (
@@ -312,9 +312,8 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
         bas_pair_cache = {k: [cp.asarray(x) for x in v]
                           for k, v in vhfopt.bas_pair_cache.items()}
 
-        rys_envs = vhfopt.rys_envs
-        if omega < 0 and lr_factor == 0:
-            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 2)
+        rys_envs = _rsh_rys_envs(
+            vhfopt.rys_envs, 2 * uniq_l.max() + 2, omega, lr_factor, sr_factor)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         dd_pool = cp.empty((workers, DD_CACHE_MAX), dtype=np.float64)
@@ -331,9 +330,9 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
             if npairs_ij == 0 or npairs_kl == 0:
                 continue
             scheme1 = _ip2_quartets_scheme(
-                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=omega < 0 and lr_factor != 0)
+                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
             scheme3 = _ip2_type3_quartets_scheme(
-                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=omega < 0 and lr_factor != 0)
+                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
             blksize = QUEUE_DEPTH - 512
             for b0, b1 in lib.prange(0, npairs_kl, blksize):
                 err1 = kern1(
@@ -555,9 +554,8 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
         _bas_ij_cache = {k: [cp.asarray(x) for x in v]
                          for k, v in bas_ij_cache.items()}
 
-        rys_envs = vhfopt.rys_envs
-        if omega < 0 and lr_factor == 0:
-            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 1)
+        rys_envs = _rsh_rys_envs(
+            vhfopt.rys_envs, 2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *cput0)
@@ -572,7 +570,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
                 continue
             llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
             scheme = _ip1_quartets_scheme(
-                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=omega < 0 and lr_factor != 0)
+                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
             err = kern(
                 vj_ptr, vk_ptr, ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao), ctypes.c_int(atom0),

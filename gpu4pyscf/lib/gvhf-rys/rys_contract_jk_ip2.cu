@@ -1244,7 +1244,7 @@ int RYS_per_atom_jk_ip2_type12(double *ejk, double j_factor, double k_factor,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 2) / 2 + 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     uint8_t stride_j = li + 2;
@@ -1335,7 +1335,7 @@ int RYS_per_atom_jk_ip2_type3(double *ejk, double j_factor, double k_factor,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 2) / 2 + 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     int stride_j = li + 2;

@@ -38,7 +38,7 @@
 struct RysOrderDesc {
     int nt;
     int ns;
-    int patch_base;     // base index in 416B patches (each patch = SR_RYS_PATCH_DOUBLES doubles)
+    int patch_base;     // base index in root-weight patches
     int asymp_base;     // base root-slice index in 1D asymptotic table
     double tcut;        // 35.0 + 5.0 * n
     double dtau;
@@ -282,14 +282,99 @@ __device__ static int rys_roots(const RysDesc &desc, int nroots, double theta, d
     return nroots;
 }
 
-// Mixed operators use sr_factor * FR + (lr_factor - sr_factor) * LR.
-// The contraction loop counts both rules in this case.
+// Same-sign mixtures outside the fitted interval and signed measures retain
+// the FR + LR decomposition. Keep in sync with _rys_two_rules in rys.py.
+__host__ __device__ static inline bool rys_two_rules(double omega, double lr, double sr)
+{
+    if (omega >= 0 || lr == 0) return false;
+    double ratio = lr / sr;
+    return ratio < 0.2 || ratio > 7.;
+}
+
+constexpr int MIX_RYS_PATCH_DOUBLES = 70;
+constexpr double MIX_RYS_CT = 36.;
+constexpr double MIX_RYS_CUT = 100.;
+
+// Degree <= 7 per coordinate, total degree <= 9. Reverse Horner order
+// within each precision group, 28 float2 pairs followed by 21 double2.
+__device__ static inline void mixed_rys_eval_pair(const double *patch, double t, double s,
+                                                 double &r, double &w)
+{
+    const float2 *pf = reinterpret_cast<const float2 *>(patch);
+    const double2 *pd = reinterpret_cast<const double2 *>(patch + 28);
+    int fi = 0, di = 0;
+    float fr = 0, fw = 0;
+    r = w = 0.;
+#pragma unroll
+    for (int i = 7; i >= 0; --i) {
+        float hr = 0, hw = 0;
+#pragma unroll
+        for (int j = i < 2 ? 7 : 9-i; j >= 0 && i+j >= 6; --j) {
+            float2 c = pf[fi++];
+            hr = fmaf(hr, (float)s, c.x);
+            hw = fmaf(hw, (float)s, c.y);
+        }
+        if (i >= 6) {
+            fr = fmaf(fr, (float)t, hr);
+            fw = fmaf(fw, (float)t, hw);
+        } else {
+            if (i == 5) {
+                r = fr;
+                w = fw;
+            }
+            double dr = hr, dw = hw;
+#pragma unroll
+            for (int j = 5-i; j >= 0; --j) {
+                double2 c = pd[di++];
+                dr = fma(dr, s, c.x);
+                dw = fma(dw, s, c.y);
+            }
+            r = fma(r, t, dr);
+            w = fma(w, t, dw);
+        }
+    }
+}
+
+__device__ static int mixed_rys_roots(const RysTableDesc &desc, int n, double x, double a,
+                                      double scale, double *rw, int block_size, int stride, int rt_id)
+{
+    if (rt_id >= n) return 0;
+    // For x > 100 substitute u = h*v and use the last edge of the 2D fit.
+    double h = 1.;
+    if (x > MIX_RYS_CUT) {
+        h = sqrt(MIX_RYS_CUT / x);
+        a = fmin(a / h, 1.);
+        x = MIX_RYS_CUT;
+    }
+    const RysOrderDesc &ord = desc.ord[n];
+    double t = x / (x + MIX_RYS_CT) * ord.inv_dtau;
+    double s = a < 1./6 ? sqrt(.375*a) :
+               a > 5./6 ? 1. - sqrt(.375*(1.-a)) : .75*a + .125;
+    s *= ord.ns;
+    int it = min((int)t, ord.nt-1);
+    int is = min((int)s, ord.ns-1);
+    for (int i = rt_id; i < n; i += stride) {
+        int patch = ord.patch_base + (i * ord.ns + is) * ord.nt + it;
+        double r, w;
+        mixed_rys_eval_pair(desc.table_2d + patch * MIX_RYS_PATCH_DOUBLES,
+                            2*(t-it)-1, 2*(s-is)-1, r, w);
+        rw[2*i*block_size] = r * h*h;
+        rw[(2*i+1)*block_size] = w * scale*h;
+    }
+    return n;
+}
+
 __device__ __forceinline__
 int rys_roots_for_k(const RysDesc &desc, int count, double theta, double rr, double *rw,
                     double omega, double lr_factor, double sr_factor,
                     int block_size, int stride, int rt_id)
 {
     if (omega < 0 && lr_factor != 0) {
+        if (!rys_two_rules(omega, lr_factor, sr_factor)) {
+            double a = -omega / sqrt(omega*omega + theta);
+            double scale = fabs(lr_factor) > fabs(sr_factor) ? lr_factor : sr_factor;
+            return mixed_rys_roots(*desc.sr, count, theta*rr, a, scale, rw, block_size, stride, rt_id);
+        }
         int n = count / 2;
         rys_roots(desc, n, theta, rr, 0., rw, block_size, rt_id, stride, sr_factor);
         rys_roots(desc, n, theta, rr, -omega, rw + count * block_size,

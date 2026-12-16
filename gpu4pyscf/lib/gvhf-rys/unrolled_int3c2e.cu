@@ -36,7 +36,7 @@ void int3c2e_000(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -123,7 +123,7 @@ void int3c2e_100(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -221,7 +221,7 @@ void int3c2e_110(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -335,7 +335,7 @@ void int3c2e_200(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -456,7 +456,7 @@ void int3c2e_210(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -622,7 +622,7 @@ void int3c2e_220(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 3;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     __syncthreads();
@@ -924,7 +924,7 @@ void int3c2e_001(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -1022,7 +1022,7 @@ void int3c2e_101(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -1137,7 +1137,7 @@ void int3c2e_111(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -1289,7 +1289,7 @@ void int3c2e_201(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -1437,7 +1437,7 @@ void int3c2e_211(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 3;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     __syncthreads();
@@ -1744,7 +1744,7 @@ void int3c2e_002(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -1849,7 +1849,7 @@ void int3c2e_102(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rw = shared_memory + st_id;
@@ -1981,7 +1981,7 @@ void int3c2e_112(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 3;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     __syncthreads();
@@ -2227,7 +2227,7 @@ void int3c2e_202(KERNEL_ARGS)
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
     int nroots = 3;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     __syncthreads();

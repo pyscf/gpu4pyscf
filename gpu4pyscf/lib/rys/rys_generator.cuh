@@ -277,23 +277,37 @@ __device__ static void sr_tql2_first_row_dd(int n, sr_dd *d, sr_dd *e, sr_dd *z2
     }
 }
 
-__device__ static void rys_stieltjes_node_dd(int n, sr_dd T, sr_dd low, double *rt_out, double *wt_out)
+template <bool MIXED = false>
+__device__ static void rys_stieltjes_node_dd(int n, sr_dd T, sr_dd low, double *rt_out, double *wt_out,
+                                               double ratio = 0.)
 {
-    sr_dd p_prev[RYS_GL_NODES];
-    sr_dd p_curr[RYS_GL_NODES];
-    sr_dd v_arr[RYS_GL_NODES];
-    sr_dd w_arr[RYS_GL_NODES];
+    constexpr int nodes = MIXED ? 2 * RYS_GL_NODES : RYS_GL_NODES;
+    sr_dd p_prev[nodes];
+    sr_dd p_curr[nodes];
+    sr_dd v_arr[nodes];
+    sr_dd w_arr[nodes];
     sr_dd one = {1.0, 0.0};
     sr_dd one_m_low = sr_dd_sub(one, low);
     sr_dd inv_1plow = sr_dd_div(one, sr_dd_add(one, low));
     sr_dd two_low = {2.0 * low.hi, 2.0 * low.lo};
 
-    for (int q = 0; q < RYS_GL_NODES; ++q) {
-        sr_dd u = {c_sr_u_init_hi[q], c_sr_u_init_lo[q]};
-        sr_dd w0 = {c_sr_w_init_hi[q], c_sr_w_init_lo[q]};
-        sr_dd v = sr_dd_mul(sr_dd_mul(u, sr_dd_add(two_low, sr_dd_mul(one_m_low, u))), inv_1plow);
-        v_arr[q] = v;
-        w_arr[q] = sr_dd_mul(w0, sr_dd_exp_neg(sr_dd_mul(T, v)));
+    for (int q = 0; q < nodes; ++q) {
+        int i = q % RYS_GL_NODES;
+        sr_dd u = {c_sr_u_init_hi[i], c_sr_u_init_lo[i]};
+        sr_dd w0 = {c_sr_w_init_hi[i], c_sr_w_init_lo[i]};
+        if (MIXED) {
+            // Integrate [0,low] and [low,1] as one positive discrete measure.
+            bool lr = q < RYS_GL_NODES;
+            sr_dd length = lr ? low : one_m_low;
+            u = sr_dd_mul(length, u);
+            if (!lr) u = sr_dd_add(low, u);
+            v_arr[q] = sr_dd_mul(u, u);
+            double factor = (lr ? ratio : 1.) / fmax(1., ratio);
+            w0 = sr_dd_mul(sr_dd_mul(w0, length), sr_dd_make(factor));
+        } else {
+            v_arr[q] = sr_dd_mul(sr_dd_mul(u, sr_dd_add(two_low, sr_dd_mul(one_m_low, u))), inv_1plow);
+        }
+        w_arr[q] = sr_dd_mul(w0, sr_dd_exp_neg(sr_dd_mul(T, v_arr[q])));
         p_prev[q] = {0.0, 0.0};
         p_curr[q] = one;
     }
@@ -306,7 +320,7 @@ __device__ static void rys_stieltjes_node_dd(int n, sr_dd T, sr_dd low, double *
     for (int k = 0; k < n; ++k) {
         sr_dd norm_curr = {0.0, 0.0};
         sr_dd v_dot = {0.0, 0.0};
-        for (int q = 0; q < RYS_GL_NODES; ++q) {
+        for (int q = 0; q < nodes; ++q) {
             sr_dd p2 = sr_dd_mul(p_curr[q], p_curr[q]);
             sr_dd wp2 = sr_dd_mul(w_arr[q], p2);
             norm_curr = sr_dd_add(norm_curr, wp2);
@@ -322,7 +336,7 @@ __device__ static void rys_stieltjes_node_dd(int n, sr_dd T, sr_dd low, double *
         }
         if (k + 1 < n) {
             sr_dd bk_use = (k > 0) ? bk : sr_dd_make(0.0);
-            for (int q = 0; q < RYS_GL_NODES; ++q) {
+            for (int q = 0; q < nodes; ++q) {
                 sr_dd p_next = sr_dd_sub(sr_dd_mul(sr_dd_sub(v_arr[q], ak), p_curr[q]),
                                          sr_dd_mul(bk_use, p_prev[q]));
                 p_prev[q] = p_curr[q];

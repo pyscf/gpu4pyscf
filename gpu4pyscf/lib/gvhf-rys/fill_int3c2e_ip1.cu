@@ -77,7 +77,7 @@ void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         lij = li + lj + 1;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0 && lr_factor != 0) {
+        if (rys_two_rules(omega, lr_factor, sr_factor)) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
@@ -307,7 +307,7 @@ void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         lij = li + lj;
         nroots = (lij + lk + 1) / 2 + 1;
-        if (omega < 0 && lr_factor != 0) {
+        if (rys_two_rules(omega, lr_factor, sr_factor)) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];

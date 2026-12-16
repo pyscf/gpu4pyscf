@@ -24,7 +24,7 @@ Ref:
 import ctypes
 import numpy as np
 import cupy as cp
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
 from gpu4pyscf.lib.cusolver import eigh_std
 from pyscf import lib
 from pyscf.gto import ATOM_OF
@@ -97,6 +97,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
     t0 = log.init_timer()
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+    two_rules = _rys_two_rules(omega, lr_factor, sr_factor)
 
     dm_factor_l = _factorize_dm(mol, dm)
     nao, nocc = dm_factor_l.shape
@@ -186,7 +187,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
             _auxvec = cp.asarray(auxvec)
 
         # ejk_int3c2e_ip2 contracts the derivatives and the pseudo DM/rho
-        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2(omega, mixed_rsh=lr_factor != 0)
+        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2(omega, mixed_rsh=two_rules)
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
@@ -214,9 +215,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
         num_aux_batches = len(aux_splits) - 1
 
         # (20|0)(0|0)(0|00) + (10|1)(0|0)(0|00)
-        int3c2e_envs = int3c2e_opt.int3c2e_envs
-        if omega < 0 and lr_factor == 0:
-            int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 2)
+        int3c2e_envs = _rsh_rys_envs(
+            int3c2e_opt.int3c2e_envs, lmax + laux // 2 + 2, omega, lr_factor, sr_factor)
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ejk = cp.zeros((natm, natm, 3, 3))
         buf = cp.empty((nao_pair*batch_size))
@@ -304,10 +304,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
         # (00|1)(0|0)(1|00)
         # ...
         eval_ipaux = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
+            int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=two_rules), batch_size,
             'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
         eval_ip1 = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
+            int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=two_rules), batch_size,
             'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
 
         if j_factor != 0:
@@ -851,6 +851,7 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
     t0 = log.init_timer()
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+    two_rules = _rys_two_rules(omega, lr_factor, sr_factor)
     ao_idx = mol.get_ao_idx()
     mo_coeff = mol.apply_C_dot(mo_coeff, axis=0)
     mo_coeff = mo_coeff[ao_idx]
@@ -946,10 +947,10 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
             auxmol, _aux_sorting, omega, lr_factor, sr_factor)
 
         eval_ip1 = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
+            int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=two_rules), batch_size,
             'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
         eval_ipaux = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
+            int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=two_rules), batch_size,
             'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
 
         vhf_atm = cp.zeros((natm,3,nocc,nao))
@@ -1227,7 +1228,7 @@ def _int2c2e_ip2_per_atom(mol, dm, omega=None, lr_factor=None, sr_factor=None):
     lj = np.arange(L_AUX_MAX+1)
     order = li + lj + 2
     nroots = order//2 + 1
-    if omega < 0 and lr_factor != 0:
+    if _rys_two_rules(omega, lr_factor, sr_factor):
         nroots *= 2
     g_size = (li+3)*(lj+1)
     unit = g_size*3 + nroots*2 + 4
@@ -1242,9 +1243,8 @@ def _int2c2e_ip2_per_atom(mol, dm, omega=None, lr_factor=None, sr_factor=None):
         opt.bas_ij_cache, nsp_per_block)
 
     nbatches_shl_pair = len(shl_pair_offsets) - 1
-    rys_envs = opt._rys_envs
-    if omega < 0 and lr_factor == 0:
-        rys_envs.rys = _get_rys_table(lmax + 2)
+    rys_envs = _rsh_rys_envs(
+        opt._rys_envs, lmax + 2, omega, lr_factor, sr_factor)
     natm = mol.natm
     ejk = cp.zeros((natm, natm, 3, 3))
     libvhf_rys.e_int2c2e_ip2.restype = ctypes.c_int

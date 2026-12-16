@@ -23,7 +23,7 @@ from pyscf.gto import ATOM_OF, PTR_COORD, Mole
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from pyscf.pbc.lib.kpts_helper import is_zero
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _as_kpts_array
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import contract, asarray, hermi_triu
@@ -214,7 +214,7 @@ class Int2c2eOpt:
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
         if sr_factor == 0:
             omega = abs(omega)
-        mixed_rsh = omega < 0 and lr_factor != 0
+        mixed_rsh = _rys_two_rules(omega, lr_factor, sr_factor)
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
             omega, gout_width=60, cache_cart_idx=True, mixed_rsh=mixed_rsh)
@@ -225,9 +225,8 @@ class Int2c2eOpt:
             self.bas_ij_cache, nsp_per_block*4)
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
-        rys_envs = self._rys_envs
-        if omega < 0 and lr_factor == 0:
-            rys_envs.rys = _get_rys_table(lmax + 1)
+        rys_envs = _rsh_rys_envs(
+            self._rys_envs, lmax + 1, omega, lr_factor, sr_factor)
         nao = cell.nao
         out = cp.empty((bvk_ncells, nao, nao))
         err = libpbc.fill_int2c2e(
@@ -267,7 +266,7 @@ class Int2c2eOpt:
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
-            omega, gout_width=20, deriv=(1,0), mixed_rsh=omega < 0 and lr_factor != 0)
+            omega, gout_width=20, deriv=(1,0), mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
         lmax = cell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
@@ -275,9 +274,8 @@ class Int2c2eOpt:
             self.bas_ij_cache, nsp_per_block*4)
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
-        rys_envs = self._rys_envs
-        if omega < 0 and lr_factor == 0:
-            rys_envs.rys = _get_rys_table(lmax + 1)
+        rys_envs = _rsh_rys_envs(
+            self._rys_envs, lmax + 1, omega, lr_factor, sr_factor)
         nao = cell.nao
         out = cp.empty((bvk_ncells*3, nao, nao))
         err = libpbc.fill_int2c2e_ip1(
@@ -331,7 +329,7 @@ class Int2c2eOpt:
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
-            omega, deriv=(1,0), mixed_rsh=omega < 0 and lr_factor != 0)
+            omega, deriv=(1,0), mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
         lmax = cell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
@@ -339,9 +337,8 @@ class Int2c2eOpt:
             self.bas_ij_cache, nsp_per_block)
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
-        rys_envs = self._rys_envs
-        if omega < 0 and lr_factor == 0:
-            rys_envs.rys = _get_rys_table(lmax + 1)
+        rys_envs = _rsh_rys_envs(
+            self._rys_envs, lmax + 1, omega, lr_factor, sr_factor)
         grad_sigma = cp.zeros([cell.natm+3, 3])
         err = libpbc.int2c2e_deriv(
             ctypes.cast(grad_sigma[:-3].data.ptr, ctypes.c_void_p),

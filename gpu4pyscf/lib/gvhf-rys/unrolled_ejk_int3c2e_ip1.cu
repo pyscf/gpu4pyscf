@@ -34,7 +34,7 @@ void int3c2e_ip1_000(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 1;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
@@ -242,7 +242,7 @@ void int3c2e_ip1_100(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
@@ -496,7 +496,7 @@ void int3c2e_ip1_110(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
@@ -885,7 +885,7 @@ void int3c2e_ip1_200(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
@@ -1205,7 +1205,7 @@ void int3c2e_ip1_001(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
@@ -1463,7 +1463,7 @@ void int3c2e_ip1_101(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
@@ -1851,7 +1851,7 @@ void int3c2e_ip1_002(KERNEL_ARGS)
     double *env = envs.env;
     int nksh = ksh1 - ksh0;
     int nroots = 2;
-    if (omega < 0 && lr_factor != 0) {
+    if (rys_two_rules(omega, lr_factor, sr_factor)) {
         nroots *= 2;
     }
     double *rjri = shared_memory + sp_id;
