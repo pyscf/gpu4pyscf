@@ -47,6 +47,31 @@ def tearDownModule():
 
 class KnownValues(unittest.TestCase):
 
+    def test_chemical_potential_in_wide_gap(self):
+        """Resolve the band-edge population balance even when sum(f) rounds to N."""
+        # The distant levels break the symmetry of the search interval but
+        # contribute negligibly compared to the two levels at +/- 1 Ha.
+        energies = np.array([1., -5., 2., -1.])
+        for f_occ in (smearing._fermi_smearing_occ, smearing._gaussian_smearing_occ):
+            mu, occ = smearing._smearing_optimize(f_occ, energies, 2, .01)
+            self.assertAlmostEqual(mu, 0., 13)
+            self.assertAlmostEqual(occ.sum(), 2., 13)
+
+        # At 100 sigma from either edge, the leading Fermi tails satisfy
+        # 2 exp((mu-1)/sigma) = exp((-1-mu)/sigma), hence mu = -sigma ln(2)/2.
+        # Simply returning the midpoint would miss this degeneracy shift.
+        energies = np.array([-1., 1., 1.])
+        mu, occ = smearing._smearing_optimize(smearing._fermi_smearing_occ, energies, 1, .01)
+        self.assertAlmostEqual(mu, -.005*np.log(2), 13)
+        np.testing.assert_array_equal(occ, cpu_addons._fermi_smearing_occ(mu, energies, .01))
+
+    def test_degenerate_fermi_level(self):
+        """One filled state leaves 50 electrons to share 100 equivalent levels."""
+        energies = np.r_[-1., np.zeros(100), 2.]
+        for f_occ in (smearing._fermi_smearing_occ, smearing._gaussian_smearing_occ):
+            _, occ = smearing._smearing_optimize(f_occ, energies, 51, 1e-5)
+            np.testing.assert_allclose(occ[1:-1], .5, atol=1e-14, rtol=0)
+
     def test_gradient(self):
         gpu_mf = hf.RHF(mol).smearing(sigma=0.1).run()
         gpu_gradient = gpu_mf.nuc_grad_method().kernel()
