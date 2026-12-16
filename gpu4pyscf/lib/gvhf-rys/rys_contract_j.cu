@@ -259,7 +259,7 @@ while (1) {
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
-                rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, omega, rw, nsq_per_block, gout_id, gout_stride);
                 double s0x, s1x, s2x;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -709,7 +709,7 @@ while (1) {
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
-                rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, omega, rw, nsq_per_block, gout_id, gout_stride);
                 double s0x, s1x, s2x;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -858,9 +858,6 @@ int RYS_build_j(double *vj, double *dm, int n_dm, int nao,
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
     double omega = env[PTR_RANGE_OMEGA];
-    if (omega < 0) { // SR ERIs
-        nroots *= 2;
-    }
     int lij = li + lj;
     int lkl = lk + ll;
     uint8_t stride_j = 1;

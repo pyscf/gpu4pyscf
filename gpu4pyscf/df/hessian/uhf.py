@@ -26,6 +26,7 @@ import numpy as np
 import cupy as cp
 from pyscf import lib
 from pyscf.gto import ATOM_OF
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
@@ -158,7 +159,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
 
     # (00|0)(2|0)(0|00)
     def proc():
-        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2(omega)
+        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2(omega, mixed_rsh=lr_factor != 0)
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
@@ -184,6 +185,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
 
         # (20|0)(0|0)(0|00) + (10|1)(0|0)(0|00)
         int3c2e_envs = int3c2e_opt.int3c2e_envs
+        if omega < 0 and lr_factor == 0:
+            int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 2)
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ejk = cp.zeros((natm, natm, 3, 3))
         aux0 = aux1 = 0
@@ -241,10 +244,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
     # (00|1)(0|0)(1|00)
     # ...
     eval_ipaux = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27), batch_size,
+        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
         'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
     eval_ip1 = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ip1(omega, 27), batch_size,
+        int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
         'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
 
     j3c_full = cp.zeros((nao, nao, blksize))
@@ -605,10 +608,10 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
 
     # (10|0)(0|0)(0|00)
     eval_ip1 = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ip1(omega, 27), batch_size,
+        int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
         'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
     eval_ipaux = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27), batch_size,
+        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=lr_factor != 0), batch_size,
         'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
 
     work = cp.empty(max(

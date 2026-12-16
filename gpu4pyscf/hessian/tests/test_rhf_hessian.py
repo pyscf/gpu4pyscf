@@ -103,10 +103,12 @@ class KnownValues(unittest.TestCase):
         mf.mo_coeff = np.eye(mol.nao)
         mf.mo_occ = np.ones(mol.nao) * 2
         mf.mo_energy = np.arange(mol.nao) * .1
-        ejk = rhf_gpu._partial_ejk_ip2(mol, mf.make_rdm1())
-        _, ej, ek = rhf_cpu._partial_hess_ejk(
-            rhf_cpu.Hessian(mf), mf.mo_energy, mf.mo_coeff, mf.mo_occ)
-        assert abs(ejk.get() - (ej - ek)).max() < 1e-8
+        for omega in (0., .3, -.3):
+            with mol.with_range_coulomb(omega):
+                ejk = rhf_gpu._partial_ejk_ip2(mol, mf.make_rdm1())
+                _, ej, ek = rhf_cpu._partial_hess_ejk(
+                    rhf_cpu.Hessian(mf), mf.mo_energy, mf.mo_coeff, mf.mo_occ)
+                assert abs(ejk.get() - (ej - ek)).max() < 1e-8
 
     def test_get_jk(self):
         mol = gto.M(

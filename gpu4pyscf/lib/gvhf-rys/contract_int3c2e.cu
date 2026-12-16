@@ -157,9 +157,6 @@ void contract_int3c2e_dm_kernel(double *out, double *dm, int n_dm, int naux,
         lk = bas[ksh*BAS_SLOTS+ANG_OF];
         int lij = li + lj;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0) {
-            nroots *= 2;
-        }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh*BAS_SLOTS+NPRIM_OF];
@@ -285,7 +282,7 @@ while (dm_id0 < n_dm) {
                 if (gout_id == 0) {
                     gx[gx_len] = env[ck+kp] / (aij*ak*sqrt(aij+ak));
                 }
-                rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
+                rys_roots(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
                              gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
@@ -405,9 +402,6 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0) {
-            nroots *= 2;
-        }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh0*BAS_SLOTS+NPRIM_OF];
@@ -539,7 +533,7 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
                         if (gout_id == 0) {
                             gx[gx_len] = ck[kp] / (aij*ak*sqrt(aij+ak));
                         }
-                        rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
+                        rys_roots(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
                                      gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj;

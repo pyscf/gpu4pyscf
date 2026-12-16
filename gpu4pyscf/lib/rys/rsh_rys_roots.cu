@@ -390,11 +390,10 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, RysTable
 
 extern "C" {
 
-int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
-                      double lr_factor, cudaStream_t stream)
+int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int last,
+                      cudaStream_t stream)
 {
-    if (first < 1 || first > last || last > SR_RYS_MAX_ORDER ||
-        sr_factor != 1.0 || lr_factor != 0.0) return 1;
+    if (first < 1 || first > last || last > SR_RYS_MAX_ORDER) return 1;
 
     // Fixed offsets keep previously published descriptors valid as orders are added.
     RysTableDesc desc = *out;
@@ -432,7 +431,7 @@ int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
     double *buf = const_cast<double *>(desc.table_2d);
     cudaError_t err;
     if (!buf) {
-        err = cudaMalloc((void **)&buf, total_doubles * sizeof(double));
+        err = cudaMalloc((void **)&buf, total_doubles * sizeof(double) + sizeof(RysTableDesc));
         if (err != cudaSuccess) {
             fprintf(stderr, "CUDA Error allocating SR Rys table: %s\n", cudaGetErrorString(err));
             return 1;
@@ -450,6 +449,11 @@ int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
     LAUNCH_KERNEL(init_sr_rys_1d_asymp_kernel, grid1d, blk1d, 0, stream,
                   buf + doubles_2d, desc, first, last);
     err = cudaGetLastError();
+    // Grid metadata and offsets are immutable while later orders are appended.
+    auto metadata = reinterpret_cast<RysTableDesc *>(buf + total_doubles);
+    if (err == cudaSuccess && !out->table_2d) {
+        err = cudaMemcpyAsync(metadata, &desc, sizeof(desc), cudaMemcpyHostToDevice, stream);
+    }
     // Publish the table only after both kernels finish, so other streams can use it.
     if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     if (err != cudaSuccess) {
@@ -458,11 +462,11 @@ int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
         return 1;
     }
     if (!out->table_2d) *out = desc;
+    *device = metadata;
     return 0;
 }
 
-__global__ static void test_eval_sr_rys_kernel(int n, int M, double omega,
-                                               RysTableDesc desc,
+__global__ static void test_eval_sr_rys_kernel(int n, int M, RysDesc desc,
                                                const double *T_in, const double *low_in,
                                                double *r_out, double *w_out, int *n_used_out)
 {
@@ -477,11 +481,11 @@ __global__ static void test_eval_sr_rys_kernel(int n, int M, double omega,
         n_used_out[idx] = 0;
         return;
     }
-    if (low == 0.0) omega = 0.0;
+    double omega = low == 0.0 ? 0.0 : 1.0;
     double theta = low == 0.0 ? 1.0 : (omega * omega) * oml2 / (low * low);
     double rr = (T / oml2) / theta;
     double rw_loc[2 * SR_RYS_MAX_ORDER];
-    int n_used = sr_rys_roots_coop<false>(n, theta, rr, -fabs(omega), desc, rw_loc, 1, 0, 1, 1.0);
+    int n_used = sr_rys_roots_coop<false>(n, theta, rr, omega, *desc.sr, rw_loc, 1, 0, 1, 1.0);
     n_used_out[idx] = n_used;
     for (int k = 0; k < n_used; ++k) {
         r_out[idx * (2 * n) + k] = rw_loc[2 * k];
@@ -489,7 +493,7 @@ __global__ static void test_eval_sr_rys_kernel(int n, int M, double omega,
     }
 }
 
-int eval_sr_rys_test(const RysTableDesc *desc, int n, int M, double omega,
+int eval_sr_rys_test(const RysDesc *desc, int n, int M,
                          const double *h_T, const double *h_low,
                          double *h_r, double *h_w, int *h_n_used)
 {
@@ -507,7 +511,7 @@ int eval_sr_rys_test(const RysTableDesc *desc, int n, int M, double omega,
     auto grid = make_grid((M + 127) / 128);
     auto blk = make_block(128);
     LAUNCH_KERNEL(test_eval_sr_rys_kernel, grid, blk, 0, 0,
-                  n, M, omega, *desc, d_T, d_low, d_r, d_w, d_nu);
+                  n, M, *desc, d_T, d_low, d_r, d_w, d_nu);
     cudaMemcpy(h_r, d_r, (size_t)M * 2 * n * sizeof(double), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_w, d_w, (size_t)M * 2 * n * sizeof(double), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_n_used, d_nu, M * sizeof(int), cudaMemcpyDeviceToHost);

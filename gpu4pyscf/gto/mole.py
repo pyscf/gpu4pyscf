@@ -24,7 +24,7 @@ from pyscf.gto import (ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD, PTR_COEFF,
                        PTR_EXP)
 from gpu4pyscf.lib.utils import load_library, indices_within_groups
 from gpu4pyscf.lib import multi_gpu
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import RysDesc, _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import block_diag, asarray, ndarray
 
@@ -1184,7 +1184,7 @@ class RysIntEnvVars(ctypes.Structure):
         ('bas', ctypes.c_void_p),
         ('env', ctypes.c_void_p),
         ('ao_loc', ctypes.c_void_p),
-        ('rys', ctypes.c_void_p),
+        ('rys', RysDesc),
     ]
 
     @classmethod
@@ -1194,7 +1194,7 @@ class RysIntEnvVars(ctypes.Structure):
         env = cp.asarray(env)
         ao_loc = cp.asarray(ao_loc)
         obj = RysIntEnvVars(natm, nbas, atm.data.ptr, bas.data.ptr,
-                            env.data.ptr, ao_loc.data.ptr, _get_rys_table().regular)
+                            env.data.ptr, ao_loc.data.ptr, _get_rys_table())
         # Keep a reference to these arrays, prevent releasing them upon returning
         obj._env_ref_holder = (atm, bas, env, ao_loc)
         return obj
@@ -1215,7 +1215,7 @@ class PBCIntEnvVars(ctypes.Structure):
         ('bas', ctypes.c_void_p),
         ('env', ctypes.c_void_p),
         ('ao_loc', ctypes.c_void_p),
-        ('rys', ctypes.c_void_p),
+        ('rys', RysDesc),
         ('bvk_ncells', ctypes.c_int),
         ('nimgs', ctypes.c_int),
         ('img_coords', ctypes.c_void_p),
@@ -1229,7 +1229,7 @@ class PBCIntEnvVars(ctypes.Structure):
         ao_loc = cp.asarray(ao_loc)
         Ls = cp.asarray(Ls)
         obj = PBCIntEnvVars(natm, nbas, atm.data.ptr, bas.data.ptr, env.data.ptr,
-                            ao_loc.data.ptr, _get_rys_table().regular, ncells, nimgs, Ls.data.ptr)
+                            ao_loc.data.ptr, _get_rys_table(), ncells, nimgs, Ls.data.ptr)
         # Keep a reference to these arrays, prevent releasing them upon returning
         obj._env_ref_holder = (atm, bas, env, ao_loc, Ls)
         return obj

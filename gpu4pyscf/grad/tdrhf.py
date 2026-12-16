@@ -19,6 +19,7 @@ from functools import reduce
 import numpy as np
 import cupy as cp
 from pyscf import lib, gto
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.df import int3c2e
@@ -383,7 +384,9 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)]) for t in tasks}
+    mixed_rsh = omega < 0 and lr_factor != 0
+    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)], mixed_rsh=mixed_rsh)
+               for t in tasks}
 
     nf = (uniq_l + 1) * (uniq_l + 2) // 2
     nf = nf[:,None] * nf
@@ -423,6 +426,8 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
+        if omega < 0 and lr_factor == 0:
+            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 1)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+n_dm, dtype=np.int32)

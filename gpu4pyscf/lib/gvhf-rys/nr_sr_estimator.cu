@@ -139,9 +139,6 @@ void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         int lij = li + lj;
         nroots = lij + 1;
-        if (omega < 0) {
-            nroots *= 2;
-        }
         gout_stride = gout_stride_lookup[li*LMAX1+lj];
         nsp_per_block = THREADS / gout_stride;
         int stride_j = li + 1;

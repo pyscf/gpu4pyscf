@@ -191,7 +191,7 @@ void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
     int kprim = iprim;
     int lprim = jprim;
     int lij = li + lj;
-    int nroots = (lij + 1) * 2;
+    int nroots = lij + 1;
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int nfij = nfi * nfj;
@@ -297,9 +297,7 @@ void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij / (aij + akl) * akl;
-                double lr_factor = 0.;
-                double sr_factor = 1.;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw_cache, omega, lr_factor, sr_factor,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw_cache, omega, 0., 1.,
                                 nsp_per_block, gout_stride, gout_id);
                 for (int n = 0; n < nroots*2; ++n) {
                     __syncthreads();

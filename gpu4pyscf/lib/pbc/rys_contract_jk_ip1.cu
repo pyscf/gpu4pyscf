@@ -353,7 +353,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_rs(envs.rys, nroots, theta, rr, jk.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, jk.omega, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
                     if (task_id >= ntasks) {
@@ -566,8 +566,6 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    // SR ERIs
-    nroots *= 2;
     int stride_j = li + 2;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 2);

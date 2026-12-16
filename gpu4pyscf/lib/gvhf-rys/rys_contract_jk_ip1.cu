@@ -1707,7 +1707,7 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
+    if (omega < 0 && lr_factor != 0) {
         nroots *= 2;
     }
     uint8_t stride_j = li + 2;
@@ -1794,7 +1794,7 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
+    if (omega < 0 && lr_factor != 0) {
         nroots *= 2;
     }
     int stride_j = li + 2;
@@ -1891,7 +1891,7 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
+    if (omega < 0 && lr_factor != 0) {
         nroots *= 2;
     }
     int stride_j = li + 2;
@@ -1991,7 +1991,7 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
     int nf = nfi * nfj * nfk * nfl;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
+    if (omega < 0 && lr_factor != 0) {
         nroots *= 2;
     }
     int stride_j = li + 2;

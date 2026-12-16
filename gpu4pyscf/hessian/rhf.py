@@ -25,6 +25,7 @@ import numpy as np
 from pyscf.hessian import rhf as rhf_hess_cpu
 from pyscf import lib, gto
 from pyscf.gto import ATOM_OF
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.gto.ecp import get_ecp_ip, get_ecp_ipip
 from gpu4pyscf.scf import cphf, j_engine
 from gpu4pyscf.lib.cupy_helper import (
@@ -312,6 +313,8 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
+        if omega < 0 and lr_factor == 0:
+            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 2)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         dd_pool = cp.empty((workers, DD_CACHE_MAX), dtype=np.float64)
@@ -327,8 +330,10 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
             npairs_kl = pair_kl_mapping.size
             if npairs_ij == 0 or npairs_kl == 0:
                 continue
-            scheme1 = _ip2_quartets_scheme(mol, uniq_l_ctr[[i, j, k, l]])
-            scheme3 = _ip2_type3_quartets_scheme(mol, uniq_l_ctr[[i, j, k, l]])
+            scheme1 = _ip2_quartets_scheme(
+                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=omega < 0 and lr_factor != 0)
+            scheme3 = _ip2_type3_quartets_scheme(
+                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=omega < 0 and lr_factor != 0)
             blksize = QUEUE_DEPTH - 512
             for b0, b1 in lib.prange(0, npairs_kl, blksize):
                 err1 = kern1(
@@ -407,7 +412,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
     log.timer_debug1('ejk_ip2', *cput0)
     return ejk
 
-def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
+def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -416,14 +421,14 @@ def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ij_prims = nps[0] * nps[1]
     nroots = (order + 2) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mol.omega < 0: # SR
+    if mixed_rsh:
         unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
     return n, gout_stride
 
-def _ip2_type3_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
+def _ip2_type3_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -432,7 +437,7 @@ def _ip2_type3_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ij_prims = nps[0] * nps[1]
     nroots = (order + 2) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mol.omega < 0: # SR
+    if mixed_rsh:
         unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
@@ -551,6 +556,8 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
                          for k, v in bas_ij_cache.items()}
 
         rys_envs = vhfopt.rys_envs
+        if omega < 0 and lr_factor == 0:
+            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 1)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *cput0)
@@ -564,7 +571,8 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
             if npairs_ij == 0 or npairs_kl == 0:
                 continue
             llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
-            scheme = _ip1_quartets_scheme(mol, uniq_l_ctr[[i, j, k, l]])
+            scheme = _ip1_quartets_scheme(
+                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=omega < 0 and lr_factor != 0)
             err = kern(
                 vj_ptr, vk_ptr, ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao), ctypes.c_int(atom0),
@@ -617,7 +625,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     log.timer('vj and vk gradients', *cput0)
     return vj, vk
 
-def _ip1_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
+def _ip1_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -632,6 +640,8 @@ def _ip1_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     nroots = (order + 1) // 2 + 1
 
     unit = nroots*2 + g_size*3 + 6
+    if mixed_rsh:
+        unit += nroots * 2
     counts = (shm_size - ij_prims * 8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n

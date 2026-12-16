@@ -62,8 +62,8 @@ void int2c2e_deriv_kernel(double *de, double *sigma, double *dm, PBCIntEnvVars e
         li = bas[ish0*BAS_SLOTS+ANG_OF];
         lj = bas[jsh0*BAS_SLOTS+ANG_OF];
         nroots = (li + lj + 1) / 2 + 1;
-        if (omega < 0) {
-            nroots *= 2; // omega < 0
+        if (omega < 0 && lr_factor != 0) {
+            nroots *= 2;
         }
         nao = envs.ao_loc[envs.nbas];
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];

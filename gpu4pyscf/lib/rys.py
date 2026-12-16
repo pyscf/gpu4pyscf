@@ -23,36 +23,33 @@ _rys_tables = {}
 _rys_lock = Lock()
 
 
-def _get_rys_table(nroots=0, sr_factor=1., lr_factor=0.):
-    """Return the GPU's Rys descriptor, optionally adding SR orders 1..nroots.
+class RysDesc(ctypes.Structure):
+    """Device pointers owned by librys and shared by all operators."""
+    _fields_ = [('regular', ctypes.c_void_p),
+                ('sr', ctypes.c_void_p)]
 
-    The regular table covers orders 1..10. Its device pointer is passed
-    directly to the integral environments, including the legacy GINT cache.
-    """
-    if sr_factor != 1. or lr_factor != 0.:
-        raise NotImplementedError('Only pure SR tables are supported')
-    if not 0 <= nroots <= 8:
-        raise ValueError('SR Rys tables support 1 to 8 roots')
+
+def _get_rys_table(nroots=0):
+    """Return the current GPU's tables, extending SR through nroots if requested."""
+    if not 0 <= nroots <= 10:
+        raise ValueError('SR Rys tables support 1 to 10 roots')
     device = cp.cuda.runtime.getDevice()
     with _rys_lock:
-        desc, ready, sr, lr = _rys_tables.get(device, (None, 0, None, None))
-        if desc is None:
-            desc = ctypes.c_void_p()
-            desc.regular = ctypes.c_void_p()
-            err = librys.init_rys_table(
-                ctypes.byref(desc), ctypes.byref(desc.regular),
-                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+        stream = ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
+        if device not in _rys_tables:
+            tables = ctypes.c_void_p()
+            regular = ctypes.c_void_p()
+            err = librys.init_rys_table(ctypes.byref(tables), ctypes.byref(regular), stream)
             if err:
                 raise RuntimeError('Failed to initialize regular Rys table')
-            _rys_tables[device] = desc, 0, sr_factor, lr_factor
-        elif (sr, lr) != (sr_factor, lr_factor):
-            ready = 0
+            _rys_tables[device] = tables, RysDesc(regular, None), 0
+        tables, desc, ready = _rys_tables[device]
         if nroots > ready:
+            sr = ctypes.c_void_p()
             err = librys.init_sr_rys_table(
-                desc, ctypes.c_int(ready + 1), ctypes.c_int(nroots),
-                ctypes.c_double(sr_factor), ctypes.c_double(lr_factor),
-                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                tables, ctypes.byref(sr), ctypes.c_int(ready + 1), ctypes.c_int(nroots), stream)
             if err:
-                raise RuntimeError('Failed to initialize Rys table')
-            _rys_tables[device] = desc, nroots, sr_factor, lr_factor
+                raise RuntimeError('Failed to initialize short-range Rys table')
+            desc.sr = sr
+            _rys_tables[device] = tables, desc, nroots
         return desc

@@ -49,7 +49,7 @@ $$\tau = \frac{T}{T + c_T} \in \left[0, \frac{T_{\text{cut}}(n)}{T_{\text{cut}}(
   - In $v(u) = \frac{u(2\,\text{low} + (1-\text{low})u)}{1+\text{low}}$, the transition from quadratic $v(u) \approx u^2$ ($\text{low} \to 0$, full-range Rys) to linear $v(u) \approx u$ ($\text{low} > 0$) induces a **square-root boundary layer** in $\tilde{r}_j, \tilde{w}_j$ near $\text{low} = 0$.
   - A uniform grid in $\text{low}$ fails near small $\text{low}$ (tight core primitives) unless hundreds of bins are spent near $0$.
   - A $\log(\text{low})$ grid over-allocates bins to tiny core $\text{low}$ and under-resolves the valence region $\text{low} \in [0.1, 0.9]$.
-  - $\sigma = \sqrt{\text{low}}$ matches the boundary-layer scaling ($\Delta\text{low} \approx 2\sigma\,\Delta\sigma$). The maximum spacing is $0.025$ for orders 1–4 and $0.022$ for orders 5–8 to resolve the last patches below $T_{\text{cut}}$.
+  - $\sigma = \sqrt{\text{low}}$ matches the boundary-layer scaling ($\Delta\text{low} \approx 2\sigma\,\Delta\sigma$). The maximum spacing is $0.025$ for orders 1–4 and $0.022$ for orders 5–10 to resolve the last patches below $T_{\text{cut}}$.
 
 ---
 
@@ -66,15 +66,15 @@ At each interpolation node, the Stieltjes recurrence constructs a symmetric trid
 
 | Table | Interpolation nodes | Polynomial degree | Terms / root | Grid spacing | Pre-exp moment error |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **2D regular** | $8 \times 8$ Chebyshev (`T_8` zeros) | Total degree $a + b \le 7$ (`D = 7`) | 36 `(r, w)` pairs | $\Delta\tau \le 0.0110$ ($n_t = 59\dots 71$), $\Delta\sigma \le 0.025$ ($n_s \ge 2$) | $\sim 5\text{–}8 \times 10^{-16}$ |
+| **2D regular** | $8 \times 8$ Chebyshev (`T_8` zeros) | Total degree $a + b \le 7$ (`D = 7`) | 36 `(r, w)` pairs | $\Delta\tau \le 0.0110$ ($n_t = 59\dots 73$), $\Delta\sigma \le 0.025$ ($n_s \ge 2$) | $\sim 5\text{–}8 \times 10^{-16}$ |
 | **1D asymptotic** | 10 Chebyshev (`T_10` zeros) | Degree $\le 9$ | 10 `(Z, W)` pairs | `SR_RYS_NA = 58` bins on $a \in [0, 7.25]$, $\Delta a = 0.125$ | $\le 8 \times 10^{-16}$ |
 
 Total degree $D = 7$ is the sweet spot for $\le 10^{-15}$ accuracy: lower degrees ($D \le 6$) require substantially finer grids (increasing table footprint and cache pressure) to stay below $10^{-15}$, whereas higher degrees increase per-patch storage and evaluation cost. (See inline comments in `rsh_rys_roots.{cu,cuh}` for monomial reverse-Horner projection and mixed-precision patch packing.)
 
 ## 5. Table size and construction
 
-The regular grid has $n_t=\lceil T_{\text{cut}}/(T_{\text{cut}}+22)/0.011\rceil$ bins in $\tau$ and $n_s=40$ bins in $\sigma$ for orders 1–4 or $46$ for orders 5–8. Each of the $n_t n_s$ GPU tasks per order evaluates 64 Chebyshev nodes and generates coefficients for all $n$ roots.
+The regular grid has $n_t=\lceil T_{\text{cut}}/(T_{\text{cut}}+22)/0.011\rceil$ bins in $\tau$ and $n_s=40$ bins in $\sigma$ for orders 1–4 or $46$ for orders 5–10. Each of the $n_t n_s$ GPU tasks per order evaluates 64 Chebyshev nodes and generates coefficients for all $n$ roots.
 
-The regular table uses 416 bytes per root per patch. The asymptotic table uses 58 bins of 128 bytes per root. The combined allocation per GPU is
+The regular table uses 416 bytes per root per patch. The asymptotic table uses 58 bins of 128 bytes per root. The first SR call reserves space for all ten orders. Only the requested orders are generated. Before alignment and metadata, the two tables require
 
-$$\sum_{n=1}^{8} n\left(416\,n_s(n)\,n_t(n) + 128\times58\right) = 45{,}297{,}664\ \text{bytes} \approx 43.2\ \text{MiB}.$$
+$$\sum_{n=1}^{10} n\left(416\,n_s(n)\,n_t(n) + 128\times58\right) = 71{,}808{,}064\ \text{bytes} \approx 68.5\ \text{MiB}.$$

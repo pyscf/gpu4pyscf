@@ -81,7 +81,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj + 1;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0) {
+        if (omega < 0 && lr_factor != 0) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
@@ -448,7 +448,7 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj + 1;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0) {
+        if (omega < 0 && lr_factor != 0) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];

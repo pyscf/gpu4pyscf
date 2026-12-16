@@ -19,6 +19,7 @@ import cupy as cp
 from cupyx.scipy.linalg import solve_triangular
 from pyscf import lib
 from gpu4pyscf import BACKEND
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
@@ -132,7 +133,7 @@ def _jk_energy_per_atom(int3c2e_opt, dms, j_factor=None, k_factor=None, hermi=0,
 
     # contract the derivatives and the pseudo DM/rho
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=omega<0, gout_width=54, deriv=(1,0,0))
+        short_range=omega < 0 and lr_factor != 0, gout_width=54, deriv=(1,0,0))
     gout_stride = cp.asarray(gout_stride, dtype=np.int32)
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
@@ -156,6 +157,8 @@ def _jk_energy_per_atom(int3c2e_opt, dms, j_factor=None, k_factor=None, hermi=0,
         dms = contract('npi,nqi->npq', dm_factor_l, dm_factor_r)
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    if omega < 0 and lr_factor == 0:
+        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     aux0 = aux1 = 0
     buf = cp.empty((nao_pair*batch_size))
@@ -271,7 +274,7 @@ def _j_energy_per_atom(int3c2e_opt, dms, j_factor, hermi=0, verbose=None):
     omega, lr_factor, sr_factor = 0., 1., 1.
 
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=omega<0, gout_width=54, deriv=(1,0,0))
+        short_range=omega < 0 and lr_factor != 0, gout_width=54, deriv=(1,0,0))
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -284,6 +287,8 @@ def _j_energy_per_atom(int3c2e_opt, dms, j_factor, hermi=0, verbose=None):
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    if omega < 0 and lr_factor == 0:
+        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     ej = cp.zeros((mol.natm, 3))
     ej_aux = cp.zeros_like(ej)
@@ -589,7 +594,7 @@ def _jk_energies_by_dm_factors(int3c2e_opt, dm_factors, j_factor, k_factor,
 
     # contract the derivatives and the pseudo DM/rho
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=omega<0, gout_width=54, deriv=(1,0,0))
+        short_range=omega < 0 and lr_factor != 0, gout_width=54, deriv=(1,0,0))
     gout_stride = cp.asarray(gout_stride, dtype=np.int32)
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
@@ -610,6 +615,8 @@ def _jk_energies_by_dm_factors(int3c2e_opt, dm_factors, j_factor, k_factor,
     aux_offsets = aux_loc[ksh_offsets_cpu]
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    if omega < 0 and lr_factor == 0:
+        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
     aux0 = aux1 = 0
     buf1 = cp.empty((blksize, nao, nao))
     buf2 = cp.empty((blksize, nao, nao))
@@ -740,7 +747,7 @@ def _j_energies_per_atom(int3c2e_opt, dm_pairs, j_factor,
     omega, lr_factor, sr_factor = 0., 1., 1.
 
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=omega<0, gout_width=54, deriv=(1,0,0))
+        short_range=omega < 0 and lr_factor != 0, gout_width=54, deriv=(1,0,0))
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -753,6 +760,8 @@ def _j_energies_per_atom(int3c2e_opt, dm_pairs, j_factor,
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    if omega < 0 and lr_factor == 0:
+        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
     if sum_results:
         kern = libvhf_rys.sum_ejk_int3c2e_ip1
         ej = cp.zeros((mol.natm, 3))

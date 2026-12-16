@@ -92,7 +92,7 @@ while (1) {
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj;
         nroots = (lij + lk) / 2 + 1;
-        if (omega < 0) {
+        if (omega < 0 && lr_factor != 0) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];

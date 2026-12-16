@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <math.h>
 #include "gpu_compat.h"
+#include "rys/rys_desc.h"
 
 #define RYS_MAX_ROOTS 10
 #define RYS_INTERVALS 48
@@ -80,4 +81,20 @@ void rys_root_pair(const double *table, int n, int i, double x, double &r, doubl
     double u = 2 * (t - it) - 1;
     int patch = base * RYS_INTERVALS + it * n + i;
     rys_eval_poly9(table + patch * RYS_PATCH_DOUBLES, u, r, w);
+}
+
+// The LR substitution u = a*v scales both the argument and the squared root.
+__device__ __forceinline__
+void rys_regular_pair(const double *table, int n, int i, double theta, double x,
+                      double omega, double &r, double &w)
+{
+    if (omega > 0) {
+        double omega2 = omega * omega;
+        double a2 = omega2 / (omega2 + theta);
+        rys_root_pair(table, n, i, a2 * x, r, w);
+        r *= a2;
+        w *= sqrt(a2);
+    } else {
+        rys_root_pair(table, n, i, x, r, w);
+    }
 }

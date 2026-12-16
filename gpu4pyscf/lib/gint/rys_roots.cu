@@ -16,32 +16,28 @@
 
 #include "rys/rys_roots.cuh"
 
-template <int NROOTS> __device__
-static void GINTrys_root(double x, double *rw)
+// GINT accepts full- and long-range operators. Its basis cache can be
+// reused with different omega values, so bind omega only for this evaluation.
+__device__ __forceinline__
+static void GINTrys_pair(int n, int i, double theta, double x, double omega,
+                         double &u, double &w)
 {
-    for (int i = 0; i < NROOTS; ++i) {
-        double r, w;
-        rys_root_pair(c_bpcache.rys, NROOTS, i, x, r, w);
-        rw[i] = r / (1 - r);
-        rw[i+NROOTS] = w;
-    }
+    double r;
+    rys_regular_pair(c_bpcache.rys, n, i, theta, x, omega, r, w);
+    u = r / (1 - r);
 }
 
 template <int NROOTS> __device__
-inline void GINTscale_u(double *u, double theta)
+static void GINTrys_root(double theta, double x, double omega, double *rw)
 {
-# pragma unroll
-    for(int i = 0; i < NROOTS; i++){
-        u[i] /= u[i] + 1 - u[i] * theta;
+    for (int i = 0; i < NROOTS; ++i) {
+        GINTrys_pair(NROOTS, i, theta, x, omega, rw[i], rw[i+NROOTS]);
     }
 }
 
 __device__
-static void GINTrys_root(int nroots, double x, double *rw)
+static void GINTrys_root(int nroots, double theta, double x, double omega, double *rw)
 {
     setup_context();
-    double r, w;
-    rys_root_pair(c_bpcache.rys, nroots, threadIdx_x % nroots, x, r, w);
-    rw[0] = r / (1 - r);
-    rw[1] = w;
+    GINTrys_pair(nroots, threadIdx_x % nroots, theta, x, omega, rw[0], rw[1]);
 }

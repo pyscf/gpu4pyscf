@@ -255,7 +255,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_rs(envs.rys, nroots, theta, rr, kmat.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, kmat.omega, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
                     int lkl = lk + ll;
@@ -359,8 +359,6 @@ void threads_scheme_for_k(int *scheme, BoundsInfo &bounds,
     cart_idx_size = (ntiles_i+ntiles_j+ntiles_k+ntiles_l)*9
     g_size = (li+1)*(lj+1)*(lk+1)*(ll+1)
     nroots = order // 2 + 1
-    if omega < 0: # SR
-        nroots *= 2
     vk_cache_size = max(nfi, nfj) * max(nfk, nfl)
     dm_cache_size = max(ldi, ldj) * max(ldk, ldl)
     root_g_cache_size = nroots*2 + g_size*3 + 6
@@ -442,7 +440,6 @@ int PBC_build_k(double *vk, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    nroots *= 2; // SR ERIs
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 1);

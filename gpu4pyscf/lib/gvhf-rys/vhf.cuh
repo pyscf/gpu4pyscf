@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "rys/rys_desc.h"
 
 // CUDA and SYCL headers plus the backend-agnostic kernel macros (setup_context,
 // DECLARE_SHARED, DYNAMIC_SHARED_PTR, LAUNCH_KERNEL_*), for every C++ TU that
@@ -52,7 +53,7 @@ typedef struct {
     int *bas;
     double *env;
     int *ao_loc;
-    const double *rys;
+    RysDesc rys;
 } RysIntEnvVars;
 
 typedef struct {
@@ -62,7 +63,7 @@ typedef struct {
     int *bas;
     double *env;
     int *ao_loc; // in bvk-cell
-    const double *rys;
+    RysDesc rys;
     int bvk_ncells; // number of images in the BvK cell
     int nimgs; // number of images in lattice sum
     double *img_coords; // vectors in lattice sum

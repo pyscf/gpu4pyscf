@@ -62,7 +62,7 @@ void e_int2c2e_ip2_kernel(double *out, double *dm, PBCIntEnvVars envs,
         lj = bas[jsh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj + 2;
         nroots = lij/ 2 + 1;
-        if (omega < 0) {
+        if (omega < 0 && lr_factor != 0) {
             nroots *= 2;
         }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];

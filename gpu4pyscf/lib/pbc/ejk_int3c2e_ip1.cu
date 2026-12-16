@@ -104,7 +104,7 @@ while (1) {
         lj = bas[jsh*BAS_SLOTS+ANG_OF];
         lk = bas[ksh*BAS_SLOTS+ANG_OF];
         int lij = li + lj + 1;
-        nroots = ((lij + lk) / 2 + 1) * 2;
+        nroots = (lij + lk) / 2 + 1;
         iprim = bas[ish*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh*BAS_SLOTS+NPRIM_OF];
@@ -296,7 +296,7 @@ while (1) {
                         double ypq = Rpq[1*nst_per_block];
                         double zpq = Rpq[2*nst_per_block];
                         double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                        rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nst_per_block, gout_id, gout_stride);
+                        rys_roots(envs.rys, nroots, theta, rr, omega, rw, nst_per_block, gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj + 1;
                             int stride_j = li + 2;

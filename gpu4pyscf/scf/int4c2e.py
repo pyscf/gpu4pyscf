@@ -21,6 +21,7 @@ import numpy as np
 import cupy as cp
 import math
 from pyscf import gto, lib
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.__config__ import shm_size
 from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.lib import logger
@@ -109,6 +110,8 @@ def _ao2mo_general(vhfopt, mo_coeffs, omega=None):
     assert all(uniq_l <= LMAX)
 
     rys_envs = vhfopt.rys_envs
+    if omega < 0 and lr_factor == 0:
+        rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 1)
     kern = libvhf_rys.RYS_fill_int4c2e
 
     kl0 = kl1 = 0

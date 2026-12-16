@@ -20,6 +20,7 @@ import cupy as cp
 import cupy
 from pyscf import lib, gto
 from pyscf.grad import rhf as rhf_grad_cpu
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.grad.dispersion import get_dispersion
 from gpu4pyscf.gto.ecp import get_ecp_ip
 from gpu4pyscf.lib import utils
@@ -96,7 +97,9 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)]) for t in tasks}
+    mixed_rsh = omega < 0 and lr_factor != 0
+    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)], mixed_rsh=mixed_rsh)
+               for t in tasks}
     tasks = iter(tasks)
 
     def proc():
@@ -117,6 +120,8 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
+        if omega < 0 and lr_factor == 0:
+            rys_envs.rys = _get_rys_table(2 * uniq_l.max() + 1)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
@@ -179,7 +184,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     log.timer_debug1('grad jk energy', *cput0)
     return ejk.get()
 
-def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
+def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -188,7 +193,7 @@ def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ij_prims = nps[0] * nps[1]
     nroots = (order + 1) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mol.omega < 0: # SR
+    if mixed_rsh:
         unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))

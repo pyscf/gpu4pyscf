@@ -377,7 +377,7 @@ int RYS_build_jk(double *vj, double *vk, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    if (omega < 0) { // SR ERIs
+    if (omega < 0 && lr_factor != 0) {
         nroots *= 2;
     }
     int stride_j = li + 1;

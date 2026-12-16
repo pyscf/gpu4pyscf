@@ -257,8 +257,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, kmat.omega,
-                                kmat.lr_factor, kmat.sr_factor);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, kmat.omega, kmat.lr_factor, kmat.sr_factor);
                 int lij = li + lj;
                 int lkl = lk + ll;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -532,7 +531,7 @@ void threads_scheme_for_k(int *scheme, BoundsInfo &bounds,
     cart_idx_size = (ntiles_i+ntiles_j+ntiles_k+ntiles_l)*9
     g_size = (li+1)*(lj+1)*(lk+1)*(ll+1)
     nroots = order // 2 + 1
-    if omega < 0: # SR
+    if mixed_rsh:
         nroots *= 2
     root_g_cache_size = nroots*2 + g_size*3 + 6
     unit = root_g_cache_size;
@@ -606,7 +605,7 @@ int RYS_build_k(double *vk, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    if (omega < 0) { // SR ERIs
+    if (omega < 0 && lr_factor != 0) {
         nroots *= 2;
     }
     int stride_j = li + 1;

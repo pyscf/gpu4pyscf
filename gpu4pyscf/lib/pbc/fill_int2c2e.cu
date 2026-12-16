@@ -30,7 +30,7 @@
 #define L_AUX1          (L_AUX+1)
 
 __global__ static
-void pbc_int2c2e_kernel(double *out, RysTableDesc sr_desc, PBCIntEnvVars envs,
+void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
                         double omega, double lr_factor, double sr_factor,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
                         int *gout_stride_lookup)
@@ -143,19 +143,12 @@ void pbc_int2c2e_kernel(double *out, RysTableDesc sr_desc, PBCIntEnvVars envs,
                     gx[0] = cicj / (ai*aj*sqrt(aij));
                 }
                 double rr = Rpq[3*nsp_per_block];
-                if (sr_desc.table_2d != nullptr) {
-                    int r_used = 0;
-                    if (active) {
-                        r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
-                                                   rw, nsp_per_block, gout_id, gout_stride, sr_factor);
-                    }
-                    if (!__syncthreads_or(r_used > 0)) {
-                        continue;
-                    }
-                } else {
-                    rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
-                                    nsp_per_block, gout_stride, gout_id);
+                int r_used = 0;
+                if (active) {
+                    r_used = rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega,
+                                             lr_factor, sr_factor, nsp_per_block, gout_stride, gout_id);
                 }
+                if (!__syncthreads_or(r_used > 0)) continue;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (gout_id == 0) {
@@ -201,7 +194,7 @@ void pbc_int2c2e_kernel(double *out, RysTableDesc sr_desc, PBCIntEnvVars envs,
 }
 
 extern "C" {
-int fill_int2c2e(double *out, const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
+int fill_int2c2e(double *out, PBCIntEnvVars *envs,
                  double omega, double lr_factor, double sr_factor, int shm_size,
                  int nbatches_shl_pair, int *shl_pair_offsets,
                  uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
@@ -213,7 +206,7 @@ int fill_int2c2e(double *out, const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int2c2e_kernel, blocks, threads, shm_size, stream,
-            out, sr_desc ? *sr_desc : RysTableDesc{}, *envs, omega, lr_factor, sr_factor,
+            out, *envs, omega, lr_factor, sr_factor,
             shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

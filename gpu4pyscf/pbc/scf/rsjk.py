@@ -25,6 +25,7 @@ from pyscf.scf import _vhf
 from pyscf.pbc.tools import pbc as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from pyscf.pbc.lib.kpts_helper import is_zero, member
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.__config__ import num_devices
 from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.lib import logger
@@ -349,6 +350,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_build_k
             rys_envs = self.rys_envs
+            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1)
             rsjk_omega = -self.omega
 
             for task in tasks:
@@ -720,6 +722,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_build_j
             rys_envs = self.rys_envs
+            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1)
             rsjk_omega = -self.omega
 
             for task in tasks:
@@ -998,6 +1001,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_jk_derivatives
             rys_envs = self.rys_envs
+            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1)
             omega = -self.omega
 
             for task in tasks:
@@ -1700,7 +1704,6 @@ def _cache_q_cond_and_non0pairs(vhfopt, tile=4, dd_pair_mask=None):
     nfi = (li + 1) * (li + 2) // 2
     nfj = (lj + 1) * (lj + 2) // 2
     nroots = lij + 1
-    nroots *= 2 # for SR integrals
     unit = (li+1)*(lj+1)*2 + (li+1)*(lj+1)*(lij+1) + 6 + nroots*2
     shm_size = 1024 * 48 - 1024
     nsp_max = _nearest_power2(shm_size // (unit*SIZEOF_FLOAT))
@@ -1751,6 +1754,8 @@ def _cache_q_cond_and_non0pairs(vhfopt, tile=4, dd_pair_mask=None):
     q_kern.restype = ctypes.c_int
     s_kern.restype = ctypes.c_int
     rys_envs = vhfopt.rys_envs
+    if omega < 0:
+        rys_envs.rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1)
     pair_cache = {}
 
     n = max(x.size for x in bas_idx_lookup)

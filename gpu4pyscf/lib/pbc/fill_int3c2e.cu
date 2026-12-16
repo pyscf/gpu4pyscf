@@ -28,7 +28,7 @@
 
 // lattice sum over j and k for (ij|k)
 __global__ static
-void pbc_int3c2e_latsum23_kernel(double *out, double omega, RysTableDesc sr_desc,
+void pbc_int3c2e_latsum23_kernel(double *out, double omega,
                                  PBCIntEnvVars envs, uint32_t *img_pool,
                                  ShellTripletTaskInfo *task_pool, int shm_size,
                                  uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
@@ -158,7 +158,7 @@ while (1) {
         _select_sub_ijk(sub_task_idx, num_sub_tasks, img_not_processed, img_tile_size,
                         rem_task_idx, num_ijk_tasks, ijk_tasks_info, (int *)shared_memory);
         if (num_sub_tasks > 0) {
-        if (!int3c2e_unrolled(out, omega, sr_desc, envs, img_pool, sub_task_idx, num_sub_tasks,
+        if (!int3c2e_unrolled(out, omega, *envs.rys.sr, envs, img_pool, sub_task_idx, num_sub_tasks,
                               img_tile_size, ijk_tasks_info,
                               shm_size, iprim, jprim, kprim, li, lj, lk,
                               bas_ij_idx, ao_pair_loc, ao_pair_offset, aux_offset,
@@ -257,7 +257,7 @@ while (1) {
                             bool active = task_id < num_sub_tasks;
                             int r_used = 0;
                             if (active) {
-                                r_used = sr_rys_roots_3c(nroots, theta, ai * aj_aij, omega, sr_desc,
+                                r_used = sr_rys_roots_3c(nroots, theta, ai * aj_aij, omega, envs.rys,
                                                          rjri, Rpq, rw, nst_per_block, gout_id, gout_stride);
                             }
                             if (!__syncthreads_or(r_used > 0)) {
@@ -471,7 +471,7 @@ void ovlp_img_idx_kernel(int *img_idx, uint32_t *img_offsets, uint32_t *bas_ij_i
 }
 
 extern "C" {
-int PBCsr_int3c2e_latsum23(double *out, double omega, const RysTableDesc *sr_desc,
+int PBCsr_int3c2e_latsum23(double *out, double omega,
                            PBCIntEnvVars *envs, uint32_t *pool,
                            ShellTripletTaskInfo *task_pool, int *head,
                            int shm_size, int nbatches_shl_pair, int nbatches_ksh,
@@ -494,7 +494,7 @@ int PBCsr_int3c2e_latsum23(double *out, double omega, const RysTableDesc *sr_des
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int3c2e_latsum23_kernel, blocks, threads, shm_size, stream,
-            out, omega, *sr_desc, *envs, pool, task_pool, shm_size,
+            out, omega, *envs, pool, task_pool, shm_size,
             bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets,
             gout_stride_lookup, ao_pair_loc,
             ao_pair_offset, aux_offset, nauxbas, naux,

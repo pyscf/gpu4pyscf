@@ -25,6 +25,7 @@ from collections import Counter
 from pyscf.gto import ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD, PTR_COEFF
 from pyscf import lib, gto
 from pyscf.scf import _vhf
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cupy_helper import (
     load_library, condense, transpose_sum, hermi_triu, asarray, ndarray)
 from gpu4pyscf.lib.utils import nearest_power2 as _nearest_power2
@@ -693,10 +694,11 @@ class _VHFOpt:
             vj_xyz = cp.zeros_like(dm_xyz)
             pair_loc_on_gpu = asarray(pair_loc)
             _atm, _bas, _env, _ = self.rys_envs._env_ref_holder
+            nroots = 2 * min(LMAX, uniq_l.max()) + 1 if mol.omega < 0 else 0
             rys_envs = RysIntEnvVars(
                 mol.natm, mol.nbas,
                 _atm.data.ptr, _bas.data.ptr, _env.data.ptr,
-                pair_loc_on_gpu.data.ptr, self.rys_envs.rys,
+                pair_loc_on_gpu.data.ptr, _get_rys_table(nroots),
             )
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
@@ -841,6 +843,8 @@ class _VHFOpt:
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
             rys_envs = self.rys_envs
+            if omega < 0 and lr_factor == 0:
+                rys_envs.rys = _get_rys_table(2 * min(LMAX, uniq_l.max()) + 1)
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
             workers = gpu_specs['multiProcessorCount']
@@ -987,8 +991,6 @@ def _j_engine_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
         unit += gout_size
         with_gout = True
 
-    if mol.omega < 0:
-        unit += nroots*2
     counts = (shm_size-ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
@@ -1010,7 +1012,7 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     nfj = (lj + 1) * (lj + 2) // 2
     nroots = lij + 1
     if omega < 0:
-        nroots *= 2
+        rys_envs.rys = _get_rys_table(2 * min(LMAX, mol.uniq_l_ctr[:,0].max()) + 1)
 
     SIZEOF_FLOAT = ctypes.sizeof(ctypes.c_float)
     gout_width = 29
@@ -1144,7 +1146,7 @@ def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
 
     This function returns (omega, lr_factor, sr_factor) that are compatible for
     rys_contract_k CUDA kernel. In this kernel, omega<0 indicates that SR
-    contribution needs to be evaluated, which will allocate 2*nrys roots.
+    contribution is present. Only mixed operators require two rules.
     '''
     if omega is None:
         omega = mol.omega

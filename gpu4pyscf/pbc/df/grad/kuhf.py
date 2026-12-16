@@ -22,6 +22,7 @@ import ctypes
 import numpy as np
 import cupy as cp
 from pyscf import lib
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, asarray, ndarray, get_avail_mem, empty_aligned)
@@ -593,6 +594,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = int3c2e_opt.int3c2e_envs
+        int3c2e_envs.rys = _get_rys_table(lmax + (laux + 1) // 2 + 1)
         kern = libpbc.PBCsr_ejk_int3c2e_deriv
         max_aux_batch = int(np.diff(aux_loc[ksh_offsets_cpu]).max())
         mem_free = get_avail_mem(exclude_memory_pool=True)

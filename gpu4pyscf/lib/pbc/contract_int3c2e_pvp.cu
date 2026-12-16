@@ -26,7 +26,7 @@
 
 __global__ static
 void contract_int3c2e_pvp_auxvec_kernel(double *out, double *auxvec, double omega,
-                                        RysTableDesc sr_desc, PBCIntEnvVars envs,
+                                        PBCIntEnvVars envs,
                                         uint32_t *img_pool, ShellTripletTaskInfo *task_pool,
                                         uint32_t *bas_ij_idx, int *ksh_offsets,
                                         int *img_idx, uint32_t *sp_img_offsets,
@@ -232,7 +232,7 @@ while (ksh0_cell0 < ksh1_cell0) {
                         bool active = task_id < num_sub_tasks;
                         int r_used = 0;
                         if (active) {
-                            r_used = sr_rys_roots_3c(nroots, theta, ai * aj_aij, omega, sr_desc,
+                            r_used = sr_rys_roots_3c(nroots, theta, ai * aj_aij, omega, envs.rys,
                                                      rjri, Rpq, rw, nst_per_block, gout_id, gout_stride);
                         }
                         if (!__syncthreads_or(r_used > 0)) {
@@ -337,7 +337,7 @@ while (ksh0_cell0 < ksh1_cell0) {
 
 extern "C" {
 int PBCcontract_int3c2e_pvp_auxvec(double *out, double *auxvec, double omega,
-                                   const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
+                                   PBCIntEnvVars *envs,
                                    uint32_t *pool, ShellTripletTaskInfo *task_pool, int *head,
                                    int shm_size, int npairs, int nbatches_ksh, int nauxbas,
                                    uint32_t *bas_ij_idx, int *ksh_offsets,
@@ -351,7 +351,7 @@ int PBCcontract_int3c2e_pvp_auxvec(double *out, double *auxvec, double omega,
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( contract_int3c2e_pvp_auxvec_kernel, blocks, threads, shm_size, stream,
-            out, auxvec, omega, *sr_desc, *envs, pool, task_pool, bas_ij_idx, ksh_offsets,
+            out, auxvec, omega, *envs, pool, task_pool, bas_ij_idx, ksh_offsets,
             img_idx, img_offsets, gout_stride_lookup, nauxbas,
             diffuse_exps, diffuse_coefs, log_cutoff,
             head, npairs, nbatches_ksh);

@@ -397,7 +397,7 @@ while (1) {
                 int nroots = bounds.nroots;
                 double lr_factor = 0.;
                 double sr_factor = 1.;
-                rys_roots_rs(envs.rys, nroots, theta, rr, jmat.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, jmat.omega, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
                     int lkl = lk + ll;
@@ -504,7 +504,6 @@ int PBC_build_j(double *vj, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    nroots *= 2; // SR ERIs
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 1);

@@ -30,7 +30,8 @@ def test_regular_rys_moments():
         x_gpu = cp.asarray(x)
         rw = cp.empty((x.size, n, 2))
         err = librys.eval_rys_test(
-            desc, ctypes.c_int(n), ctypes.c_int(x.size),
+            ctypes.byref(desc), ctypes.c_int(n), ctypes.c_int(x.size),
+            ctypes.c_double(0.), ctypes.c_double(1.), ctypes.c_double(1.),
             ctypes.c_void_p(x_gpu.data.ptr), ctypes.c_void_p(rw.data.ptr),
             ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         assert err == 0
@@ -47,3 +48,29 @@ def test_regular_rys_moments():
             moment = (w * r**k).sum(axis=1)
             np.testing.assert_allclose(moment, ref, rtol=0, atol=1e-15)
             np.testing.assert_allclose(moment, ref, rtol=2e-12, atol=0)
+
+
+def test_rys_operators():
+    # The test kernel sets theta=1, so a = omega / sqrt(1 + omega**2).
+    omega = .4
+    a = omega / np.sqrt(1 + omega**2)
+    x = np.array([0., .01, 1., 20., 60., 100.])
+    x_gpu = cp.asarray(x)
+    for n in (1, 4, 9, 10):
+        for sr, lr in [(1., 0.), (0., -.6), (.4, .4), (.19, .65), (.7, -.2), (0., 0.)]:
+            om = 0. if sr == lr else (-omega if sr else omega)
+            desc = _get_rys_table(n if om < 0 and lr == 0 else 0)
+            count = 2*n if sr and lr and sr != lr else n
+            rw = cp.full((x.size, count, 2), cp.nan)
+            err = librys.eval_rys_test(
+                ctypes.byref(desc), n, x.size, ctypes.c_double(om),
+                ctypes.c_double(lr), ctypes.c_double(sr), ctypes.c_void_p(x_gpu.data.ptr),
+                ctypes.c_void_p(rw.data.ptr), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+            assert err == 0
+            r, w = rw.get().transpose(2, 0, 1)
+            for k in range(2*n):
+                m = k + .5
+                full = hyp1f1(m, m+1, -x) / (2*k+1)
+                long = a**(2*k+1) * hyp1f1(m, m+1, -a*a*x) / (2*k+1)
+                ref = sr * full + (lr - sr) * long
+                np.testing.assert_allclose((w * r**k).sum(1), ref, atol=2e-15, rtol=0)

@@ -20,7 +20,7 @@
 #include <math.h>
 #include "rys/rys_roots.cuh"
 
-#define SR_RYS_MAX_ORDER      8
+#define SR_RYS_MAX_ORDER      RYS_MAX_ROOTS
 // Mixed-precision 416-byte patch layout (26 x 16B = 52 doubles stride):
 //   Slots  0..10 (11 x float4  = 176B): 21 high-degree (5 <= a+b <= 7) float2 pairs + 1 zero pad
 //   Slots 11..25 (15 x double2 = 240B): 15 low-degree  (0 <= a+b <= 4) double2 pairs
@@ -56,8 +56,8 @@ struct RysTableDesc {
 
 extern "C" {
 int init_rys_table(RysTableDesc **out, double **regular, cudaStream_t stream);
-int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
-                      double lr_factor, cudaStream_t stream);
+int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int last,
+                      cudaStream_t stream);
 }
 
 // Mixed-precision FP32+FP64 bivariate reverse-Horner evaluator (26 x 128-bit loads = 416B, 0 local arrays):
@@ -262,9 +262,47 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     return n_sr;
 }
 
+// The sign of omega selects full, long or short range for a single rule.
+__device__ static int rys_roots(const RysDesc &desc, int nroots, double theta, double rr,
+                                double omega, double *rw, int block_size, int rt_id,
+                                int stride, double factor = 1.)
+{
+    if (rt_id >= nroots) return 0;
+    if (omega < 0) {
+        return sr_rys_roots_coop(nroots, theta, rr, omega, *desc.sr, rw,
+                                 block_size, rt_id, stride, factor);
+    }
+    double x = theta * rr;
+    for (int i = rt_id; i < nroots; i += stride) {
+        double r, w;
+        rys_regular_pair(desc.regular, nroots, i, theta, x, omega, r, w);
+        rw[2*i*block_size] = r;
+        rw[(2*i+1)*block_size] = w * factor;
+    }
+    return nroots;
+}
+
+// Mixed operators use sr_factor * FR + (lr_factor - sr_factor) * LR.
+// The contraction loop counts both rules in this case.
 __device__ __forceinline__
-int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega,
-                    const RysTableDesc &desc, const double *rjri, const double *Rpq,
+int rys_roots_for_k(const RysDesc &desc, int count, double theta, double rr, double *rw,
+                    double omega, double lr_factor, double sr_factor,
+                    int block_size, int stride, int rt_id)
+{
+    if (omega < 0 && lr_factor != 0) {
+        int n = count / 2;
+        rys_roots(desc, n, theta, rr, 0., rw, block_size, rt_id, stride, sr_factor);
+        rys_roots(desc, n, theta, rr, -omega, rw + count * block_size,
+                  block_size, rt_id, stride, lr_factor - sr_factor);
+        return count;
+    }
+    double factor = omega < 0 ? sr_factor : lr_factor;
+    return rys_roots(desc, count, theta, rr, omega, rw, block_size, rt_id, stride, factor);
+}
+
+__device__ __forceinline__
+int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega, const RysDesc &desc,
+                    const double *rjri, const double *Rpq,
                     double *rw, int nst, int gout_id, int gout_stride)
 {
     if (gout_id >= nroots) return 0;
@@ -276,8 +314,7 @@ int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega,
     double ypq = Rpq[nst];
     double zpq = Rpq[2*nst];
     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-    return sr_rys_roots_coop(nroots, theta, rr, omega, desc, rw, nst,
-                             gout_id, gout_stride, 1.0, Kab);
+    return sr_rys_roots_coop(nroots, theta, rr, omega, *desc.sr, rw, nst, gout_id, gout_stride, 1., Kab);
 }
 
 // Compact precomputed per-(ai, aj, ak) state for nroots = 1
