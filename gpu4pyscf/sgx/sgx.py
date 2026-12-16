@@ -33,8 +33,8 @@ import ctypes
 import numpy as np
 import cupy as cp
 from pyscf import gto, lib
-from pyscf.lib import logger
 from pyscf.sgx import sgx as sgx_cpu
+from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import load_library
 from gpu4pyscf.scf import hf, jk
 
