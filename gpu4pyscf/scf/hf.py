@@ -424,8 +424,9 @@ def _is_s_orthonormal_corth(corth, s1e):
     nao_c = int(c_shape[-2])
     if nmo_c <= 0 or nmo_c > nao_c:
         return False
-    eps_dt = float(np.finfo(np.result_type(corth.dtype, s1e.dtype, np.float32)).eps)
-    orth_tol = float(np.sqrt(eps_dt)) * max(nmo_c, 1)
+    c_eps = float(np.finfo(np.result_type(corth.dtype, np.float32)).eps)
+    s_eps = float(np.finfo(np.result_type(s1e.dtype, np.float32)).eps)
+    orth_tol = float(np.sqrt(max(c_eps, s_eps))) * max(nmo_c, 1)
     if len(s_shape) == 2:
         c_gpu = cupy.asarray(corth)
         s_gpu = cupy.asarray(s1e)
@@ -611,6 +612,7 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         f = _call_diis_update(diis, s1e, dm, f, mf, h1e, vhf, fock_last)
     elif diis is not None and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
         diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
+    f_raw = None
 
     if level_shift_factor is None:
         level_shift_factor = mf.level_shift
@@ -871,6 +873,8 @@ def scf(mf, dm0=None, **kwargs):
     # unsupported periodic KSCF objects never reset prebuilt GDF _cderi caches.
     from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
     _validate_direct_odiis_entry(mf)
+    if getattr(mf, '_odiis_suppress_dump_chk', False):
+        kwargs['dump_chk'] = False
     cput0 = logger.init_timer(mf)
 
     mf.dump_flags()

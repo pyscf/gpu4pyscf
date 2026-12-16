@@ -606,6 +606,7 @@ def _try_secant_kick_gpu(
                 kick_accepted = True
                 kick_descended = True
                 break
+            mc_k = fk_k = vhf_k = None
     except Exception:
         _restore_mf_state(mf, pre_kick_snap)
         raise
@@ -1178,9 +1179,10 @@ def subspace_hessian_ritz_gpu(
             W = Cv.conj().T @ (fc @ (Cv @ X) + dF @ Co) - X @ F_oo
             u_parts.append(X.ravel())
             w_parts.append(W.ravel())
-            ch_blocks.append((sp, occ_idx, vir_idx, X))
+            ch_blocks.append((sp, occ_idx, vir_idx, X.shape))
         u_vec = cp.concatenate(u_parts)
         w_vec = cp.concatenate(w_parts)
+        u_parts = w_parts = None
         unorm = float(cp.linalg.norm(u_vec))
         t2_tot = unorm * unorm
         # WHY: Large orbital swaps (e.g., theta > 45-90 deg between initial guess
@@ -1195,9 +1197,16 @@ def subspace_hessian_ritz_gpu(
         # folded large-swap chords.
         chord_tol = 1.0e-12
         if unorm > chord_tol and s2_tot <= 2.0 * t2_tot + chord_tol:
-            U_list.append(u_vec / unorm)
+            u_unit = u_vec / unorm
+            U_list.append(u_unit)
             W_list.append(w_vec / unorm)
-            U_blocks.append([(sp, oi, vi, X / unorm) for sp, oi, vi, X in ch_blocks])
+            blk_views = []
+            off = 0
+            for sp, oi, vi, x_sh in ch_blocks:
+                sz = int(x_sh[0] * x_sh[1])
+                blk_views.append((sp, oi, vi, u_unit[off : off + sz].reshape(x_sh)))
+                off += sz
+            U_blocks.append(blk_views)
 
     k = len(U_list)
     if k == 0:
@@ -1641,7 +1650,16 @@ def _continue_with_gdm(
         else:
             conv_step = bool(norm_gorb_gdm < conv_tol_grad and abs(e_cur - e_prev) < conv_tol)
 
-        def _emit_now(final_conv, me_emit=me_cur, mc_emit=mc_cur, fk_emit=fk_cur, vhf_emit=vhf_cur, e_emit=e_cur):
+        if not (dump_chk or has_cb):
+            return conv_step
+        fk_cap = fk_cur if has_cb else None
+        vhf_cap = vhf_cur if has_cb else None
+        env_cap = cb_env if has_cb else None
+
+        def _emit_now(
+            final_conv, me_emit=me_cur, mc_emit=mc_cur,
+            fk_emit=fk_cap, vhf_emit=vhf_cap, e_emit=e_cur, _env=env_cap,
+        ):
             if dump_chk:
                 mf.dump_chk({
                     'mol': mf.mol,
@@ -1652,15 +1670,15 @@ def _continue_with_gdm(
                 })
                 if post_canon and final_chk_box is not None:
                     final_chk_box[0] = True
-            if has_cb:
+            if has_cb and _env is not None:
                 _refresh_scf_summary_gap(mf, me_emit, mo_occ)
-                cb_env['mo_energy'] = me_emit
-                cb_env['mo_coeff'] = mc_emit
-                cb_env['fock'] = fk_emit
-                cb_env['vhf'] = vhf_emit
-                cb_env['e_tot'] = float(e_emit)
-                cb_env['scf_conv'] = bool(final_conv)
-                mf.callback(cb_env)
+                _env['mo_energy'] = me_emit
+                _env['mo_coeff'] = mc_emit
+                _env['fock'] = fk_emit
+                _env['vhf'] = vhf_emit
+                _env['e_tot'] = float(e_emit)
+                _env['scf_conv'] = bool(final_conv)
+                mf.callback(_env)
 
         # Always defer converged emission until after final_pseudo_canon so
         # final callback and dump_chk receive the canonicalized state exactly
@@ -1959,10 +1977,13 @@ def _continue_with_gdm(
                 dump_chk, t0, scf_conv=False, log=log,
             )
             converged = bool(mf.check_convergence(cb_env_0))
-            if converged:
+            if converged and (dump_chk or has_cb):
                 gdm_cycles = 1
+                fk_z = fock if has_cb else None
+                vhf_z = vhf if has_cb else None
+                env_z = cb_env_0 if has_cb else None
                 def _emit_zero_step(final_conv, me_emit=mo_energy, mc_emit=mo_coeff,
-                                    fk_emit=fock, vhf_emit=vhf, e_emit=e_tot, _env=cb_env_0):
+                                    fk_emit=fk_z, vhf_emit=vhf_z, e_emit=e_tot, _env=env_z):
                     if dump_chk:
                         mf.dump_chk({
                             'mol': mf.mol,
@@ -1973,7 +1994,7 @@ def _continue_with_gdm(
                         })
                         if final_chk_box is not None:
                             final_chk_box[0] = True
-                    if has_cb:
+                    if has_cb and _env is not None:
                         _env['mo_energy'] = me_emit
                         _env['mo_coeff'] = mc_emit
                         _env['fock'] = fk_emit
@@ -1985,6 +2006,8 @@ def _continue_with_gdm(
                     pending_emit_box[0] = _emit_zero_step
                 else:
                     _emit_zero_step(True)
+            elif converged:
+                gdm_cycles = 1
         elif grad_final * gdm_grad_scale < conv_tol_grad:
             gdm_cycles = 1
             converged = _eval_gdm_step_hooks(
@@ -1993,14 +2016,20 @@ def _continue_with_gdm(
 
     pending_fn = pending_emit_box[0]
     if pending_fn is not None:
-        def _bound_pending_emit(final_conv):
-            pending_fn(
+        # WHY: Bind only needed values as default args (passing None for fock/vhf
+        # when callback is unset) so the deferred closure never pins 576 MB AO
+        # potentials across downstream SSSCF stationary probe get_veff calls.
+        def _bound_pending_emit(
+            final_conv, _fn=pending_fn, _me=mo_energy, _mc=mo_coeff,
+            _fk=(fock if has_cb else None), _vhf=(vhf if has_cb else None), _et=e_tot,
+        ):
+            _fn(
                 final_conv,
-                me_emit=mo_energy,
-                mc_emit=mo_coeff,
-                fk_emit=fock,
-                vhf_emit=vhf,
-                e_emit=e_tot,
+                me_emit=_me,
+                mc_emit=_mc,
+                fk_emit=_fk,
+                vhf_emit=_vhf,
+                e_emit=_et,
             )
         if not defer_conv_emit:
             _bound_pending_emit(bool(converged))
@@ -2331,7 +2360,6 @@ def _kernel(
         mo_energy, mo_coeff = mf.eig(fock_in, s1e, x=x_orth)
         fock_in = None
         mo_occ = cp.asarray(mf.get_occ(mo_energy, mo_coeff))
-        _refresh_scf_summary_gap(mf, mo_energy, mo_occ)
         occ_np = _validate_integer_occ(mo_occ, solver_name=solver_tag)
 
         # Inject optional deterministic Cycle-1 frontier symmetry seed before
@@ -2436,7 +2464,6 @@ def _kernel(
         if conv_hit and _has_nonzero_level_shift(mf.level_shift) and fock_raw is not None:
             mo_energy, mo_coeff = mf.eig(fock_raw, s1e, x=x_orth)
             mo_occ = cp.asarray(mf.get_occ(mo_energy, mo_coeff))
-            _refresh_scf_summary_gap(mf, mo_energy, mo_occ)
             occ_np = _validate_integer_occ(mo_occ, solver_name=solver_tag)
             dm_last = dm
             dm_tagged = mf.make_rdm1(mo_coeff, mo_occ)
@@ -2600,7 +2627,7 @@ def _kernel(
             f_hist.clear()
             g_anchor = np.inf
             stag_count = 0
-            if float(g_etot) < state['best_e']:
+            if (state['diis_cycles'] + state['gdm_cycles']) < max_cycle and float(g_etot) < state['best_e']:
                 state['best_e'] = float(g_etot)
                 state['best_state'] = None
                 state['best_state'] = _snapshot_best_state(
@@ -2609,17 +2636,6 @@ def _kernel(
                 )
             g_me = g_mc = g_mo = fk_g = vhf_g = None
             continue
-
-        # Snapshot best_state AFTER Cycle-1 warmup gate (and only when remaining
-        # max_cycle budget exists) so neither Cycle-1 warmup nor the final
-        # exhausted cycle allocates an unused multi-matrix snapshot.
-        if (state['diis_cycles'] + state['gdm_cycles']) < max_cycle and e_tot < state['best_e']:
-            state['best_e'] = e_tot
-            state['best_state'] = None
-            state['best_state'] = _snapshot_best_state(
-                mf, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot,
-                to_host=_should_offload_to_host(),
-            )
 
         reason = curv_reason
         if reason is None:
@@ -2670,6 +2686,8 @@ def _kernel(
             state['dm'] = None
             state['vhf'] = None
             state['fock_raw'] = None
+            fock_last_gdm = state['fock_last'] if (has_conv_hook or has_cb) else None
+            state['fock_last'] = None
             dm = None
             vhf = None
             fock_raw = None
@@ -2689,8 +2707,8 @@ def _kernel(
             # INVARIANT: Keep 1e-4 on Cycle-1 warmup (raising globally destroys
             # anisotropic 1/gap multi-min basin selection); apply 0.02 floor only here.
             mdh_handoff = max(float(minimal_diagonal_hessian), 0.02)
-            gdm_in = [mc_s, me_s, mo_s, fk_s, vhf_s]
-            mc_s = me_s = mo_s = fk_s = vhf_s = None
+            gdm_in = [mc_s, me_s, mo_s, fk_s, vhf_s, fock_last_gdm]
+            mc_s = me_s = mo_s = fk_s = vhf_s = fock_last_gdm = None
             g_conv, g_etot, g_me, g_mc, g_mo, gdm_cyc, fk_g, vhf_g, pending_emit = _continue_with_gdm(
                 mf,
                 gdm_in.pop(0),
@@ -2717,7 +2735,7 @@ def _kernel(
                 vhf=gdm_in.pop(0),
                 x_orth=x_orth,
                 mf_diis=diis_obj,
-                fock_last=state['fock_last'],
+                fock_last=gdm_in.pop(0),
                 t0=cput0,
                 defer_conv_emit=defer_gdm_emit,
                 return_details=True,
@@ -2859,6 +2877,15 @@ def _kernel(
         if (state['diis_cycles'] + state['gdm_cycles']) >= max_cycle:
             break
         offload_hist = _should_offload_to_host()
+        # WHY: Snapshot best_state only when continuing DIIS (skipping wasted
+        # 1.7 GB copies on exhausted max_cycle or immediate GDM handoff steps).
+        if e_tot < state['best_e']:
+            state['best_e'] = e_tot
+            state['best_state'] = None
+            state['best_state'] = _snapshot_best_state(
+                mf, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot,
+                to_host=offload_hist,
+            )
         if offload_hist:
             for idx in range(len(dm_hist)):
                 if not isinstance(dm_hist[idx], np.ndarray):

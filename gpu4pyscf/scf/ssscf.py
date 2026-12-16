@@ -1049,11 +1049,13 @@ def _kernel(
                     dm_t_tagged = mf.make_rdm1(mo_t, mo_occ_ord)
                     vhf_t = mf.get_veff(mol, dm_t_tagged)
                     dm_t = asarray(dm_t_tagged)
+                    dm_t_tagged = None
                     e_t = float(mf.energy_tot(dm_t, h1e, vhf_t))
                     if e_t < best_e_k:
                         best_mo, best_dm, best_vhf, best_e_k = mo_t, dm_t, vhf_t, e_t
                         best_snap = _snapshot_mf_state(mf, copy_arrays=copy_arr)
                         break
+                    mo_t = vhf_t = dm_t = None
             except Exception:
                 mo_t_list = mo_t = dm_t_tagged = vhf_t = dm_t = None
                 _restore_mf_state(mf, pre_snap)

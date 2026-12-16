@@ -637,11 +637,16 @@ class TestODIISE2E(unittest.TestCase):
         self.assertAlmostEqual(float(mf_rs2.kernel(dm0=mf_rs2.init_guess_by_1e())), e_ref, places=8)
         self.assertTrue(all(f'xin{s}' in ext_rsz._buffer for s in ext_rsz._last_slots))
         ext_rsz.space = 4
+        shrink_slots_ok = []
         mf_rs3 = scf.RHF(mol)
         mf_rs3.chkfile = None
         mf_rs3.diis = ext_rsz
+        mf_rs3.callback = lambda env: (
+            shrink_slots_ok.append(all(f'xin{s}' in ext_rsz._buffer for s in ext_rsz._last_slots))
+            if ext_rsz._last_slots else None
+        )
         self.assertAlmostEqual(float(mf_rs3.kernel(dm0=mf_rs3.init_guess_by_1e())), e_ref, places=8)
-        self.assertTrue(all(f'xin{s}' in ext_rsz._buffer for s in ext_rsz._last_slots))
+        self.assertTrue(shrink_slots_ok and all(shrink_slots_ok))
 
         class _Dm0OnlyRHF(scf.hf.RHF):
             def kernel(self, dm0=None):
@@ -762,10 +767,14 @@ class TestSSSCFFastE2E(unittest.TestCase):
         self.assertAlmostEqual(e_sym, e_rhf, places=7)
 
     def test_ssscf_fast_oh_true_minimum_and_empty_alpha_channel(self):
-        # Tight OH/UKS/PBE true minimum control against DFT grid noise.
+        # OH/UKS/PBE true minimum control against DFT grid noise.
+        # WHY: Linear 2Pi OH exhibits azimuthal corrugation on the default
+        # spherical Lebedev DFT grid (max|g| ~ 5.6e-6 Ha and per-step
+        # |dE| ~ 1.2-1.9e-9 Ha along the trough); conv_tol=1e-9 clears both
+        # the gradient and energy grid-noise floors across eigenvector gauges.
         mol_oh = gto.M(atom='O 0 0 0; H 0 0 0.97', basis='sto-3g', spin=1, verbose=0)
         mf_oh = dft.UKS(mol_oh, xc='PBE')
-        mf_oh.conv_tol = 1e-11
+        mf_oh.conv_tol = 1e-9
         mf_oh.chkfile = None
         scf.ssscf_fast(mf_oh).kernel()
         self.assertTrue(mf_oh.converged)

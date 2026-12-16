@@ -172,33 +172,53 @@ class ODIIS_SCF:
         prev_cls = self.mf.__dict__.get('DIIS')
         had_inst = 'diis' in self.mf.__dict__
         prev_inst = self.mf.__dict__.get('diis')
-        had_chk = 'chkfile' in self.mf.__dict__
-        prev_chk = getattr(self.mf, 'chkfile', None)
-        mutated_chk = False
+        had_dump_fn = 'dump_chk' in self.mf.__dict__
+        prev_dump_fn = self.mf.__dict__.get('dump_chk')
+        mutated_dump = False
         if has_dump_arg:
+            accepts_dump = True
             try:
-                params = inspect.signature(self.mf.kernel).parameters
-                accepts_dump = ('dump_chk' in params) or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
+                cur = self.mf.kernel
+                seen = set()
+                while cur is not None and id(cur) not in seen:
+                    seen.add(id(cur))
+                    params = inspect.signature(cur, follow_wrapped=False).parameters
+                    if 'dump_chk' in params:
+                        accepts_dump = True
+                        break
+                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        accepts_dump = False
+                        break
+                    nxt = getattr(cur, '__wrapped__', None)
+                    if nxt is None:
+                        accepts_dump = True
+                        break
+                    self_obj = getattr(cur, '__self__', None)
+                    if self_obj is not None and getattr(nxt, '__self__', None) is None and hasattr(nxt, '__get__'):
+                        nxt = nxt.__get__(self_obj, type(self_obj))
+                    cur = nxt
             except (TypeError, ValueError):
                 accepts_dump = True
             if accepts_dump:
                 kwargs['dump_chk'] = dump_chk
             elif not dump_chk:
-                self.mf.chkfile = None
-                mutated_chk = True
+                # WHY: Keep self.mf.chkfile intact as a read source for
+                # init_guess='chkfile' while suppressing checkpoint writes.
+                self.mf._odiis_suppress_dump_chk = True
+                self.mf.dump_chk = lambda *a, **kw: None
+                mutated_dump = True
         self.mf.DIIS = ODIIS
         if not isinstance(getattr(self.mf, 'diis', True), ODIIS):
             self.mf.diis = True
         try:
             return self.mf.kernel(dm0=dm0, **kwargs)
         finally:
-            if mutated_chk:
-                if had_chk:
-                    self.mf.chkfile = prev_chk
+            if mutated_dump:
+                self.mf.__dict__.pop('_odiis_suppress_dump_chk', None)
+                if had_dump_fn:
+                    self.mf.dump_chk = prev_dump_fn
                 else:
-                    self.mf.__dict__.pop('chkfile', None)
+                    self.mf.__dict__.pop('dump_chk', None)
             if had_cls:
                 self.mf.DIIS = prev_cls
             else:

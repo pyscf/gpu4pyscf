@@ -336,6 +336,8 @@ class DIIS(object):
         dt = dt_f64 = dt_c128 = None
 
         if nd < self.min_space:
+            self._last_slots = []
+            self._last_c = None
             return x.copy().reshape(x.shape)
 
         if self._xprev is None:

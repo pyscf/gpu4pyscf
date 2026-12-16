@@ -574,7 +574,14 @@ class ODIIS(CDIIS):
 
     def _seed_single(self, f_in_flat, f_tril, errvec):
         self._reset_pulay_subspace()
-        self._store('xin0', f_in_flat)
+        if (
+            self._bb_prev_fin is not None
+            and getattr(self._bb_prev_fin, 'shape', None) == f_in_flat.shape
+            and isinstance(self._bb_prev_fin, cp.ndarray) == bool(self.incore)
+        ):
+            self._buffer['xin0'] = self._bb_prev_fin
+        else:
+            self._store('xin0', f_in_flat)
         lib.diis.DIIS.update(self, f_tril, xerr=errvec)
 
     def _record_step(self, d_oda, e_tot, f_raw, f_oda_curr, f_ret, nao, f_ret_tril=None):
@@ -796,7 +803,15 @@ class ODIIS(CDIIS):
         self._sync_space_capacity()
         slot = 0 if self._head >= self.space else self._head
         if need_bb2:
-            if (not self.incore) and prev_out_host is not None and self._diisfile is None:
+            if (
+                self._bb_prev_fin is not None
+                and getattr(self._bb_prev_fin, 'shape', None) == f_in_flat.shape
+                and isinstance(self._bb_prev_fin, cp.ndarray) == bool(self.incore)
+            ):
+                # WHY: Reuse the fresh private buffer just stored in _bb_prev_fin
+                # instead of keeping a duplicate packed Fock copy across get_veff.
+                self._buffer['xin%d' % slot] = self._bb_prev_fin
+            elif (not self.incore) and prev_out_host is not None and self._diisfile is None:
                 self._buffer['xin%d' % slot] = prev_out_host.copy()
             else:
                 self._store('xin%d' % slot, f_in_flat)

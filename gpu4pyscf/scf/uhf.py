@@ -98,6 +98,7 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         f = hf._call_diis_update(diis, s1e, dm, f, mf, h1e, vhf, fock_last)
     elif diis and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
         diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
+    f_raw = None
 
     if level_shift_factor is None:
         level_shift_factor = mf.level_shift
