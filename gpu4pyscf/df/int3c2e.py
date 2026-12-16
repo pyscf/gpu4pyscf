@@ -19,6 +19,7 @@ import numpy as np
 import cupy
 from pyscf import gto, df, lib
 from pyscf.scf import _vhf
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.scf.int4c2e import BasisProdCache
 from gpu4pyscf.lib.cupy_helper import (block_c2s_diag, cart2sph, contract, get_avail_mem,
                                        reduce_to_device, copy_array, transpose_sum)
@@ -275,7 +276,7 @@ class VHFOpt(_vhf.VHFOpt):
                     _tot_mol._atm.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_tot_mol.natm),
                     _tot_mol._bas.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_tot_mol.nbas),
                     _tot_mol._env.ctypes.data_as(ctypes.c_void_p),
-                    ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+                    _get_rys_table().regular, ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
                 self._bpcache[device_id] = bpcache
                 cput0 = log.timer_debug1(f'Initialize GPU cache on Device {device_id}', *cput0)
         bpcache = self._bpcache[device_id]

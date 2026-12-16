@@ -152,7 +152,7 @@ void pbc_int2c2e_ip1_kernel(double *out, PBCIntEnvVars envs,
                     gx[0] = cicj / (ai*aj*sqrt(aij));
                 }
                 double rr = Rpq[3*nsp_per_block];
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
                                 nsp_per_block, gout_stride, gout_id);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();

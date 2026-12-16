@@ -696,7 +696,7 @@ class _VHFOpt:
             rys_envs = RysIntEnvVars(
                 mol.natm, mol.nbas,
                 _atm.data.ptr, _bas.data.ptr, _env.data.ptr,
-                pair_loc_on_gpu.data.ptr,
+                pair_loc_on_gpu.data.ptr, self.rys_envs.rys,
             )
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]

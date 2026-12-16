@@ -142,7 +142,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -326,7 +326,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -551,7 +551,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -823,7 +823,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -1246,7 +1246,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -1517,7 +1517,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -1940,7 +1940,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -2430,7 +2430,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -2698,7 +2698,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -3076,7 +3076,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -3686,7 +3686,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -4157,7 +4157,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
                 if (gout_id == 0) {
                     Rpq[0*nsq_per_block] = xpq;
                     Rpq[1*nsq_per_block] = ypq;
@@ -5513,7 +5513,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -5889,7 +5889,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -6506,7 +6506,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
                 if (gout_id == 0) {
                     Rpq[0*nsq_per_block] = xpq;
                     Rpq[1*nsq_per_block] = ypq;
@@ -8170,7 +8170,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
                 if (gout_id == 0) {
                     Rpq[0*nsq_per_block] = xpq;
                     Rpq[1*nsq_per_block] = ypq;
@@ -9631,7 +9631,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -10105,7 +10105,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
                 if (gout_id == 0) {
                     Rpq[0*nsq_per_block] = xpq;
                     Rpq[1*nsq_per_block] = ypq;
@@ -11469,7 +11469,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -11792,7 +11792,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -12295,7 +12295,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
                 if (gout_id == 0) {
                     Rpq[0*nsq_per_block] = xpq;
                     Rpq[1*nsq_per_block] = ypq;
@@ -13573,7 +13573,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -14306,7 +14306,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;
@@ -14807,7 +14807,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
                 if (gout_id == 0) {
                     Rpq[0*nsq_per_block] = xpq;
                     Rpq[1*nsq_per_block] = ypq;
@@ -16081,7 +16081,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega,
                                 jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
                 if (task_id >= ntasks) {
                     continue;

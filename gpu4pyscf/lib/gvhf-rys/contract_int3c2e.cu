@@ -285,7 +285,7 @@ while (dm_id0 < n_dm) {
                 if (gout_id == 0) {
                     gx[gx_len] = env[ck+kp] / (aij*ak*sqrt(aij+ak));
                 }
-                rys_roots_rs(nroots, theta, rr, omega, rw, nst_per_block,
+                rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
                              gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
@@ -539,7 +539,7 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
                         if (gout_id == 0) {
                             gx[gx_len] = ck[kp] / (aij*ak*sqrt(aij+ak));
                         }
-                        rys_roots_rs(nroots, theta, rr, omega, rw, nst_per_block,
+                        rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
                                      gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj;

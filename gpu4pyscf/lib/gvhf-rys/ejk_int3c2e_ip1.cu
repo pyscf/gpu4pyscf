@@ -262,7 +262,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                     double ypq = Rpq[1*nst_per_block];
                     double zpq = Rpq[2*nst_per_block];
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                    rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
+                    rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
                                     nst_per_block, gout_stride, gout_id);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 1;
@@ -598,7 +598,7 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                     double ypq = Rpq[1*nst_per_block];
                     double zpq = Rpq[2*nst_per_block];
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                    rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
+                    rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
                                     nst_per_block, gout_stride, gout_id);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 1;

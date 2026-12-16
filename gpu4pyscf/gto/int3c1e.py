@@ -19,6 +19,7 @@ from pyscf import lib
 from pyscf.scf import _vhf
 from pyscf.gto import ATOM_OF
 from pyscf.lib import c_null_ptr
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cupy_helper import load_library, cart2sph, block_c2s_diag, get_avail_mem
 from gpu4pyscf.lib import logger
 from gpu4pyscf.scf.int4c2e import BasisProdCache
@@ -147,7 +148,7 @@ class VHFOpt(_vhf.VHFOpt):
                     _sorted_mol._atm.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_sorted_mol.natm),
                     _sorted_mol._bas.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_sorted_mol.nbas),
                     _sorted_mol._env.ctypes.data_as(ctypes.c_void_p),
-                    ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    _get_rys_table().regular, ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
                 self._bpcache[n] = bpcache
 
         cput1 = log.timer_debug1('Initialize GPU cache', *cput1)

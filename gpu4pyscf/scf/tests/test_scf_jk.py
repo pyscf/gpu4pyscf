@@ -411,7 +411,9 @@ def test_jk_get_k_sr():
     dm = cp.asarray(dm.dot(dm.T))
     mol.omega = -.3
     vk = jk.get_k(mol, dm, hermi=1)
-    assert abs(lib.fp(vk.get()) - -1.8653967312459407) < 1e-13
+    ref = get_jk(mol, dm.get(), hermi=1, with_j=False)[1]
+    assert abs(vk.get() - ref).max() < 5e-12
+    assert abs(lib.fp(vk.get()) - -1.86539673124179) < 1e-13
 
 def test_jk_get_k_hermi2():
     mol = pyscf.M(atom='''
@@ -454,7 +456,7 @@ def test_jk_energy_per_atom():
     eri1 = mol.intor('int2e_ip1')
     ref = .5 * np.einsum('xijkl,jk,li->x', eri1[:,:nao//2], dm, dm[:,:nao//2])
     assert abs(ejk[0] - ref).max() < 5e-12
-    ref = np.array([0.24806416996651, 1.11003753769514, 0.19967171093788])
+    ref = np.array([0.24806416996637, 1.11003753769452, 0.19967171093782])
     assert abs(ejk[0] - ref).max() < 1e-13
 
 

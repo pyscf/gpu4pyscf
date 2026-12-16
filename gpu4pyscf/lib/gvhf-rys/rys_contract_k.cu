@@ -257,7 +257,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, kmat.omega,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, kmat.omega,
                                 kmat.lr_factor, kmat.sr_factor);
                 int lij = li + lj;
                 int lkl = lk + ll;

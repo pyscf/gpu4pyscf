@@ -52,6 +52,7 @@ typedef struct {
     int *bas;
     double *env;
     int *ao_loc;
+    const double *rys;
 } RysIntEnvVars;
 
 typedef struct {
@@ -61,6 +62,7 @@ typedef struct {
     int *bas;
     double *env;
     int *ao_loc; // in bvk-cell
+    const double *rys;
     int bvk_ncells; // number of images in the BvK cell
     int nimgs; // number of images in lattice sum
     double *img_coords; // vectors in lattice sum

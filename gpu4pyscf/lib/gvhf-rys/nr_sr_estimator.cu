@@ -248,7 +248,7 @@ void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij / (aij + akl) * akl;
-                rys_roots_for_k(nroots, theta, rr, rw_cache, omega, lr_factor, sr_factor,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw_cache, omega, lr_factor, sr_factor,
                                 nsp_per_block, gout_stride, gout_id);
                 for (int n = 0; n < nroots*2; ++n) {
                     __syncthreads();

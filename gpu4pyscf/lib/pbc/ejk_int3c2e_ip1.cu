@@ -296,7 +296,7 @@ while (1) {
                         double ypq = Rpq[1*nst_per_block];
                         double zpq = Rpq[2*nst_per_block];
                         double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                        rys_roots_rs(nroots, theta, rr, omega, rw, nst_per_block, gout_id, gout_stride);
+                        rys_roots_rs(envs.rys, nroots, theta, rr, omega, rw, nst_per_block, gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj + 1;
                             int stride_j = li + 2;

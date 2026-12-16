@@ -18,7 +18,7 @@
 
 #include <stddef.h>
 #include <math.h>
-#include "gpu_compat.h"
+#include "rys/rys_roots.cuh"
 
 #define SR_RYS_MAX_ORDER      8
 // Mixed-precision 416-byte patch layout (26 x 16B = 52 doubles stride):
@@ -48,54 +48,16 @@ struct RysOrderDesc {
 };
 
 struct RysTableDesc {
+    const double *regular;
     const double *table_2d;
     const double *table_asymp;
     RysOrderDesc ord[SR_RYS_MAX_ORDER + 1];
 };
 
 extern "C" {
-int init_rys_table(RysTableDesc **out, int first, int last, double sr_factor,
-                   double lr_factor, cudaStream_t stream);
-}
-
-// 128B single-cache-line mixed-precision degree-9 monomial reverse-Horner evaluator for T >= tcut:
-//   2x float4 (deg 9..6, 6 FFMA on FP32 pipe) + 6x double2 (deg 5..0, 12 DFMA on FP64 pipe).
-// Replaces degree-13 3-term Chebyshev recurrence (14 -> 8 128-bit loads, 39 -> 12 DFMA, 0 local arrays).
-__device__ __forceinline__
-void sr_rys_eval_1d_cheb_pair(const double * __restrict__ c_bin, double uA,
-                              double &val_z, double &val_w)
-{
-    float uf = (float)uA;
-#ifndef USE_SYCL
-    const float4 * __restrict__ pf = (const float4 *)c_bin;
-    const double2 * __restrict__ pd = (const double2 *)(c_bin + 4);
-    float4 q0 = __ldg(pf + 0); // deg 9, 8
-    float4 q1 = __ldg(pf + 1); // deg 7, 6
-    float vz32 = fmaf(fmaf(fmaf(q0.x, uf, q0.z), uf, q1.x), uf, q1.z);
-    float vw32 = fmaf(fmaf(fmaf(q0.y, uf, q0.w), uf, q1.y), uf, q1.w);
-    double vz = (double)vz32;
-    double vw = (double)vw32;
-#pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        double2 dk = __ldg(pd + k);
-        vz = fma(vz, uA, dk.x);
-        vw = fma(vw, uA, dk.y);
-    }
-    val_z = vz;
-    val_w = vw;
-#else
-    const float *pf = (const float *)c_bin;
-    const double *pd = c_bin + 4;
-    float vz32 = fmaf(fmaf(fmaf(pf[0], uf, pf[2]), uf, pf[4]), uf, pf[6]);
-    float vw32 = fmaf(fmaf(fmaf(pf[1], uf, pf[3]), uf, pf[5]), uf, pf[7]);
-    double vz = (double)vz32, vw = (double)vw32;
-    for (int k = 0; k < 6; ++k) {
-        vz = fma(vz, uA, pd[2 * k + 0]);
-        vw = fma(vw, uA, pd[2 * k + 1]);
-    }
-    val_z = vz;
-    val_w = vw;
-#endif
+int init_rys_table(RysTableDesc **out, double **regular, cudaStream_t stream);
+int init_sr_rys_table(RysTableDesc *out, int first, int last, double sr_factor,
+                      double lr_factor, cudaStream_t stream);
 }
 
 // Mixed-precision FP32+FP64 bivariate reverse-Horner evaluator (26 x 128-bit loads = 416B, 0 local arrays):
@@ -265,7 +227,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
             const double * __restrict__ c_pair =
                 desc.table_asymp + (((size_t)(ord.asymp_base + r) * SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES);
             double vr, vw;
-            sr_rys_eval_1d_cheb_pair(c_pair, uA, vr, vw);
+            rys_eval_poly9(c_pair, uA, vr, vw);
             rw[(2 * r) * block_size] = fma(vr, inv_x, low2);
             rw[(2 * r + 1) * block_size] = w_prefac * vw;
         }
@@ -377,7 +339,7 @@ bool sr_rys_roots1_eval(double theta, double rr, double Kab,
         double inv_x = 1.0 / x;
         const double * __restrict__ c0 = pre.asymp_base + ((size_t)ia * SR_RYS_ASYMP_DOUBLES);
         double vr0, vw0;
-        sr_rys_eval_1d_cheb_pair(c0, uA, vr0, vw0);
+        rys_eval_poly9(c0, uA, vr0, vw0);
         r_out[0] = fma(vr0, inv_x, pre.low2);
         w_out[0] = exp_mKY * sqrt(inv_x) * vw0;
         return true;
@@ -459,8 +421,8 @@ bool sr_rys_roots2_eval(double theta, double rr, double Kab,
         const double * __restrict__ c0 = pre.asymp_base + ((size_t)ia * SR_RYS_ASYMP_DOUBLES);
         const double * __restrict__ c1 = pre.asymp_base + (((size_t)SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES);
         double vr0, vw0, vr1, vw1;
-        sr_rys_eval_1d_cheb_pair(c0, uA, vr0, vw0);
-        sr_rys_eval_1d_cheb_pair(c1, uA, vr1, vw1);
+        rys_eval_poly9(c0, uA, vr0, vw0);
+        rys_eval_poly9(c1, uA, vr1, vw1);
         r_out[0] = fma(vr0, inv_x, pre.low2);
         w_out[0] = w_prefac * vw0;
         r_out[1] = fma(vr1, inv_x, pre.low2);

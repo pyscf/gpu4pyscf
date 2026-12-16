@@ -224,7 +224,7 @@ while (1) {
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                     double theta = aij * akl / (aij + akl);
                     int nroots = bounds.nroots;
-                    rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
+                    rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
                                     nsq_per_block, gout_stride, gout_id);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 1;
@@ -643,7 +643,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
                                 nsq_per_block, gout_stride, gout_id);
                 for (int irys = 0; irys < nroots; ++irys) {
                     BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
@@ -1078,7 +1078,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
                                 nsq_per_block, gout_stride, gout_id);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj + 1;
@@ -1534,7 +1534,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
                                 nsq_per_block, gout_stride, gout_id);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj + 1;

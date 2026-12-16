@@ -96,6 +96,18 @@ class KnownValues(unittest.TestCase):
         assert abs(ejk.get() - e2_ref).max() < 1e-8
         mol.stdout.close()
         
+    def test_ejk_ip2_gggg(self):
+        # Two derivatives on four g shells require ten Rys roots.
+        mol = gto.M(atom='He 0 0 0; He 1 .3 -.7', basis={'He': [[4, [.9, 1.]]]}, verbose=0)
+        mf = mol.RHF()
+        mf.mo_coeff = np.eye(mol.nao)
+        mf.mo_occ = np.ones(mol.nao) * 2
+        mf.mo_energy = np.arange(mol.nao) * .1
+        ejk = rhf_gpu._partial_ejk_ip2(mol, mf.make_rdm1())
+        _, ej, ek = rhf_cpu._partial_hess_ejk(
+            rhf_cpu.Hessian(mf), mf.mo_energy, mf.mo_coeff, mf.mo_occ)
+        assert abs(ejk.get() - (ej - ek)).max() < 1e-8
+
     def test_get_jk(self):
         mol = gto.M(
             atom = '''

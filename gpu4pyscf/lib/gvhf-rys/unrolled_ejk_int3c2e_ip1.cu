@@ -159,7 +159,7 @@ void int3c2e_ip1_000(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
@@ -367,7 +367,7 @@ void int3c2e_ip1_100(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
@@ -621,7 +621,7 @@ void int3c2e_ip1_110(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
@@ -1010,7 +1010,7 @@ void int3c2e_ip1_200(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
@@ -1330,7 +1330,7 @@ void int3c2e_ip1_001(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
@@ -1588,7 +1588,7 @@ void int3c2e_ip1_101(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
@@ -1976,7 +1976,7 @@ void int3c2e_ip1_002(KERNEL_ARGS)
                 double zpq = zij - zk;
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {

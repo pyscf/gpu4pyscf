@@ -222,7 +222,7 @@ while (1) {
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
+            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
                             nst_per_block, gout_stride, gout_id);
             for (int irys = 0; irys < nroots; ++irys) {
                 int lij = li + lj;
