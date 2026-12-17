@@ -426,13 +426,14 @@ def _is_s_orthonormal_corth(corth, s1e):
         return False
     c_eps = float(np.finfo(np.result_type(corth.dtype, np.float32)).eps)
     s_eps = float(np.finfo(np.result_type(s1e.dtype, np.float32)).eps)
-    orth_tol = float(np.sqrt(max(c_eps, s_eps))) * max(nmo_c, 1)
+    orth_tol = 3.0 * float(np.sqrt(max(c_eps, s_eps)))
     if len(s_shape) == 2:
         c_gpu = cupy.asarray(corth)
         s_gpu = cupy.asarray(s1e)
         gram = sandwich_dot(s_gpu, c_gpu)
         eye_m = cupy.eye(nmo_c, dtype=gram.dtype)
-        return bool(float(cupy.max(cupy.abs(gram - eye_m))) <= orth_tol)
+        err = float(cupy.max(cupy.abs(gram - eye_m)))
+        return bool(np.isfinite(err) and err <= orth_tol)
     if len(s_shape[1:]) != 2:
         return False
     # WHY: sandwich_dot expects 2D Corth, and k-point stack_with_padding pads
@@ -442,6 +443,8 @@ def _is_s_orthonormal_corth(corth, s1e):
     for k in range(int(s_shape[0])):
         ck = cupy.asarray(corth[k])
         sk = cupy.asarray(s1e[k])
+        if not bool(cupy.all(cupy.isfinite(ck))):
+            return False
         nz = np.flatnonzero(cupy.asnumpy(cupy.any(ck != 0, axis=0)))
         if len(nz) == 0:
             return False
@@ -449,7 +452,8 @@ def _is_s_orthonormal_corth(corth, s1e):
         max_nmo_seen = max(max_nmo_seen, nmo_k)
         gram_k = sandwich_dot(sk, ck[:, :nmo_k])
         eye_k = cupy.eye(nmo_k, dtype=gram_k.dtype)
-        if float(cupy.max(cupy.abs(gram_k - eye_k))) > orth_tol:
+        err_k = float(cupy.max(cupy.abs(gram_k - eye_k)))
+        if not (np.isfinite(err_k) and err_k <= orth_tol):
             return False
     return max_nmo_seen == nmo_c
 
@@ -491,7 +495,9 @@ def _refresh_diis_corth(mf_diis, x_orth, s1e=None):
             )
         if not same_gauge and hasattr(mf_diis, 'reset'):
             mf_diis.reset()
-    mf_diis.Corth = new_corth
+    # WHY: Isolate external mf.diis.Corth from driver x_orth so in-place user
+    # hook mutations to diis.Corth cannot corrupt mf.eig(..., x=x_orth).
+    mf_diis.Corth = new_corth.copy()
     mf_diis._driver_corth_obj = mf_diis.Corth
     # Only eagerly snapshot when storage placement is already known (incore != None);
     # otherwise CDIIS/ODIIS.update will place _corth_ref after deciding offload.
@@ -723,11 +729,14 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         mf_diis.rollback = mf.diis_space_rollback
         mf_diis.damp = mf.diis_damp
         # CDIIS just require a C that's orthonormal (C.T@S@C==I), and X satisfies that.
+        can_own_corth = _can_own_diis_corth(mf, mf_diis, callback=callback)
         if isinstance(x_orth, list): # k point
             mf_diis.Corth = stack_with_padding(x_orth)
-        else:
+        elif can_own_corth:
             mf_diis.Corth = cupy.asarray(x_orth)
-        if _can_own_diis_corth(mf, mf_diis, callback=callback):
+        else:
+            mf_diis.Corth = cupy.asarray(x_orth).copy()
+        if can_own_corth:
             mf_diis._corth_driver_owned = True
             mf_diis._corth_obj = mf_diis.Corth
     else:
@@ -1332,6 +1341,7 @@ def _init_guess_by_qchem_sad(mol, mf_template, uhf_for_atom=False, high_spin=Tru
             mf_atom = mf_atom.undo_solvent()
 
         mf_atom = mf_atom.reset(mol_atom)
+        mf_atom.chkfile = None
 
         mf_atom.kernel()
 

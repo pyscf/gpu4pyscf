@@ -47,13 +47,12 @@ import numpy as np
 import cupy as cp
 from pyscf import gto
 from pyscf.scf import atom_hf
-from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.lib.cupy_helper import asarray, eigh as gpu_eigh
-from gpu4pyscf.scf import diis as diis_mod
 from gpu4pyscf.scf.ssscf_fast import (
     _HybridSCFBase,
     _build_kick_angles,
     _can_handoff_to_gdm,
+    _commit_physical_semicanonical_orbitals,
     _continue_with_gdm,
     _get_unshifted_fock,
     _gram_sinc_rotate_contiguous_gpu,
@@ -61,6 +60,7 @@ from gpu4pyscf.scf.ssscf_fast import (
     _preserve_mf_state,
     _refresh_scf_summary_gap,
     _release_owned_diis_buffers,
+    _reset_hybrid_diis,
     _restore_mf_state,
     _is_native_replacing_solvent,
     _snapshot_mf_state,
@@ -110,16 +110,35 @@ def _build_minao_cross_ovlp_cpu(mol):
         coreshl = gto.ecp.core_configuration(nelec_ecp, atom_symbol=stdsymb)
         occ_parts = []
         basis_ano = []
-        for l_ang in range(min(4, len(basis_add))):
+        # WHY: Group ANO shells by their actual angular momentum sh[0] == l_ang
+        # rather than list index so segmented multi-shell entries (e.g. Be dual
+        # d-shells [0, 1, 2, 2, 3, 4]) are never misassigned to l + 1.
+        for l_ang in range(min(4, len(coreshl))):
+            shells_l = [sh for sh in basis_add if sh[0] == l_ang]
+            if not shells_l:
+                continue
             ndocc, frac = atom_hf.frac_occ(stdsymb, l_ang)
-            if ndocc >= coreshl[l_ang]:
+            if ndocc < coreshl[l_ang]:
+                continue
+            c_start = int(coreshl[l_ang])
+            c_end = int(ndocc) + 1
+            col_off = 0
+            kept_shells = []
+            n_kept = 0
+            for sh in shells_l:
+                n_c = len(sh[1]) - 1
+                lo = max(0, c_start - col_off)
+                hi = min(n_c, c_end - col_off)
+                if hi > lo:
+                    kept_shells.append([l_ang] + [b[:1] + b[1 + lo : 1 + hi] for b in sh[1:]])
+                    n_kept += (hi - lo)
+                col_off += n_c
+            if n_kept > 0:
                 degen = l_ang * 2 + 1
-                occ_l = [2.0] * (ndocc - coreshl[l_ang]) + [float(frac)]
+                n_docc_keep = min(max(0, int(ndocc) - c_start), n_kept)
+                occ_l = [2.0] * n_docc_keep + [float(frac)] * (n_kept - n_docc_keep)
                 occ_parts.append(np.repeat(occ_l, degen))
-                basis_ano.append(
-                    [l_ang]
-                    + [b[:1] + b[1 + coreshl[l_ang] : ndocc + 2] for b in basis_add[l_ang][1:]]
-                )
+                basis_ano.extend(kept_shells)
         occ_vec = np.hstack(occ_parts) if occ_parts else np.zeros(0, dtype=np.float64)
         # Keep all ndocc + 1 truncated ANO contractions on all-electron atoms
         # (and on ECP atoms that fall back to basis_ano).
@@ -691,7 +710,9 @@ def _stationary_first_order_probe_fast(
         return_extra_seeds=True,
     )
     if v_seed.size == 0 or float(np.linalg.norm(v_seed)) < 1e-14:
-        return False, 1.0, mo_semi_list, mo_e_np_list, None, 0.0, 0, is_cplx
+        # Rotational degrees of freedom exist (g0_np.size > 0 checked above);
+        # a zero seed cannot certify stability without evaluating any probe.
+        return False, float('nan'), mo_semi_list, mo_e_np_list, None, 0.0, 0, is_cplx
 
     n_evals = 0
 
@@ -973,6 +994,13 @@ def _kernel(
                 f'max_probe_evals ({max_probe_evals}) must be >= min_probe_evals ({min_probe_evals}) '
                 'when probe_saddle=True'
             )
+        bg_f = float(bg_floor)
+        if (not math.isfinite(bg_f)) or bg_f <= 0.0 or bg_f > 1.0:
+            raise ValueError(f'bg_floor must be finite and in (0, 1], got {bg_floor}')
+        if probe_eps is not None:
+            pe_f = float(probe_eps)
+            if (not math.isfinite(pe_f)) or pe_f <= 0.0:
+                raise ValueError(f'probe_eps must be finite and > 0, got {probe_eps}')
 
     def _guard_factory(ctx, state):
         mol = ctx['mol']
@@ -1102,15 +1130,7 @@ def _kernel(
                 state['fock_raw'] = fk_kick
                 state['fock_last'] = fk_kick
                 state['final_chk_dumped'][0] = False
-                if diis_obj is not None:
-                    if owned_diis:
-                        diis_obj.reset()
-                        diis_obj.Corth = x_orth
-                        if getattr(diis_obj, '_corth_driver_owned', False):
-                            diis_obj._corth_obj = x_orth
-                        diis_obj._e0 = best_e_k
-                    elif hasattr(diis_obj, 'begin_trajectory'):
-                        diis_obj.begin_trajectory(best_e_k)
+                _reset_hybrid_diis(diis_obj, owned_diis, x_orth, best_e_k)
                 return 'continue_diis', None
 
             state['final_chk_dumped'][0] = False
@@ -1119,6 +1139,12 @@ def _kernel(
             state['dm_hist'].clear()
             state['f_hist'].clear()
             state['best_state'] = None
+            prev_dm_entry = None
+            if callable(mf.check_convergence) or callable(mf.callback):
+                # The stationary probe may have released the pre-kick density.
+                prev_dm_entry = state['dm']
+                if prev_dm_entry is None:
+                    prev_dm_entry = asarray(mf.make_rdm1(state['mo_coeff'], state['mo_occ']))
             state['dm'] = None
             state['vhf'] = None
             state['fock_raw'] = None
@@ -1132,9 +1158,9 @@ def _kernel(
             best_snap = None
             on_step_verdict = None
             _release_owned_diis_buffers(diis_obj, owned_diis)
-            gdm_in = [best_mo, mo_e_semi, mo_occ_ord, fk_kick, best_vhf]
+            gdm_in = [best_mo, mo_e_semi, mo_occ_ord, fk_kick, best_vhf, prev_dm_entry]
             mo_t_list = mo_t = dm_t_tagged = dm_t = vhf_t = None
-            best_mo = mo_e_semi = mo_occ_ord = fk_kick = best_vhf = None
+            best_mo = mo_e_semi = mo_occ_ord = fk_kick = best_vhf = prev_dm_entry = None
             g_conv, g_etot, g_me, g_mc, g_mo, gc, fk_g, vhf_g, pending_gdm = _continue_with_gdm(
                 mf,
                 gdm_in.pop(0),
@@ -1167,6 +1193,8 @@ def _kernel(
                 return_details=True,
                 solver_tag='SSSCF',
                 final_chk_box=state['final_chk_dumped'],
+                prev_e_entry=float(e_saddle),
+                prev_dm_entry=gdm_in.pop(0),
             )
             state['scf_conv'] = bool(g_conv)
             state['e_tot'] = float(g_etot)
@@ -1187,6 +1215,8 @@ def _kernel(
         def _run_stationary_guard(fk_st, on_step_verdict=None, from_gdm=False):
             nonlocal stat_probes_run, total_probe_evals, escapes_done, q_minao_gpu, q_minao_built
             if not probe_saddle:
+                if (not from_gdm) and fk_st is not None:
+                    _commit_physical_semicanonical_orbitals(mf, state, fk_st)
                 state['scf_conv'] = True
                 if on_step_verdict is not None:
                     on_step_verdict(True)

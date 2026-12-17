@@ -103,7 +103,7 @@ class CDIIS(lib.diis.DIIS):
             return corth.copy()
         if self.incore is False:
             arr = asarray(corth)
-            return arr.get().copy() if hasattr(arr, 'get') else np.array(arr, copy=True)
+            return arr.get() if hasattr(arr, 'get') else np.array(arr, copy=True)
         return asarray(corth).copy()
 
     @staticmethod
@@ -328,11 +328,15 @@ class ODIIS(CDIIS):
          preserve superlinear local convergence.
     '''
 
+    _cpu_unsupported = True
     default_space = 15
     min_auto_space = 8
     max_vram_fraction = 0.05
     # Low-memory SCF packs h1e/vhf as 1D arrays and omits energy hooks.
     supports_lowmem = False
+
+    def to_cpu(self):
+        raise NotImplementedError('ODIIS is not implemented in CPU mode')
 
     def __init__(self, mf=None, filename=None):
         if mf is not None:
@@ -801,7 +805,7 @@ class ODIIS(CDIIS):
         # computing slot so xin{slot} stays aligned with _push_vec (and is not
         # wiped if shrinking space triggers _clear_history).
         self._sync_space_capacity()
-        slot = 0 if self._head >= self.space else self._head
+        slot = self._next_slot()
         if need_bb2:
             if (
                 self._bb_prev_fin is not None

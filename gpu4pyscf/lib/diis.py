@@ -147,10 +147,24 @@ class DIIS(object):
             value = value.copy()
         self._buffer[key] = value
 
+    def _next_slot(self):
+        '''Select the ring-buffer slot for the next stored vector: overwrite the
+        oldest slot when the window is full (even if _bookkeep is out-of-order
+        after a prior wrap + space expansion), or pick a free slot otherwise.'''
+        if self.space <= 0:
+            return 0
+        if len(self._bookkeep) >= self.space:
+            return self._bookkeep[0]
+        slot = 0 if self._head >= self.space else self._head
+        if slot in self._bookkeep:
+            for cand in range(self.space):
+                if cand not in self._bookkeep:
+                    return cand
+        return slot
+
     def _push_err_vec(self, xerr, own=False):
         self._err_vec_touched = True
-        if self._head >= self.space:
-            self._head = 0
+        self._head = self._next_slot()
         key = 'e%d' % self._head
         self._store(key, xerr.ravel(), own=own)
 
@@ -177,8 +191,8 @@ class DIIS(object):
             self._xprev = self._buffer['xprev']
 
         else:
-            if self._head >= self.space:
-                self._head = 0
+            slot = self._next_slot()
+            self._head = slot
             if self._head in self._bookkeep:
                 self._bookkeep.remove(self._head)
             self._bookkeep.append(self._head)
@@ -336,6 +350,15 @@ class DIIS(object):
         dt = dt_f64 = dt_c128 = None
 
         if nd < self.min_space:
+            if (not self._err_vec_touched) and nd > 0 and self._bookkeep:
+                # WHY: Advance _xprev during min_space > 1 warmup so each
+                # auto-error step uses (x_k - x_{k-1}) rather than (x_k - x_0).
+                last_xkey = 'x%d' % self._bookkeep[-1]
+                if last_xkey in self._buffer:
+                    self._buffer['xprev'] = self._buffer[last_xkey]
+                else:
+                    self._store('xprev', x.ravel(), own=False)
+                self._xprev = self._buffer['xprev']
             self._last_slots = []
             self._last_c = None
             return x.copy().reshape(x.shape)
@@ -369,20 +392,23 @@ class DIIS(object):
         weights are genuinely complex).'''
         vecs = [self.get_vec(s) for s in slots]
         vec_dt = np.result_type(*(v.dtype for v in vecs))
+        if np.issubdtype(vec_dt, np.integer) or vec_dt == np.bool_:
+            vec_dt = np.float64
         c_is_cplx = bool(np.iscomplexobj(c) and np.any(np.imag(c) != 0))
         if c_is_cplx and not np.iscomplexobj(np.empty(0, dtype=vec_dt)):
             out_dt = np.result_type(vec_dt, np.complex64)
         else:
             out_dt = vec_dt
-        acc_dt = np.result_type(out_dt, np.asarray(c).dtype)
+        acc_dt = np.result_type(out_dt, np.asarray(c).dtype, np.float64)
         first = vecs[0]
-        if first.dtype == acc_dt and (np.iscomplexobj(first) or not np.iscomplexobj(c[0])):
-            xnew = first * c[0]
+        c0 = acc_dt.type(c[0])
+        if first.dtype == acc_dt:
+            xnew = first * c0
         else:
-            xnew = first.astype(acc_dt, copy=True)
-            xnew *= c[0]
+            xnew = first.astype(acc_dt, copy=True) * c0
         for vec, ci in zip(vecs[1:], c[1:]):
-            xnew += vec * ci
+            v_acc = vec if vec.dtype == acc_dt else vec.astype(acc_dt, copy=False)
+            xnew += v_acc * acc_dt.type(ci)
         if xnew.dtype != out_dt:
             if (not np.iscomplexobj(np.empty(0, dtype=out_dt))) and np.iscomplexobj(xnew):
                 xnew = xnew.real

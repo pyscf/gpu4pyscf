@@ -23,14 +23,18 @@ Overview (strictly first-order; zero 2nd-order response / stability calls):
   2. Optional Cycle-1 frontier symmetry-breaking rotation (``0.015 rad``,
      Lowdin ``S^{1/2} C`` atomic-IPR frontier selection, 0 extra ``get_veff``;
      disable via ``break_symmetry=False`` or ``symmetry_seed=0.0``).
-  3. Three probe-free switching triggers into shared ``gpu4pyscf.scf.gdm``
+  3. Three first-order switching triggers into shared ``gpu4pyscf.scf.gdm``
      continuation (with quadratic-curvature line-search reset and single-active-
      spin channel support):
        a. Cycle ceiling (``step_limit = 30``).
        b. Orbital-gradient stagnation (``stag_window = 10`` cycles without a 2x drop).
        c. Finite-history secant curvature estimate ``subh_lam4`` in the
           Grassmannian tangent space (``m = 4`` history, Grassmann chord-locality
-          guard ``S2 <= 2 * T2``, 0 extra ``get_veff`` to detect): when
+          guard ``S2 <= 2 * T2``, 0 extra ``get_veff`` mid-run; plus an optional
+          stationary Koopmans-Davidson check (up to 3 steps and 6 extra
+          ``get_veff`` calls including central differences) when corresponding-
+          orbital singlet stripping exposes an exchange-softened chord outside
+          the secant span): when
           ``norm_gorb <= 0.015``, ``asym_ratio < 0.25``, and ``lam4 < lam_tol``
           (``-1.5e-4 Ha`` at stationarity, ``-max(2e-3, norm_gorb)`` mid-run),
           backtracks unitary kicks over ``(kick_angle, 0.20*kick_angle,
@@ -81,8 +85,59 @@ def _copy_array_for_storage(arr, to_host=False):
     if not hasattr(arr, 'copy'):
         return arr
     if to_host:
-        return cp.asnumpy(arr).copy() if isinstance(arr, cp.ndarray) else arr.copy()
+        return cp.asnumpy(arr) if isinstance(arr, cp.ndarray) else arr.copy()
     return arr.copy()
+
+
+def _commit_physical_semicanonical_orbitals(mf, state, fock_raw):
+    """Semi-canonicalize occupied and virtual subspaces on the undamped physical
+    Fock matrix ``fock_raw`` at direct DIIS convergence exit (preserving density
+    ``D`` identically) so ``mo_energy``, ``scf_summary['gap']``, ``callback``,
+    and ``chkfile`` never report damped ``fock_in`` eigenvalues."""
+    mo_coeff = state['mo_coeff']
+    occ_np = state['occ_np']
+    if mo_coeff is None or occ_np is None or fock_raw is None:
+        return
+
+    def _semi_one(c_sp, fk_sp, occ_1d):
+        c_arr = cp.asarray(c_sp)
+        fk_arr = cp.asarray(fk_sp)
+        occ_mask = np.asarray(occ_1d) > 0.5
+        vir_mask = ~occ_mask
+        c_parts, e_parts, o_parts = [], [], []
+        if np.any(occ_mask):
+            co = c_arr[:, occ_mask]
+            foo = co.conj().T @ (fk_arr @ co)
+            eo, uo = gpu_eigh(0.5 * (foo + foo.conj().T))
+            c_parts.append(co @ uo)
+            e_parts.append(cp.real(eo))
+            o_parts.append(np.asarray(occ_1d, dtype=np.float64)[occ_mask])
+        if np.any(vir_mask):
+            cv = c_arr[:, vir_mask]
+            fvv = cv.conj().T @ (fk_arr @ cv)
+            ev, uv = gpu_eigh(0.5 * (fvv + fvv.conj().T))
+            c_parts.append(cv @ uv)
+            e_parts.append(cp.real(ev))
+            o_parts.append(np.asarray(occ_1d, dtype=np.float64)[vir_mask])
+        return (
+            cp.concatenate(c_parts, axis=1),
+            cp.concatenate(e_parts, axis=0),
+            np.concatenate(o_parts, axis=0),
+        )
+
+    if _is_uhf_coeff(mo_coeff):
+        c0, e0, o0 = _semi_one(mo_coeff[0], fock_raw[0], occ_np[0])
+        c1, e1, o1 = _semi_one(mo_coeff[1], fock_raw[1], occ_np[1])
+        state['mo_coeff'] = cp.stack([c0, c1], axis=0)
+        state['mo_energy'] = cp.stack([e0, e1], axis=0)
+        occ_new = np.stack([o0, o1], axis=0)
+    else:
+        c0, e0, occ_new = _semi_one(mo_coeff, fock_raw, occ_np)
+        state['mo_coeff'] = c0
+        state['mo_energy'] = e0
+    state['occ_np'] = occ_new
+    state['mo_occ'] = cp.asarray(occ_new)
+    _refresh_scf_summary_gap(mf, state['mo_energy'], occ_new)
 
 
 def _restore_array_to_gpu(arr):
@@ -530,13 +585,28 @@ def _init_hybrid_diis(mf, diis_space, x_orth, e_tot, s1e=None):
     )
     diis_obj.rollback = getattr(mf, 'diis_space_rollback', False)
     diis_obj.damp = getattr(mf, 'diis_damp', 0)
-    diis_obj.Corth = x_orth
     from gpu4pyscf.scf.hf import _can_own_diis_corth
-    if _can_own_diis_corth(mf, diis_obj):
+    can_own_c = _can_own_diis_corth(mf, diis_obj, callback=getattr(mf, 'callback', None))
+    diis_obj.Corth = x_orth if can_own_c else cp.asarray(x_orth).copy()
+    if can_own_c:
         diis_obj._corth_driver_owned = True
         diis_obj._corth_obj = diis_obj.Corth
     diis_obj._e0 = float(e_tot)
     return diis_obj, True
+
+
+def _reset_hybrid_diis(diis_obj, owned_diis, x_orth, e_tot):
+    """Restart after an orbital jump without discarding caller-owned Pulay history."""
+    if owned_diis:
+        diis_obj.reset()
+        # Hooks must not be able to mutate the eigensolver's orthogonalizer.
+        if diis_obj._corth_driver_owned:
+            diis_obj.Corth = diis_obj._corth_obj = x_orth
+        else:
+            diis_obj.Corth = x_orth.copy()
+        diis_obj._e0 = float(e_tot)
+    elif diis_obj is not None:
+        diis_obj.begin_trajectory(float(e_tot))
 
 
 def _release_owned_diis_buffers(diis_obj, owned_diis):
@@ -895,7 +965,7 @@ def _apply_frontier_symmetry_seed_gpu(
     spin-exchange symmetry (D_alpha = D_beta). Pulay DIIS is a root-finder for
     grad(E) = 0 rather than a minimizer, so any trajectory locked inside an
     invariant symmetry subspace S cannot expose orthogonal unstable eigenmodes
-    v_- in S^perp to the zero-extra-veff secant curvature estimate subh_lam4.
+    v_- in S^perp to the secant curvature screen subh_lam4.
     Injecting a tiny deterministic seed (0.015 rad) once at Cycle 1 (before
     make_rdm1, costing 0 extra get_veff) decays rapidly on stable minima (~0
     extra iterations) while allowing unstable orthogonal modes to enter
@@ -1090,19 +1160,130 @@ def apply_unitary_mo_rotation_gpu(mo_coeff, x_neg_blocks, angle_rad):
     return _rot_one(cp.asarray(mo_coeff), occ_idx, vir_idx, x_vo_gpu)
 
 
+def _prepare_stationary_probe_seed(
+    channels, u_blocks, u_list, t_orth, h_sym, s1e, mo_energy_p, mdh_f, asym_tol,
+):
+    """Build the singlet-stripped, Koopmans-preconditioned stationary probe seed
+    for two-spin UHF/UKS states in an isolated stack frame so all intermediate MO
+    slices (``co_a, cv_a, cv_b``) are freed upon return before trial ``get_veff``."""
+    # WHY: Opposite-spin charge-singlet locking only occurs on two-channel
+    # unrestricted wavefunctions with quasi-paired occupied shells.
+    if len(channels) != 2:
+        return None
+    (_spa, oi_a, _via, co_a, cv_a, *_ra), (_spb, oi_b, _vib, _cob, cv_b, _fcb, sco_b, *_rb) = channels
+    m_oo = co_a.conj().T @ sco_b
+    delta_s2 = min(len(oi_a), len(oi_b)) - float(cp.vdot(m_oo, m_oo).real)
+    if not (delta_s2 < asym_tol):
+        return None
+
+    mdh_safe = max(float(mdh_f), 1.0e-12)
+    hd_parts = []
+    ch_meta = []
+    g_vo_0_list = []
+    for sp, occ_idx, vir_idx, _co_c, cv_c, fc_c, _sco_c, f_oo_c, g_vo, _osc in channels:
+        if mo_energy_p is not None:
+            me_c = cp.real(cp.asarray(mo_energy_p[sp] if sp is not None else mo_energy_p))
+            eo_c = me_c[occ_idx]
+            ev_c = me_c[vir_idx]
+        else:
+            # WHY: Extract physical orbital energies directly from the converged
+            # unshifted/undamped Fock matrix f_curr in bounded virtual-column
+            # blocks (<= 1024 cols, saving ~460 MB peak VRAM at nao=6000) so DIIS
+            # damping (fock_in) never compresses apparent gaps at convergence.
+            eo_c = cp.real(cp.diag(f_oo_c))
+            nvir_c = int(cv_c.shape[1])
+            ev_c = cp.empty(nvir_c, dtype=cp.float64)
+            v0_blk = 0
+            while v0_blk < nvir_c:
+                cv_blk = cv_c[:, v0_blk : v0_blk + 1024]
+                ev_c[v0_blk : v0_blk + cv_blk.shape[1]] = cp.real(
+                    cp.sum(cv_blk.conj() * (fc_c @ cv_blk), axis=0)
+                )
+                cv_blk = None
+                v0_blk += 1024
+        hd_c = cp.maximum(ev_c[:, None] - eo_c[None, :], mdh_safe)
+        hd_parts.append(hd_c.ravel())
+        ch_meta.append((sp, occ_idx, vir_idx, hd_c.shape))
+        g_vo_0_list.append(g_vo)
+    hd_flat = cp.concatenate(hd_parts)
+    hd_parts = None
+
+    # WHY: Solve the slot-order-invariant generalized eigenvalue problem
+    # H_sym c = rho D_proj c across the k-chord secant span Q (k <= 4) so
+    # earlier spin-locked frontier chords are not masked by a final symmetric
+    # polishing step, while skipping modes already contained inside Q.
+    k_u = len(u_list)
+    d_gpu = cp.empty((k_u, k_u), dtype=cp.float64)
+    for p_i in range(k_u):
+        hu_p = hd_flat * u_list[p_i]
+        for q_i in range(p_i, k_u):
+            d_pq = cp.vdot(u_list[q_i], hu_p).real
+            d_gpu[p_i, q_i] = d_pq
+            if q_i != p_i:
+                d_gpu[q_i, p_i] = d_pq
+    d_raw = np.asarray(cp.asnumpy(d_gpu), dtype=np.float64)
+    d_gpu = hu_p = None
+    d_proj = 0.5 * (t_orth.T @ (d_raw + d_raw.T) @ t_orth)
+    ed, vd = np.linalg.eigh(d_proj)
+    w_d = vd / np.sqrt(np.maximum(ed, 1.0e-30))[None, :]
+    gv, gc_w = np.linalg.eigh(0.5 * (w_d.T @ (h_sym + h_sym.T) @ w_d))
+    gc = w_d @ gc_w
+
+    for r_idx in range(len(gv)):
+        if not (float(gv[r_idx]) < 0.5 * asym_tol):
+            break
+        c_raw = gc[:, r_idx]
+        c_nrm = float(np.linalg.norm(c_raw))
+        if c_nrm <= 1.0e-30:
+            continue
+        c_unit = c_raw / c_nrm
+        d_u = float(c_unit @ (d_proj @ c_unit))
+        coeff_u = t_orth @ c_unit
+        xa = sum(float(coeff_u[j]) * u_blocks[j][0][3] for j in range(k_u))
+        xb = sum(float(coeff_u[j]) * u_blocks[j][1][3] for j in range(k_u))
+        pa = cv_a.conj().T @ (s1e @ (cv_b @ (xb @ m_oo.conj().T)))
+        pb = cv_b.conj().T @ (s1e @ (cv_a @ (xa @ m_oo)))
+        ta = 0.5 * (xa - pa)
+        tb = 0.5 * (xb - pb)
+        nrm2_t = float(cp.vdot(ta, ta).real + cp.vdot(tb, tb).real)
+        if nrm2_t <= 0.5 * asym_tol:
+            ta = 0.5 * (xa + pa)
+            tb = -0.5 * (xb + pb)
+        t_raw = cp.concatenate([ta.ravel(), tb.ravel()])
+        t_vec = t_raw / hd_flat
+        t_raw = None
+        tnorm = float(cp.linalg.norm(t_vec))
+        if tnorm <= 1.0e-12:
+            continue
+        q_cur = t_vec / tnorm
+        t_vec = None
+        proj_u = np.array([float(cp.vdot(up, q_cur).real) for up in u_list], dtype=np.float64)
+        q_coord = t_orth.T @ proj_u
+        if 1.0 - float(np.dot(q_coord, q_coord)) >= asym_tol:
+            return q_cur, hd_flat, ch_meta, g_vo_0_list, d_u, mdh_safe
+    return None
+
+
 def subspace_hessian_ritz_gpu(
     mo_coeff, mo_occ, s1e, dm_curr, f_curr, dm_hist, f_hist, m_max,
-    min_hist=2, neg_tol=None, asym_tol=None,
+    min_hist=2, neg_tol=None, asym_tol=None, stationary_probe=None,
 ):
     """Estimate the minimum curvature Ritz value inside the recent ``m``-step SCF
-    trajectory via finite-history secant differences at zero extra ``get_veff`` cost.
+    trajectory via finite-history secant differences (with optional targeted
+    stationary Koopmans-Davidson refinement when ``stationary_probe`` is supplied).
 
     Uses the exact non-canonical algebraic orbital-rotation term
         ``F_vv @ U_j - U_j @ F_oo``
     built from the current raw Fock matrix ``f_curr = F(D_k)``, combined with the
     finite-difference Fock secant ``Y_j = C_v^H (F_j - F_k) C_o``. Because ``Y_j``
     comes from finite historical steps, the projected ``m x m`` matrix is a secant
-    curvature estimate rather than an exact differential 2nd-order Hessian.
+    curvature estimate rather than an exact differential 2nd-order Hessian. When
+    ``stationary_probe`` is provided at a converged stationary point whose secant
+    Ritz value is strongly softened relative to the Koopmans gap, strips any
+    locked charge-singlet spin partner via ``O(nao * nocc)`` corresponding-orbital
+    projection and refines novel out-of-subspace directions in up to 3 Davidson
+    steps. Each direction uses one forward ``get_veff`` evaluation and at most
+    one reverse evaluation near the threshold (up to 6 calls per refinement).
 
     Returns ``(lam_min, asym_ratio, x_neg_blocks_gpu)`` where ``x_neg_blocks_gpu``
     is unit Frobenius norm and sign-aligned downhill (``<g_vo, X_neg> <= 0``),
@@ -1146,6 +1327,7 @@ def subspace_hessian_ritz_gpu(
             F_oo = Co.conj().T @ FCo
             g_vo = Cv.conj().T @ FCo
             channels.append((None, occ_idx, vir_idx, Co, Cv, f_curr, SCo, F_oo, g_vo, 2.0))
+    C = Co = Cv = fc = SCo = FCo = F_oo = g_vo = None
 
     if not channels:
         return None, 1.0, None
@@ -1207,6 +1389,8 @@ def subspace_hessian_ritz_gpu(
                 blk_views.append((sp, oi, vi, u_unit[off : off + sz].reshape(x_sh)))
                 off += sz
             U_blocks.append(blk_views)
+    dj = fj = dD = dF = dD_SCo = Co = Cv = fc = SCo = F_oo = g_vo = None
+    X = W = u_vec = w_vec = u_unit = blk_views = ch_blocks = dms = fs = None
 
     k = len(U_list)
     if k == 0:
@@ -1226,6 +1410,7 @@ def subspace_hessian_ritz_gpu(
         for q in range(k):
             gh_gpu[1, p, q] = cp.vdot(up, W_list[q]).real
     gh_host = np.asarray(cp.asnumpy(gh_gpu), dtype=np.float64)
+    up = gh_gpu = None
     G = gh_host[0]
     H = gh_host[1]
 
@@ -1249,7 +1434,120 @@ def subspace_hessian_ritz_gpu(
     # WHY: Skip assembling and normalizing the (nvir, nocc) escape direction
     # (and 2*n_spin vdot GPU synchronizations) when the minimum Ritz value does
     # not cross the negative-curvature threshold (99%+ of standard SCF cycles).
-    if (neg_tol is not None and lam_min >= neg_tol) or (asym_tol is not None and asym_ratio >= asym_tol):
+    if asym_tol is not None and asym_ratio >= asym_tol:
+        return lam_min, asym_ratio, None
+    if neg_tol is not None and lam_min >= neg_tol:
+        # WHY: On quasi-spin-paired open-shell saddles (or multi-gap frontier
+        # chords), Pulay DIIS chords can lock a negative spin-polarization mode
+        # together with its stiff +2J charge-singlet / high-gap partner so the
+        # raw secant Ritz value stays weakly positive while strongly softened
+        # relative to the Koopmans orbital-energy gap (< 0.5 * asym_tol * d_u).
+        # Strip the singlet partner via exact O(nao * nocc) corresponding-orbital
+        # projection, apply Koopmans inverse-gap preconditioning, and run a short
+        # (<= 3 step, early-stopping) Koopmans-Davidson refinement only when the
+        # preconditioned trial vector has substantial novelty (>= asym_tol)
+        # outside the already-screened secant span Q.
+        if stationary_probe is not None and asym_tol is not None:
+            mo_energy_p, mdh_p, eval_hvec_fn = stationary_probe
+            stationary_probe = None
+            seed_pack = _prepare_stationary_probe_seed(
+                channels, U_blocks, U_list, T, H_sym, s1e,
+                mo_energy_p, float(mdh_p), asym_tol,
+            )
+            mo_energy_p = None
+            if seed_pack is not None:
+                q_cur, hd_flat, ch_meta, g_vo_0_list, d_u, mdh_safe = seed_pack
+                seed_pack = None
+                # WHY: Release local secant tangent/response buffers and MO
+                # channel views in this frame before invoking trial get_veff
+                # (caller state retains bounded outer history).
+                U_list = W_list = U_blocks = channels = None
+                dm_curr = f_curr = dm_hist = f_hist = None
+
+                def _unpack_q_blocks(q_flat):
+                    blks = []
+                    off_b = 0
+                    for sp_m, oi_m, vi_m, sh_m in ch_meta:
+                        sz = int(sh_m[0] * sh_m[1])
+                        blks.append((sp_m, oi_m, vi_m, q_flat[off_b : off_b + sz].reshape(sh_m)))
+                        off_b += sz
+                    return blks
+
+                def _subspace_eig(qb_list, wb_list):
+                    nb_l = len(qb_list)
+                    h_gpu = cp.empty((nb_l, nb_l), dtype=cp.float64)
+                    for r_i in range(nb_l):
+                        for c_j in range(nb_l):
+                            h_gpu[r_i, c_j] = cp.vdot(qb_list[r_i], wb_list[c_j]).real
+                    h_sub_l = cp.asnumpy(h_gpu)
+                    return np.linalg.eigh(0.5 * (h_sub_l + h_sub_l.T))
+
+                q_basis = []
+                w_basis = []
+                w_centered = []
+                max_ref = 3
+                for ref_k in range(max_ref):
+                    q_blocks = _unpack_q_blocks(q_cur)
+                    w_cur = eval_hvec_fn(q_blocks, g_vo_0_list)
+                    q_blocks = None
+                    q_basis.append(q_cur)
+                    w_basis.append(w_cur)
+                    w_centered.append(False)
+                    nb = len(q_basis)
+                    ev_r, ec_r = _subspace_eig(q_basis, w_basis)
+                    lam_r = float(ev_r[0])
+                    # WHY: Forward finite difference (g(+eps*q) - g(0))/eps has an
+                    # O(eps) cubic truncation bias that flips sign under q -> -q.
+                    # Only inside the narrow threshold band |lam_r - neg_tol| <= eps,
+                    # upgrade uncentered basis vectors via 0.5*(w(+q) - w(-q)) so
+                    # shallow saddles near neg_tol are strictly sign-invariant at
+                    # zero cost on normal minima or deep saddles.
+                    cd_band = float(getattr(eval_hvec_fn, 'eps_fd', 3.0 * abs(float(neg_tol))))
+                    if neg_tol is not None and abs(lam_r - neg_tol) <= cd_band:
+                        did_center = False
+                        for idx_c in range(nb):
+                            if not w_centered[idx_c]:
+                                neg_blks = _unpack_q_blocks(-q_basis[idx_c])
+                                w_neg = eval_hvec_fn(neg_blks, g_vo_0_list)
+                                neg_blks = None
+                                w_basis[idx_c] = 0.5 * (w_basis[idx_c] - w_neg)
+                                w_neg = None
+                                w_centered[idx_c] = True
+                                did_center = True
+                        if did_center:
+                            ev_r, ec_r = _subspace_eig(q_basis, w_basis)
+                            lam_r = float(ev_r[0])
+                    c_r = ec_r[:, 0]
+                    v_r = sum(float(c_r[j]) * q_basis[j] for j in range(nb))
+                    if lam_r < neg_tol:
+                        g_dot = 0.0
+                        out_blks = []
+                        off_t = 0
+                        for (sp_m, oi_m, vi_m, sh_m), gv0 in zip(ch_meta, g_vo_0_list):
+                            sz = int(sh_m[0] * sh_m[1])
+                            vc = v_r[off_t : off_t + sz].reshape(sh_m)
+                            off_t += sz
+                            g_dot += float(cp.vdot(gv0, vc).real)
+                            out_blks.append((sp_m, oi_m, vi_m, vc))
+                        sgn_r = -1.0 if g_dot > 0.0 else 1.0
+                        vnrm = max(float(cp.linalg.norm(v_r)), 1.0e-30)
+                        scale_r = sgn_r / vnrm
+                        return lam_r, 0.0, [(sp_m, oi_m, vi_m, scale_r * vc) for sp_m, oi_m, vi_m, vc in out_blks]
+                    if (
+                        (ref_k + 1 >= max_ref)
+                        or (lam_r >= asym_tol * d_u)
+                        or (ref_k >= 1 and lam_r >= 0.5 * asym_tol * d_u)
+                    ):
+                        break
+                    w_r = sum(float(c_r[j]) * w_basis[j] for j in range(nb))
+                    res_r = w_r - lam_r * v_r
+                    z_next = res_r / cp.maximum(hd_flat - min(lam_r, 0.0), mdh_safe)
+                    for qp in q_basis:
+                        z_next = z_next - float(cp.vdot(qp, z_next).real) * qp
+                    znorm = float(cp.linalg.norm(z_next))
+                    if znorm <= 1.0e-12:
+                        break
+                    q_cur = z_next / znorm
         return lam_min, asym_ratio, None
     coeff = T @ ritz_vecs[:, 0]
 
@@ -1356,6 +1654,8 @@ def _continue_with_gdm(
     return_details=False,
     solver_tag='SSSCF_FAST',
     final_chk_box=None,
+    prev_e_entry=None,
+    prev_dm_entry=None,
 ):
     """Continue SCF from an existing idempotent orbital state using
     ``gpu4pyscf.scf.gdm`` primitives while preserving tagged ``vhf`` and
@@ -1911,6 +2211,7 @@ def _continue_with_gdm(
                 break
 
         best_ls_state = None
+        prev_dm_entry = None
         previous_e_tot = e_tot
         e_tot = float(line_search_energy)
         mo_coeff = line_search_mo_coeff
@@ -1961,10 +2262,15 @@ def _continue_with_gdm(
             )
     elif (not converged) and gdm_cycles == 0 and last_hook_step < 0:
         grad_final = _public_grad_norm(mo_coeff, fock, float(cp.linalg.norm(packed_grad(mo_coeff, fock))))
-        if cycle_offset == 0:
+        if cycle_offset == 0 or prev_e_entry is not None:
+            # With no accepted GDM step, report the kick or rollback itself.
+            # Its previous density and energy must describe the same SCF state.
+            last_e_0 = e_tot if prev_e_entry is None else prev_e_entry
+            if prev_e_entry is not None:
+                dm_prev_hook = prev_dm_entry
             gdm_cycles = 1
             converged = _eval_gdm_step_hooks(
-                1, mo_energy, mo_coeff, fock, vhf, e_tot, e_tot, grad_final
+                1, mo_energy, mo_coeff, fock, vhf, e_tot, last_e_0, grad_final
             )
         elif has_conv_hook:
             dm_cur = asarray(mf.make_rdm1(mo_coeff, mo_occ))
@@ -2437,6 +2743,26 @@ def _kernel(
         # (norm_gorb <= g_local with >= 2 history steps) and on SSSCF_FAST also
         # immediately upon raw convergence (>= 1 history step) so fast-converging
         # small-basis saddles cannot slip past early cycles.
+        curv_tol = -1.5e-4
+        eps_fd = 1.0e-3
+
+        def _eval_stationary_dir_curv(q_blocks, g_vo_0_list):
+            with _preserve_mf_state(mf):
+                mc_p = rot_fn(mo_coeff, q_blocks, angle_rad=eps_fd)
+                dm_p = mf.make_rdm1(mc_p, mo_occ)
+                vhf_p = mf.get_veff(mol, dm_p)
+                fk_p = _get_unshifted_fock(mf, h1e, s1e, vhf_p, asarray(dm_p))
+            w_parts = []
+            for (sp_b, oi_b, vi_b, _xb), g_vo_0 in zip(q_blocks, g_vo_0_list):
+                c_p = cp.asarray(mc_p[sp_b]) if sp_b is not None else cp.asarray(mc_p)
+                f_p = cp.asarray(fk_p[sp_b]) if sp_b is not None else cp.asarray(fk_p)
+                g_vo_p = c_p[:, vi_b].conj().T @ (f_p @ c_p[:, oi_b])
+                w_parts.append(((g_vo_p - g_vo_0) / eps_fd).ravel())
+            mc_p = dm_p = vhf_p = fk_p = None
+            return cp.concatenate(w_parts)
+
+        _eval_stationary_dir_curv.eps_fd = eps_fd
+
         curv_reason = None
         x_neg_blocks = None
         if (norm_gorb <= g_local and len(dm_hist) >= 2) or (
@@ -2444,13 +2770,28 @@ def _kernel(
         ):
             # INVARIANT: Keep mid-trajectory secant floor at 2e-3 Ha (loosening
             # to 5e-3 misses ct_I_O3 FAST saddle) and -1.5e-4 Ha at stationarity.
-            lam_tol = -1.5e-4 if raw_conv_hit else -max(2.0e-3, norm_gorb)
+            lam_tol = curv_tol if raw_conv_hit else -max(2.0e-3, norm_gorb)
+            stat_probe = (
+                (None, minimal_diagonal_hessian, _eval_stationary_dir_curv)
+                if (
+                    screen_subh_on_raw_conv
+                    and raw_conv_hit
+                    and eff_sym_seed > 0.0
+                    and kick_angle > 0.0
+                    and (not _has_nonzero_level_shift(mf.level_shift))
+                    and (state['diis_cycles'] + state['gdm_cycles']) < max_cycle
+                    and _can_handoff_to_gdm(occ_np, mo_coeff, fock_raw)
+                )
+                else None
+            )
             lam4, asym_ratio, x_neg = subspace_hessian_ritz_gpu(
                 mo_coeff, mo_occ, s1e, dm, fock_raw, dm_hist, f_hist,
                 m_max=subspace_size,
                 min_hist=1 if (screen_subh_on_raw_conv and raw_conv_hit) else 2,
                 neg_tol=lam_tol, asym_tol=asym_max,
+                stationary_probe=stat_probe,
             )
+            stat_probe = None
             if lam4 is not None and asym_ratio < asym_max and lam4 < lam_tol:
                 curv_reason = f'subh_lam4({lam4:.4f})'
                 x_neg_blocks = x_neg
@@ -2495,6 +2836,27 @@ def _kernel(
                 if has_conv_hook
                 else bool(abs(e_tot - last_e) < relaxed_ctol or norm_gorb < relaxed_gtol)
             )
+            if (
+                conv_hit
+                and screen_subh_on_raw_conv
+                and eff_sym_seed > 0.0
+                and kick_angle > 0.0
+                and len(dm_hist) >= 1
+                and (state['diis_cycles'] + state['gdm_cycles']) < max_cycle
+                and _can_handoff_to_gdm(occ_np, mo_coeff, fock_raw)
+            ):
+                lam_ls, asym_ls, x_ls = subspace_hessian_ritz_gpu(
+                    mo_coeff, mo_occ, s1e, dm, fock_raw, dm_hist, f_hist,
+                    m_max=subspace_size, min_hist=1,
+                    neg_tol=curv_tol, asym_tol=asym_max,
+                    stationary_probe=(None, minimal_diagonal_hessian, _eval_stationary_dir_curv),
+                )
+                if lam_ls is not None and asym_ls < asym_max and lam_ls < curv_tol:
+                    curv_reason = f'subh_lam4({lam_ls:.4f})'
+                    x_neg_blocks = x_ls
+                    conv_hit = False
+                x_ls = None
+        _eval_stationary_dir_curv = None
 
         def _emit_step(final_conv):
             if dump_chk:
@@ -2532,6 +2894,8 @@ def _kernel(
                     stag_count = 0
                     continue
                 break
+            if (not _has_nonzero_level_shift(mf.level_shift)) and fock_raw is not None:
+                _commit_physical_semicanonical_orbitals(mf, state, fock_raw)
             state['scf_conv'] = True
             _emit_step(True)
             break
@@ -2611,17 +2975,7 @@ def _kernel(
             # warmup Fock matrices can pull ODIIS back across the basin boundary.
             if (state['diis_cycles'] + state['gdm_cycles']) < max_cycle:
                 state['final_chk_dumped'][0] = False
-            if diis_obj is not None:
-                if owned_diis:
-                    diis_obj.reset()
-                    diis_obj.Corth = x_orth
-                    if getattr(diis_obj, '_corth_driver_owned', False):
-                        diis_obj._corth_obj = x_orth
-                    diis_obj._e0 = float(g_etot)
-                elif hasattr(diis_obj, 'begin_trajectory'):
-                    # Preserve caller-supplied Pulay history while dropping
-                    # pre-warmup ODA/BB2 transient state across the GDM jump.
-                    diis_obj.begin_trajectory(float(g_etot))
+            _reset_hybrid_diis(diis_obj, owned_diis, x_orth, g_etot)
             state['fock_last'] = None
             dm_hist.clear()
             f_hist.clear()
@@ -2674,6 +3028,7 @@ def _kernel(
                     mc_s, me_s, mo_s, fk_s, vhf_s, e_s = mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot
 
             log.info('%s switching to GDM at cycle %d (%s)', solver_tag, state['diis_cycles'], reason)
+            entry_changed_gdm = bool(kick_descended or (mc_s is not mo_coeff))
             subh_unresolved = (curv_reason is not None) and (not kick_descended)
             e_unresolved_ref = float(e_tot)
             defer_gdm_emit = bool(has_probe_guard or subh_unresolved)
@@ -2683,6 +3038,7 @@ def _kernel(
             dm_hist.clear()
             f_hist.clear()
             state['best_state'] = None
+            prev_dm_entry = dm if entry_changed_gdm and (has_conv_hook or has_cb) else None
             state['dm'] = None
             state['vhf'] = None
             state['fock_raw'] = None
@@ -2707,8 +3063,8 @@ def _kernel(
             # INVARIANT: Keep 1e-4 on Cycle-1 warmup (raising globally destroys
             # anisotropic 1/gap multi-min basin selection); apply 0.02 floor only here.
             mdh_handoff = max(float(minimal_diagonal_hessian), 0.02)
-            gdm_in = [mc_s, me_s, mo_s, fk_s, vhf_s, fock_last_gdm]
-            mc_s = me_s = mo_s = fk_s = vhf_s = fock_last_gdm = None
+            gdm_in = [mc_s, me_s, mo_s, fk_s, vhf_s, fock_last_gdm, prev_dm_entry]
+            mc_s = me_s = mo_s = fk_s = vhf_s = fock_last_gdm = prev_dm_entry = None
             g_conv, g_etot, g_me, g_mc, g_mo, gdm_cyc, fk_g, vhf_g, pending_emit = _continue_with_gdm(
                 mf,
                 gdm_in.pop(0),
@@ -2741,6 +3097,8 @@ def _kernel(
                 return_details=True,
                 solver_tag=solver_tag,
                 final_chk_box=state['final_chk_dumped'],
+                prev_e_entry=e_unresolved_ref if entry_changed_gdm else None,
+                prev_dm_entry=gdm_in.pop(0),
             )
             state['scf_conv'] = bool(g_conv)
             state['e_tot'] = float(g_etot)
@@ -2778,7 +3136,6 @@ def _kernel(
                     and subh_unresolved
                     and state['e_tot'] >= e_unresolved_ref - max(conv_tol, 1.0e-9)
                 ):
-                    curv_tol = -1.5e-4
                     curv_loc = -1.0
                     if x_neg_blocks is not None:
                         uhf_cur = _is_uhf_coeff(g_mc)
@@ -3007,8 +3364,8 @@ class _HybridSCFBase:
 
 class SSSCF_FAST(_HybridSCFBase):
     """Wrapper around a molecular GPU4PySCF SCF object running ``ODIIS`` with
-    zero-extra-``get_veff`` symmetry-seeded Grassmannian subspace-Hessian and
-    stagnation/step handoff to native GDM.
+    symmetry-seeded Grassmannian subspace-Hessian screening and stagnation/step
+    handoff to native GDM.
     """
 
     _solver_name = 'SSSCF_FAST'
@@ -3051,10 +3408,12 @@ def ssscf_fast(mf, break_symmetry=True, symmetry_seed=0.015, symmetry_seed_k=8):
     Args:
         mf: Molecular GPU4PySCF RHF/RKS or UHF/UKS object.
         break_symmetry: If True (default), apply a deterministic Cycle-1
-            frontier orbital rotation of angle ``symmetry_seed`` rad so
-            symmetry-locked saddle points are exposed to ``subh_lam4`` at 0 extra
-            ``get_veff``. Set False (or ``symmetry_seed=0.0``) to strictly preserve
-            initial symmetry.
+            frontier orbital rotation of angle ``symmetry_seed`` rad (at 0 extra
+            Cycle-1 ``get_veff``) so symmetry-locked saddle points are exposed to
+            ``subh_lam4`` screening (0 extra ``get_veff`` mid-run, with targeted
+            stationary refinement when singlet-locked: up to 3 Davidson steps,
+            or 6 extra ``get_veff`` calls including central differences). Set
+            False (or ``symmetry_seed=0.0``) to strictly preserve initial symmetry.
         symmetry_seed: Frontier rotation angle in radians (default 0.015).
         symmetry_seed_k: Number of frontier occ/virt orbitals per side (default 8).
     """
