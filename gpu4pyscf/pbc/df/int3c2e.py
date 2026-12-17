@@ -26,6 +26,7 @@ from pyscf.gto import (
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cupy_helper import (
     contract, asarray, transpose_sum, ndarray, empty_aligned,
     get_avail_mem)
@@ -560,7 +561,7 @@ class SRInt3c2eOpt:
         bvk_ncells = np.prod(self.bvkmesh)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            gout_width=GOUT_WIDTH, cache_cart_idx=True)
+            gout_width=GOUT_WIDTH, cache_cart_idx=True, short_range=False)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -601,6 +602,7 @@ class SRInt3c2eOpt:
         int3c2e_envs = self.int3c2e_envs
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
+        sr_desc = _get_rys_table(lmax + laux // 2 + 1)
         kern = libpbc.PBCsr_int3c2e_latsum23
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
@@ -627,7 +629,7 @@ class SRInt3c2eOpt:
             batch_img_offsets = img_offsets[p0:p1+1]
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(-self.omega),
+                ctypes.c_double(-self.omega), sr_desc,
                 ctypes.byref(int3c2e_envs),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -691,7 +693,7 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, auxcell.uniq_l_ctr, aux_batch_size)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            cache_cart_idx=True, gout_width=28, gout_ndim='k')
+            cache_cart_idx=True, gout_width=28, gout_ndim='k', short_range=False)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -718,6 +720,7 @@ class SRInt3c2eOpt:
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-self.omega),
+            _get_rys_table(lmax + laux // 2 + 1),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -769,7 +772,7 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, auxcell.uniq_l_ctr, aux_batch_size)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            cache_cart_idx=True, gout_width=29, gout_ndim='ij')
+            cache_cart_idx=True, gout_width=29, gout_ndim='ij', short_range=False)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -797,6 +800,7 @@ class SRInt3c2eOpt:
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-self.omega),
+            _get_rys_table(lmax + laux // 2 + 1),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -837,9 +841,9 @@ def _conc_locs(ao_loc1, ao_loc2):
     return cp.array(comp_loc, dtype=np.int32)
 
 def int3c2e_scheme(*, shm_size=SHM_SIZE, gout_width=None, gout_ndim='ijk',
-                   deriv=None, cache_cart_idx=False):
+                   deriv=None, cache_cart_idx=False, short_range=True):
     return mol_int3c2e_scheme(
-        short_range=True, shm_size=shm_size, gout_width=gout_width,
+        short_range=short_range, shm_size=shm_size, gout_width=gout_width,
         gout_ndim=gout_ndim, deriv=deriv, cache_cart_idx=cache_cart_idx)
 
 # This modified rcut estimation function will be available in pyscf-2.8 or newer

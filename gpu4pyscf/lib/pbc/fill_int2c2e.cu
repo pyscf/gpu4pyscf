@@ -20,6 +20,7 @@
 #include "gvhf-rys/vhf.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "pbc/recursion.cuh"
 
 #define THREADS         256
@@ -29,7 +30,7 @@
 #define L_AUX1          (L_AUX+1)
 
 __global__ static
-void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
+void pbc_int2c2e_kernel(double *out, RysTableDesc sr_desc, PBCIntEnvVars envs,
                         double omega, double lr_factor, double sr_factor,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
                         int *gout_stride_lookup)
@@ -62,8 +63,8 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
         li = bas[ish0*BAS_SLOTS+ANG_OF];
         lj = bas[jsh0*BAS_SLOTS+ANG_OF];
         nroots = (li + lj) / 2 + 1;
-        if (omega < 0) {
-            nroots *= 2; // omega < 0
+        if (omega < 0 && lr_factor != 0) {
+            nroots *= 2;
         }
         nao = envs.ao_loc[envs.nbas];
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
@@ -103,15 +104,8 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
             gout[n] = 0.;
         }
         __syncthreads();
-        int bas_ij;
-        if (pair_ij < shl_pair1) {
-            bas_ij = bas_ij_idx[pair_ij];
-        } else {
-            bas_ij = bas_ij_idx[shl_pair0];;
-            if (gout_id == 0) {
-                gx[gx_len] = 0;
-            }
-        }
+        bool active = pair_ij < shl_pair1;
+        int bas_ij = bas_ij_idx[active ? pair_ij : shl_pair0];
         int ish = bas_ij / nbas;
         int jsh = bas_ij % nbas;
         double *ri = env + bas[ish*BAS_SLOTS+PTR_BAS_COORD];
@@ -149,16 +143,27 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
                     gx[0] = cicj / (ai*aj*sqrt(aij));
                 }
                 double rr = Rpq[3*nsp_per_block];
-                rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
-                                nsp_per_block, gout_stride, gout_id);
+                if (sr_desc.table_2d != nullptr) {
+                    int r_used = 0;
+                    if (active) {
+                        r_used = sr_rys_roots_coop(nroots, theta, rr, omega, sr_desc,
+                                                   rw, nsp_per_block, gout_id, gout_stride, sr_factor);
+                    }
+                    if (!__syncthreads_or(r_used > 0)) {
+                        continue;
+                    }
+                } else {
+                    rys_roots_for_k(nroots, theta, rr, rw, omega, lr_factor, sr_factor,
+                                    nsp_per_block, gout_stride, gout_id);
+                }
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (gout_id == 0) {
-                        gx[gx_len*2] = rw[(irys*2+1)*nsp_per_block];
+                        gx[gx_len*2] = active ? rw[(irys*2+1)*nsp_per_block] : 0.;
                     }
-                    double rt = rw[ irys*2   *nsp_per_block];
+                    double rt = active ? rw[irys*2*nsp_per_block] : 0.;
                     vrr(gx, Rpq, ai, aj, rt, li, lj, gout_id, gout_stride, nsp_per_block);
-                    if (pair_ij < shl_pair1) {
+                    if (active) {
                         float div_nfi = c_div_nf[li];
 #pragma unroll
                         for (int n = 0; n < GOUT_WIDTH; ++n) {
@@ -175,7 +180,7 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
                 }
             }
         }
-        if (pair_ij < shl_pair1) {
+        if (active) {
             int *ao_loc = envs.ao_loc;
             size_t nao2 = nao * nao;
             int cell_id = jsh / envs.nbas;
@@ -196,16 +201,19 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
 }
 
 extern "C" {
-int fill_int2c2e(double *out, PBCIntEnvVars *envs,
+int fill_int2c2e(double *out, const RysTableDesc *sr_desc, PBCIntEnvVars *envs,
                  double omega, double lr_factor, double sr_factor, int shm_size,
                  int nbatches_shl_pair, int *shl_pair_offsets,
                  uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
 {
+    if (nbatches_shl_pair == 0) {
+        return 0;
+    }
     cudaFuncSetAttribute(pbc_int2c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int2c2e_kernel, blocks, threads, shm_size, stream,
-            out, *envs, omega, lr_factor, sr_factor,
+            out, sr_desc ? *sr_desc : RysTableDesc{}, *envs, omega, lr_factor, sr_factor,
             shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
