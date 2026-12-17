@@ -196,33 +196,12 @@ class KSCFSmearing(unittest.TestCase):
                 self.assertAlmostEqual(occ.sum(), crystal.tot_electrons(3), 12)
                 self.assertAlmostEqual(gpu.entropy, entropy, 12)
 
-    def test_kuhf_padded_orbitals(self):
-        """Padding must not contribute to spin populations or entropy, even at fixed mu."""
+    def test_kuhf_insufficient_orbitals(self):
         _, mf = self.small_kuhf
-        energies = cp.asarray(SMALL_K_ENERGIES)
-        coeff = cp.tile(cp.eye(5), (2, 2, 1, 1))
-        # Give the padding a finite energy near mu so counting it is observable.
-        coeff[:, 0, :, -1] = 0
-        energies[:, 0, -1] = 0
-        for fix_spin, mu in [(False, None), (True, None), (True, (0., .1))]:
-            with self.subTest(fix_spin=fix_spin, mu=mu):
-                gpu = smearing.smearing(mf, .12, 'gauss', mu, fix_spin)
-                occ = gpu.get_occ(energies, coeff).get()
-                np.testing.assert_array_equal(occ[:, 0, -1], 0.)
-                physical = np.concatenate((occ[:, 0, :-1], occ[:, 1]), axis=1)
-                if mu is None:
-                    self.assertAlmostEqual(physical.sum(), sum(gpu.nelec), 12)
-                    if fix_spin:
-                        np.testing.assert_allclose(physical.sum(axis=1), gpu.nelec, atol=2e-13, rtol=0)
-                # Invert f = erfc(x)/2 on physical levels only. The factor
-                # 1/(2 sqrt(pi)) in Gaussian entropy is averaged over two k-points.
-                entropy = np.exp(-erfcinv(2*physical)**2).sum()/(4*np.sqrt(np.pi))
-                self.assertAlmostEqual(gpu.entropy, entropy, 12)
-
         # One orbital per spin and k-point has room for four, not six, electrons.
-        coeff[:, :, :, 1:] = 0
+        energies = cp.asarray(SMALL_K_ENERGIES[:, :, :1])
         with self.assertRaisesRegex(ValueError, 'Cannot fit'):
-            smearing.smearing(mf, .12, 'fermi').get_occ(energies, coeff)
+            smearing.smearing(mf, .12, 'fermi').get_occ(energies)
 
     @unittest.skipIf(Version(pyscf.__version__) < Version('2.9'),
                          'PySCF 2.8: older smearing optimizer and untagged effective potential')

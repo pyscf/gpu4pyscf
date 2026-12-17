@@ -79,10 +79,12 @@ def _smearing_optimize(f_occ, mo_es, nocc, sigma):
         return np.inf, np.ones_like(mo_es)
 
     if nocc == int(nocc):
-        # For the n lowest levels L and the remaining levels U, sum(f) = n
-        # is equivalent to sum_U(f) = sum_L(1-f). This partition is only for
-        # evaluating the residual; it does not force integer occupations or
-        # break a degeneracy at the filling index.
+        # For two electrons in [-5, -1, 1, 2] Ha with Fermi smearing
+        # (sigma = 0.01 Ha), the old bisection returned mu = 0.1875 Ha.
+        # The levels at -1 and +1 dominate, so mu should be nearly zero.
+        # But sum(f) rounds to 2 at both values, so bisection stopped early.
+        # Instead, balance electrons above the gap against holes below it
+        # in log space to retain the tiny differences lost in the sum.
         n = int(nocc)
         energies = np.partition(mo_es, n)
         filled, empty = energies[:n], energies[n:]
@@ -96,9 +98,6 @@ def _smearing_optimize(f_occ, mo_es, nocc, sigma):
             return log_ndtr(np.sqrt(2.) * x)
 
         def rootfn(m):
-            # In a wide gap sum(f) rounds to n over a range of mu. Comparing
-            # log populations retains the asymmetry of the two band edges
-            # even if both populations underflow in ordinary arithmetic.
             electrons = logsumexp(log_occ((m - empty) / sigma))
             holes = logsumexp(log_occ((filled - m) / sigma))
             return electrons - holes
