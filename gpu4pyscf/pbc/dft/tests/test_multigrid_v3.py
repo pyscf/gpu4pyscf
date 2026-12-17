@@ -649,7 +649,7 @@ class KnownValues(unittest.TestCase):
         coords = cell.atom_coords() + np.array([[1., -2., 0.], [-1., 1., 0.]]).dot(a)
         coords[:,2] -= 2.5
         slab.set_geom_(coords, unit='Bohr')
-        wrap_Ls = multigrid._wrap_atoms_into_cell(slab.copy())
+        wrap_Ls = multigrid._get_wrap_Ls(slab)
         assert abs(wrap_Ls - np.array([[1., -2., 0.], [-1., 1., 0.]]).dot(a)).max() < 1e-12
 
         shifted = cell.copy()
