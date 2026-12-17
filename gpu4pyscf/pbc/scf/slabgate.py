@@ -24,6 +24,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.pbc.scf.slabdipole import (
     _slab_length, _dipole_grids, _slab_charge, _sawtooth)
 from gpu4pyscf.pbc.lib.kpts_helper import _normalize_kpts
+from gpu4pyscf.pbc.scf._occupations import fermi_occupations
 
 
 # Dipole-plane separation as a fraction of the cell length along z.
@@ -56,11 +57,11 @@ def gate_charge(mf, zgate=None, barrier=False, barrier_start=None,
     set cell.charge = nkpts*q when changing the k mesh.
 
     For RKS/KRKS with spin=0, fractional_electrons=True enables real electron
-    counts and requires an explicit cell.nelectron. In this mode cell.charge is PER
-    PRIMITIVE CELL, and cell.nelectron + cell.charge must equal the sum of
-    effective ionic charges. For example, after building an 8-valence-electron
-    cell, set cell.charge = .3 and cell.nelectron = 7.7. No input is changed
-    automatically. Setting cell.nelectron alone does not enable this mode.
+    counts derived from cell.charge PER PRIMITIVE CELL. For example, after
+    building an 8-valence-electron cell, set cell.charge = .3 for 7.7 electrons.
+    There is no need to set cell.nelectron, and the cell is not modified.
+    An existing explicit cell.nelectron is accepted if consistent with the
+    effective ionic charges minus cell.charge; it does not enable this mode.
     Occupations are filled globally at zero temperature, sharing any frontier
     degeneracy, or obtained with Fermi/Gaussian smearing at fixed electron
     number. Both orders of applying gate_charge and smearing are supported.
@@ -129,7 +130,7 @@ def gate_charge(mf, zgate=None, barrier=False, barrier_start=None,
             When barrier=True, the interval must contain zgate strictly
             inside and, in 3D, cover the entire dipole return region.
         fractional_electrons: Enable real per-cell electron counts (default:
-            False). Requires explicit, consistent cell.nelectron and cell.charge.
+            False). The target is the effective ionic charge minus cell.charge.
             Integer targets are also supported. When reapplying gate_charge to
             an enabled object, pass True again; use a new SCF object to disable.
         barrier_height: Plateau height in Hartree (default: .05 = .1 Ry).
@@ -142,9 +143,9 @@ def gate_charge(mf, zgate=None, barrier=False, barrier_start=None,
     No translation-force subtraction is made for this external field.
 
     In 3D, the dipole correction is added automatically to cancel the periodic
-    residual field. An existing dipole addon is reused and its cut,
-    width and z0 are reset to the Brumme convention. In particular,
-    z0 = (cut+L/2) % L makes Eq. (7) vanish without a constant shift.
+    residual field. An existing dipole addon is reused and its cut and
+    width are reset to the Brumme convention. The potential zero is chosen
+    automatically at (cut+L/2) % L, without a constant shift.
     Its total dipole includes the sheet; the barrier does not contribute.
     The sheet's dipole contribution has no atomic position derivative when
     its charge, position and the dipole geometry are fixed.
@@ -175,8 +176,7 @@ def gate_charge(mf, zgate=None, barrier=False, barrier_start=None,
     else:
         charge = mf.cell.charge
         if not np.isfinite(charge) or charge != round(charge):
-            raise ValueError('Fractional gate charge requires fractional_electrons=True '
-                             'and an explicit cell.nelectron')
+            raise ValueError('Fractional gate charge requires fractional_electrons=True')
         if mf.cell._nelectron is not None:
             nelectron = float(mf.cell.nelectron)
             if nelectron != round(nelectron):
@@ -263,9 +263,7 @@ def gate_charge(mf, zgate=None, barrier=False, barrier_start=None,
         return mf
     # Mark the compensating gate before checking the slab's net charge.
     # The dipole factory adds its mixin only if absent, and resets parameters.
-    # z0 = (cut+L/2) % L vanish the dipole potential constant shift.
-    return slab_dipole_correction(mf, cut=cut,
-                                  width=dipole_width, z0=(cut+length/2) % length)
+    return slab_dipole_correction(mf, cut=cut, width=dipole_width)
 
 
 def _sheet_potential(z, zgate, length, area, charge, deriv=0, dimension=3):
@@ -476,14 +474,15 @@ class SlabGateCharge:
 
 # TODO: this may be applied to normal SCF calculations as well.
 def _check_nelectron(cell):
-    if cell._nelectron is None:
-        raise ValueError('Set cell.nelectron explicitly for fractional gate occupations')
-    nelectron = float(cell.nelectron)
     charge = float(cell.charge)
-    if not np.isfinite(nelectron) or nelectron < 0 or not np.isfinite(charge):
+    nelectron = float(cell.atom_charges().sum()) - charge
+    if not np.isfinite(nelectron) or nelectron < 0:
         raise ValueError('Gate electron number must be finite and nonnegative')
-    if abs(nelectron + charge - cell.atom_charges().sum()) > 1e-9:
-        raise ValueError('cell.nelectron and cell.charge must match per primitive cell')
+    # Retain explicit, consistent counts from older inputs without mutating Cell.
+    if cell._nelectron is not None:
+        explicit = float(cell.nelectron)
+        if not np.isfinite(explicit) or abs(explicit - nelectron) > 1e-9:
+            raise ValueError('cell.nelectron and cell.charge must match per primitive cell')
     if cell.spin != 0:
         raise NotImplementedError('Fractional gate occupations require spin=0 RKS/KRKS')
     return nelectron
@@ -541,30 +540,33 @@ class GateFractionalOccupations:
         if mo_energy is None:
             mo_energy = self.mo_energy
         energies = cp.asnumpy(mo_energy)
-        # Do not use Cell.tot_electrons(nkpts): it rounds the explicit count.
+        # Do not use Cell.tot_electrons(nkpts): it rounds the electron count.
         target = nelectron * nkpts
         if not 0 <= target <= 2 * energies.size:
             raise ValueError('Electron number exceeds the available orbital capacity')
         sigma = getattr(self, 'sigma', None)
         method = getattr(self, 'smearing_method', None)
         if sigma and method:
+            if not np.isfinite(sigma) or sigma < 0:
+                raise ValueError('Gate smearing requires a finite positive sigma')
             if method.lower() == 'fermi':
-                f_occ = smearing._fermi_smearing_occ
+                mu, occ, self.entropy = fermi_occupations(
+                    energies.reshape(nkpts, -1), nelectron, sigma)
+                occ = occ.reshape(energies.shape)
             elif method.lower() == 'gaussian':
-                f_occ = smearing._gaussian_smearing_occ
+                if target == 0 or target == 2 * energies.size:
+                    occ = np.full_like(energies, 0. if target == 0 else 2., dtype=float)
+                    mu = -np.inf if target == 0 else np.inf
+                    self.entropy = 0.
+                else:
+                    mu, occ = smearing._smearing_optimize(
+                        smearing._gaussian_smearing_occ, energies.ravel(), target / 2, sigma)
+                    self.entropy = 2 * self._get_entropy(energies.ravel(), occ, mu) / nkpts
+                    occ = (2 * occ).reshape(energies.shape)
             else:
                 raise ValueError('Gate smearing supports fermi or gaussian')
-            if target == 0 or target == 2 * energies.size:
-                occ = np.full_like(energies, 0. if target == 0 else 2., dtype=float)
-                self.entropy = 0.
-            else:
-                # Reuse the solver, replacing KRKS's (N+1)//2 by real N/2.
-                mu, occ = smearing._smearing_optimize(
-                    f_occ, energies.ravel(), target / 2, sigma)
-                self.entropy = 2 * self._get_entropy(energies.ravel(), occ, mu) / nkpts
-                occ = (2 * occ).reshape(energies.shape)
-                logger.info(self, '    sigma = %g  Optimized mu = %.12g  entropy = %.12g',
-                            sigma, mu, self.entropy)
+            logger.info(self, '    sigma = %g  Optimized mu = %.12g  entropy = %.12g',
+                        sigma, mu, self.entropy)
         else:
             occ = _zero_temperature_occ(energies, target)
             if hasattr(self, 'entropy'):

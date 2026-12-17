@@ -23,13 +23,16 @@ from gpu4pyscf.pbc.scf.addons import gate_charge
 from gpu4pyscf.pbc.scf.slabdipole import _slab_charge
 
 
-def make_fcp():
+def make_fcp(coords=None):
     cell = gto.M(
         a=np.diag([7., 8., 18.]), unit='Bohr',
         atom='H 3 3 7.; H 3.2 3 8.4',
         basis='gth-szv', pseudo='gth-pade',
         mesh=[15, 15, 35], precision=1e-9, verbose=0)
+    if coords is not None:
+        cell.set_geom_(coords, unit='Bohr')
     mf = dft.KRKS(cell, cell.make_kpts([2, 1, 1]), xc='lda,vwn')
+    mf.grids = dft.UniformGrids(cell)
     mf = gate_charge(mf, zgate=12., gate_side=1, barrier=False)
     mf.chkfile = None
     mf.conv_tol = 1e-10
@@ -137,6 +140,37 @@ class KnownValues(unittest.TestCase):
         calc.evaluate(2.1-step)
         minus = calc.e_free
         self.assertAlmostEqual((plus-minus)/(2*step), mu, delta=2e-5)
+
+    def test_grand_potential_force(self):
+        calc = make_fcp()
+        calc.mf.conv_tol = 1e-11
+        calc.mf.conv_tol_grad = 1e-7
+        calc.mu = calc.evaluate(2.1)
+        calc.conv_tol = 1e-8
+        calc.kernel(nelec=2.1)
+        gradient = calc.Gradients().kernel()
+        with self.assertRaises(NotImplementedError):
+            calc.Gradients().get_stress()
+
+        coords = calc.mf.cell.atom_coords()
+        # Reconverge N at every displaced geometry at the SAME target mu.
+        # Hold the lattice, grid, gate and dipole planes fixed.
+        for step in (2e-3, 1e-3):
+            energies = []
+            for sign in (1, -1):
+                displaced = coords.copy()
+                displaced[1, 2] += sign*step
+                trial = make_fcp(displaced)
+                trial.mu = calc.mu
+                trial.conv_tol = calc.conv_tol
+                trial.mf.conv_tol = calc.mf.conv_tol
+                trial.mf.conv_tol_grad = calc.mf.conv_tol_grad
+                trial.empirical_start = True
+                trial.nelec_bounds = (1.8, 2.4)
+                energies.append(trial.kernel(nelec=calc.nelec, dm0=calc.dm))
+                self.assertLess(abs(trial.mu_eff-calc.mu), trial.conv_tol)
+            self.assertAlmostEqual((energies[0]-energies[1])/(2*step),
+                                   gradient[1, 2], delta=3e-5)
 
     def test_outer_loop(self):
         calc = make_fcp()

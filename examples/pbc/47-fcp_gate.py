@@ -93,3 +93,9 @@ print('eta, Lambda (Ha):', calc.eta, calc.shift)
 print('Total energy (Ha):', calc.e_tot)
 print('Helmholtz free energy (Ha):', calc.e_free)
 print('Grand potential (Ha):', calc.e_grand)
+
+# Forces differentiate the grand potential at fixed mu, cell and gate.
+# Recreate and converge FCP after changing the geometry; no scanner is provided.
+g = calc.nuc_grad_method().kernel()
+print('Nuclear gradient (Hartree/Bohr):')
+print(g)

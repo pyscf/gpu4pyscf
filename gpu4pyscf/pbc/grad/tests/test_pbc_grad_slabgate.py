@@ -76,7 +76,7 @@ class KnownValues(unittest.TestCase):
         cell = make_cell(charge=0)
 
         def build(c):
-            return slab_dipole_correction(make_mf(c), cut=10.4, z0=21.4, width=2.)
+            return slab_dipole_correction(make_mf(c), cut=10.4, width=2.)
 
         mf = build(cell)
         dm = mf.get_init_guess()
