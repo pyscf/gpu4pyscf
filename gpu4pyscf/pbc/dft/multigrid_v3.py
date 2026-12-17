@@ -2036,7 +2036,7 @@ def get_veff_ip1(
         xc_code, dm_kpts, kpts, with_j, with_pseudo_vloc_orbital_derivative)
     return grad * nkpts
 
-def _wrap_atoms_into_cell(cell):
+def _get_wrap_phase(cell):
     a = cell.lattice_vectors()
     coords = cell.atom_coords()
     shift = np.floor(coords.dot(np.linalg.inv(a)) + 1e-9)
@@ -2044,9 +2044,6 @@ def _wrap_atoms_into_cell(cell):
     if not shift.any():
         return None
     wrap_Ls = shift.dot(a)
-    coords = coords - wrap_Ls
-    for ia, ptr in enumerate(cell._atm[:,PTR_COORD]):
-        cell._env[ptr:ptr+3] = coords[ia]
     return wrap_Ls
 
 def _wrap_phase(ni, kpts):
@@ -2106,7 +2103,11 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         cell = self.sorted_cell = SortedGTO.from_cell(
             self.cell, decontract=True, diffuse_cutoff=1e200)
         assert cell.uniq_l_ctr[:,0].max() <= LMAX
-        self._wrap_Ls = _wrap_atoms_into_cell(cell)
+        self._wrap_Ls = _get_wrap_phase(cell)
+        if self._wrap_Ls is not None:
+            coords = coords - wrap_Ls
+            ptr = cell._atm[:,PTR_COORD]
+            cell._env[ptr[:,None] + np.arange(3)] = coords
 
         self.xctype = xctype
         self.bvkmesh = bvkmesh
