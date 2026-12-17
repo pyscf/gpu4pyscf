@@ -114,7 +114,7 @@ void _store_vj(double *out, double *vj_cache, int li, int lj, size_t nao,
 
 __global__ static
 void contract_int3c2e_dm_kernel(double *out, double *dm, int n_dm, int naux,
-                                RysIntEnvVars envs, int *shl_pair_offsets,
+                                RysIntEnvVars envs, RysDesc rys, int *shl_pair_offsets,
                         uint32_t *bas_ij_idx, int *gout_stride_lookup)
 {
     setup_context();
@@ -281,7 +281,7 @@ while (dm_id0 < n_dm) {
                 if (gout_id == 0) {
                     gx[gx_len] = env[ck+kp] / (aij*ak*sqrt(aij+ak));
                 }
-                rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block,
+                rys_roots(rys, nroots, theta, rr, rw, nst_per_block,
                              gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
@@ -360,7 +360,7 @@ while (dm_id0 < n_dm) {
 
 __global__ static
 void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int naux,
-                                    RysIntEnvVars envs, int *shl_pair_offsets,
+                                    RysIntEnvVars envs, RysDesc rys, int *shl_pair_offsets,
                                     uint32_t *bas_ij_idx, int *ksh_offsets,
                                     int *gout_stride_lookup)
 {
@@ -531,7 +531,7 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
                         if (gout_id == 0) {
                             gx[gx_len] = ck[kp] / (aij*ak*sqrt(aij+ak));
                         }
-                        rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block,
+                        rys_roots(rys, nroots, theta, rr, rw, nst_per_block,
                                      gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj;
@@ -569,7 +569,7 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
 
 extern "C" {
 int contract_int3c2e_dm(double *out, double *dm, int n_dm, int naux,
-                        RysIntEnvVars *envs, int shm_size,
+                        RysIntEnvVars *envs, const RysDesc *rys, int shm_size,
                         int nbas_aux, int nbatches_shl_pair, int *shl_pair_offsets,
                         uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
 {
@@ -577,7 +577,7 @@ int contract_int3c2e_dm(double *out, double *dm, int n_dm, int naux,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(contract_int3c2e_dm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( contract_int3c2e_dm_kernel, blocks, threads, shm_size, stream,
-        out, dm, n_dm, naux, *envs, shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
+        out, dm, n_dm, naux, *envs, *rys, shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in contract_int3c2e_dm: %s\n", cudaGetErrorString(err));
@@ -588,7 +588,7 @@ int contract_int3c2e_dm(double *out, double *dm, int n_dm, int naux,
 
 // contract('ijP,P->ij', int3c2e, auxvec)
 int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
-                            RysIntEnvVars *envs, int shm_size,
+                            RysIntEnvVars *envs, const RysDesc *rys, int shm_size,
                             int nbatches_shl_pair, int nbatches_ksh,
                             int *shl_pair_offsets, int *ksh_offsets,
                         uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
@@ -597,7 +597,7 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(contract_int3c2e_auxvec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( contract_int3c2e_auxvec_kernel, blocks, threads, shm_size, stream,
-        vj, auxvec, n_dm, naux, *envs, shl_pair_offsets, bas_ij_idx, ksh_offsets,
+        vj, auxvec, n_dm, naux, *envs, *rys, shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

@@ -27,7 +27,7 @@
 #define L_AUX1          (L_AUX+1)
 
 __global__ static
-void e_int2c2e_ip2_kernel(double *out, double *dm, PBCIntEnvVars envs,
+void e_int2c2e_ip2_kernel(double *out, double *dm, PBCIntEnvVars envs, RysDesc rys,
                           int *shl_pair_offsets, uint32_t *bas_ij_idx,
                           int *gout_stride_lookup)
 {
@@ -134,7 +134,7 @@ void e_int2c2e_ip2_kernel(double *out, double *dm, PBCIntEnvVars envs,
                 gx[0] = cicj / (ai*aj*sqrt(aij));
             }
             double rr = Rpq[3*nsp_per_block];
-            rys_roots(envs.rys, nroots, theta, rr, rw, nsp_per_block, gout_id, gout_stride);
+            rys_roots(rys, nroots, theta, rr, rw, nsp_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int stride_j = li + 3;
                 int i_1 =          nsp_per_block;
@@ -293,7 +293,7 @@ void e_int2c2e_ip2_kernel(double *out, double *dm, PBCIntEnvVars envs,
 }
 
 extern "C" {
-int e_int2c2e_ip2(double *out, double *dm, PBCIntEnvVars *envs,
+int e_int2c2e_ip2(double *out, double *dm, PBCIntEnvVars *envs, const RysDesc *rys,
                   int shm_size,
                   int nbatches_shl_pair, int *shl_pair_offsets,
                   uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
@@ -302,7 +302,7 @@ int e_int2c2e_ip2(double *out, double *dm, PBCIntEnvVars *envs,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(e_int2c2e_ip2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( e_int2c2e_ip2_kernel, blocks, threads, shm_size, stream,
-        out, dm, *envs,
+        out, dm, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

@@ -146,7 +146,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 1, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 1, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 1; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -331,7 +331,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 1, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 1, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 1; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -548,7 +548,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -809,7 +809,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -1176,7 +1176,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -1415,7 +1415,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -1782,7 +1782,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -2030,7 +2030,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -2370,7 +2370,7 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots(envs.rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
@@ -2538,7 +2538,7 @@ while (1) {
 }
 }
 
-int PBCrys_k_unrolled(RysIntEnvVars *envs, JKMatrix *kmat, BoundsInfo *bounds,
+int PBCrys_k_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKMatrix *kmat, BoundsInfo *bounds,
                     int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                     int *supcell_shl, int *Ts_ij_lookup,
                     int nimgs, int nimgs_uniq_pair, int nbas_cell0, int nao,

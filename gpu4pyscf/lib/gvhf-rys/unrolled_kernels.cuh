@@ -24,7 +24,7 @@
 // byte-identical to upstream.
 
 #define JKMATRIX_KERNEL_ARGS \
-    RysIntEnvVars envs, JKMatrix jk, BoundsInfo bounds, \
+    RysIntEnvVars envs, RysDesc rys, JKMatrix jk, BoundsInfo bounds, \
     float *q_cond_ij, float *q_cond_kl, float dm_penalty, \
     float *s_cond_ij, float *s_cond_kl, float *diffuse_exps, \
     uint32_t *pool, int *head
@@ -47,17 +47,17 @@
     DYNAMIC_SHARED_PTR(double, shared_memory);
 
 #define LAUNCH_JKMATRIX_KERNEL(KERNEL) { \
-    auto _rys_envs = *envs; auto _rys_jk = *jk; auto _rys_bounds = *bounds; \
+    auto _rys_envs = *envs; auto _rys_desc = *rys; auto _rys_jk = *jk; auto _rys_bounds = *bounds; \
     auto _rys_blocks = make_grid(workers, 1); \
     auto _rys_threads = make_block(nsq_per_block, gout_stride); \
     LAUNCH_KERNEL( KERNEL, _rys_blocks, _rys_threads, \
         (buflen)*sizeof(double), stream, \
-        _rys_envs, _rys_jk, _rys_bounds, q_cond_ij, q_cond_kl, \
+        _rys_envs, _rys_desc, _rys_jk, _rys_bounds, q_cond_ij, q_cond_kl, \
         dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps, pool, head); \
   }
 
 #define JKENERGY_KERNEL_ARGS \
-    RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds, \
+    RysIntEnvVars envs, RysDesc rys, JKEnergy jk, BoundsInfo bounds, \
     float *q_cond_ij, float *q_cond_kl, float dm_penalty, \
     float *s_cond_ij, float *s_cond_kl, float *diffuse_exps, \
     uint32_t *pool, double *dd_pool, int *head
@@ -80,12 +80,12 @@
     DYNAMIC_SHARED_PTR(double, shared_memory);
 
 #define LAUNCH_JKENERGY_KERNEL(KERNEL) { \
-    auto _rys_envs = *envs; auto _rys_jk = *jk; auto _rys_bounds = *bounds; \
+    auto _rys_envs = *envs; auto _rys_desc = *rys; auto _rys_jk = *jk; auto _rys_bounds = *bounds; \
     auto _rys_blocks = make_grid(workers, 1); \
     auto _rys_threads = make_block(nsq_per_block, gout_stride); \
     LAUNCH_KERNEL( KERNEL, _rys_blocks, _rys_threads, \
         (buflen)*sizeof(double), stream, \
-        _rys_envs, _rys_jk, _rys_bounds, q_cond_ij, q_cond_kl, \
+        _rys_envs, _rys_desc, _rys_jk, _rys_bounds, q_cond_ij, q_cond_kl, \
         dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps, pool, \
         dd_pool, head); \
   }

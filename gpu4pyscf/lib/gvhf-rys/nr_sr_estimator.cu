@@ -96,7 +96,7 @@ void fill_s_estimator_kernel(float *s_estimator, RysIntEnvVars envs,
 }
 
 static __global__
-void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
+void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, RysDesc rys, uint32_t *bas_ij_idx,
                         int *shl_pair_offsets, int *gout_stride_lookup)
 {
     setup_context();
@@ -244,7 +244,7 @@ void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij / (aij + akl) * akl;
-                rys_roots(envs.rys, nroots, theta, rr, rw_cache, nsp_per_block, gout_id, gout_stride);
+                rys_roots(rys, nroots, theta, rr, rw_cache, nsp_per_block, gout_id, gout_stride);
                 for (int n = 0; n < nroots*2; ++n) {
                     __syncthreads();
                     if (gout_id == 0) {
@@ -418,7 +418,7 @@ int fill_s_estimator(float *s_estimator, RysIntEnvVars *envs,
     return 0;
 }
 
-int int2e_qcond_estimator(float *q_out, RysIntEnvVars *envs, int shm_size,
+int int2e_qcond_estimator(float *q_out, RysIntEnvVars *envs, const RysDesc *rys, int shm_size,
                           int nbatches_shl_pair, uint32_t *bas_ij_idx,
                           int *shl_pair_offsets, int *gout_stride_lookup,
                           cudaStream_t stream)
@@ -426,7 +426,7 @@ int int2e_qcond_estimator(float *q_out, RysIntEnvVars *envs, int shm_size,
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( int2e_qcond_kernel, blocks, threads, shm_size, stream,
-        q_out, *envs, bas_ij_idx, shl_pair_offsets, gout_stride_lookup);
+        q_out, *envs, *rys, bas_ij_idx, shl_pair_offsets, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in int2e_qcond_kernel: %s\n", cudaGetErrorString(err));

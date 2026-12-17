@@ -26,7 +26,7 @@ from pyscf.lib.parameters import ANGULAR
 from pyscf import gto
 from pyscf.gto.mole import (
     ANG_OF, ATOM_OF, PTR_COORD, PTR_EXP, NPRIM_OF, NCTR_OF, conc_env)
-from gpu4pyscf.lib.rys import _rsh_rys_envs
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     load_library, contract, dist_matrix, asarray, hermi_triu, transpose_sum,
@@ -271,8 +271,8 @@ class Int3c2eOpt:
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers * POOL_SIZE + 1)
         kern = libvhf_rys.fill_int3c2e
-        int3c2e_envs = _rsh_rys_envs(
-            self.int3c2e_envs, lmax + laux // 2 + 1, omega, lr_factor, sr_factor)
+        int3c2e_envs = self.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 1, omega, lr_factor, sr_factor)
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
             pair_split0 = pair_splits[shl_pair_batch_id]
@@ -293,7 +293,7 @@ class Int3c2eOpt:
                 return out
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(pair_split1 - pair_split0),
@@ -371,14 +371,15 @@ class Int3c2eOpt:
             self.bas_ij_cache, nsp_per_block[0]*16)
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
 
-        int3c2e_envs = _rsh_rys_envs(self.int3c2e_envs, lmax + laux // 2 + 1, mol.omega)
+        int3c2e_envs = self.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 1, mol.omega)
         naux = auxmol.nao
         vj_aux = cp.zeros((n_dm, naux))
         err = libvhf_rys.contract_int3c2e_dm(
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.c_int(n_dm), ctypes.c_int(naux),
-            ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size_max),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys), ctypes.c_int(shm_size_max),
             ctypes.c_int(nbas_aux),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
@@ -431,14 +432,15 @@ class Int3c2eOpt:
         log.debug1('sp_blocks = %d, ksh_blocks = %d, shm_size = %d B',
                    len(shl_pair_offsets)-1, len(ksh_offsets)-1, shm_size_max)
 
-        int3c2e_envs = _rsh_rys_envs(self.int3c2e_envs, lmax + laux // 2 + 1, mol.omega)
+        int3c2e_envs = self.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 1, mol.omega)
         nao = mol.nao
         vj = cp.zeros((n_dm, nao, nao))
         err = libvhf_rys.contract_int3c2e_auxvec(
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
             ctypes.c_int(n_dm), ctypes.c_int(naux),
-            ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size_max),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys), ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(len(ksh_offsets) - 1),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
@@ -869,8 +871,8 @@ def _int3c2e_ip1_evaluator(int3c2e_opt, scheme, batch_size,
     aux_splits = splits_by_blocksize(aux_loc[ksh_offsets_cpu], batch_size)
     aux_offsets = aux_loc[ksh_offsets_cpu[aux_splits]]
     kern = getattr(libvhf_rys, kern)
-    int3c2e_envs = _rsh_rys_envs(
-        int3c2e_opt.int3c2e_envs, lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
+    int3c2e_envs = int3c2e_opt.int3c2e_envs
+    rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
 
     def evaluate_j3c(batch_id, out=None):
         aux_split0 = aux_splits[batch_id]
@@ -885,7 +887,7 @@ def _int3c2e_ip1_evaluator(int3c2e_opt, scheme, batch_size,
 
         err = kern(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.byref(int3c2e_envs),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(aux_split1 - aux_split0),

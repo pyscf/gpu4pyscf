@@ -26,7 +26,7 @@
 
 __global__ static
 void ejk_int3c2e_deriv_kernel(double *ejk, double *sigma, double *dm, double *dm_auxvec,
-                              PBCIntEnvVars envs, uint32_t *pool,
+                              PBCIntEnvVars envs, RysDesc rys, uint32_t *pool,
                               ShellTripletTaskInfo *task_pool,
                               uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
                               int *img_idx, uint32_t *sp_img_offsets, int *gout_stride_lookup,
@@ -139,7 +139,7 @@ while (1) {
         num_ijk_tasks = nksh * ncells * nshl_pairs;
     }
     __syncthreads();
-    initialize_ijk_tasks(img_pool, rem_task_idx, ijk_tasks_info, envs.rys.omega, envs,
+    initialize_ijk_tasks(img_pool, rem_task_idx, ijk_tasks_info, rys.omega, envs,
                          shl_pair0, shl_pair1, ksh0_cell0, ksh1_cell0,
                          li, lj, lk, nauxbas, bas_ij_idx, img_idx, sp_img_offsets,
                          diffuse_exps, diffuse_coefs, log_cutoff);
@@ -296,7 +296,7 @@ while (1) {
                         double ypq = Rpq[1*nst_per_block];
                         double zpq = Rpq[2*nst_per_block];
                         double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                        rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+                        rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj + 1;
                             int stride_j = li + 2;
@@ -441,7 +441,7 @@ while (1) {
 
 extern "C" {
 int PBCsr_ejk_int3c2e_deriv(double *ejk, double *sigma, double *dm, double *dm_auxvec,
-                            PBCIntEnvVars *envs, uint32_t *pool,
+                            PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
                             ShellTripletTaskInfo *task_pool, int *head,
                             int shm_size, int nbatches_shl_pair, int nbatches_ksh,
                             uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
@@ -459,7 +459,7 @@ int PBCsr_ejk_int3c2e_deriv(double *ejk, double *sigma, double *dm, double *dm_a
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( ejk_int3c2e_deriv_kernel, blocks, threads, shm_size, stream,
-            ejk, sigma, dm, dm_auxvec, *envs, pool, task_pool,
+            ejk, sigma, dm, dm_auxvec, *envs, *rys, pool, task_pool,
             bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, img_offsets,
             gout_stride_lookup, ao_pair_loc, aux_offset, nauxbas, naux,
             diffuse_exps, diffuse_coefs, log_cutoff,

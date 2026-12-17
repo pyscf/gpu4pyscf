@@ -27,7 +27,7 @@
 
 __global__ static
 void ejk_int3c2e_ipip_kernel(double *ejk, double *dm, double *density_auxvec,
-                             RysIntEnvVars envs, int *shl_pair_offsets,
+                             RysIntEnvVars envs, RysDesc rys, int *shl_pair_offsets,
                              uint32_t *bas_ij_idx, int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int aux_offset, int naux)
 {
@@ -242,7 +242,7 @@ void ejk_int3c2e_ipip_kernel(double *ejk, double *dm, double *density_auxvec,
                     double ypq = Rpq[1*nst_per_block];
                     double zpq = Rpq[2*nst_per_block];
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                    rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+                    rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 2;
                         int stride_j = li + 2;
@@ -498,7 +498,7 @@ void ejk_int3c2e_ipip_kernel(double *ejk, double *dm, double *density_auxvec,
 
 extern "C" {
 int ejk_int3c2e_ip2(double *ejk, double *dm, double *density_auxvec,
-                    RysIntEnvVars *envs, int shm_size, int nbatches_shl_pair,
+                    RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
                     int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int aux_offset, int naux, cudaStream_t stream)
@@ -507,7 +507,7 @@ int ejk_int3c2e_ip2(double *ejk, double *dm, double *density_auxvec,
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( ejk_int3c2e_ipip_kernel, blocks, threads, shm_size, stream,
-        ejk, dm, density_auxvec, *envs,
+        ejk, dm, density_auxvec, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, aux_offset, naux);
     cudaError_t err = cudaGetLastError();

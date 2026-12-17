@@ -335,7 +335,7 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
     head = pool[-1:]
     task_pool = empty_aligned((workers, int3c2e.POOL_SIZE*16), np.int32, alignment=128)
     int3c2e_envs = int3c2e_opt.int3c2e_envs
-    int3c2e_envs.rys = _get_rys_table(lmax + (laux + sum(deriv)) // 2 + 1, -rsdf_omega)
+    rys = _get_rys_table(lmax + (laux + sum(deriv)) // 2 + 1, -rsdf_omega)
     img_idx = cp.asarray(int3c2e_opt.img_idx)
     img_offsets = cp.asarray(int3c2e_opt.img_offsets)
 
@@ -345,7 +345,7 @@ def _get_pnucp(cell, kpts=None, bvkmesh=None, intor='pnucp', omega=0):
     err = kern(
         ctypes.cast(wj.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
-        ctypes.byref(int3c2e_envs),
+        ctypes.byref(int3c2e_envs), ctypes.byref(rys),
         ctypes.cast(pool.data.ptr, ctypes.c_void_p),
         ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
         ctypes.cast(head.data.ptr, ctypes.c_void_p),

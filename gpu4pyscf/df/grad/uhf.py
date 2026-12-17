@@ -16,7 +16,7 @@ import ctypes
 import numpy as np
 import cupy as cp
 from pyscf import lib
-from gpu4pyscf.lib.rys import _rsh_rys_envs
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import contract, asarray, ndarray, get_avail_mem
@@ -156,8 +156,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     if j_factor != 0:
         dm = mol.apply_C_mat_CT(dm[0]+dm[1])
 
-    int3c2e_envs = _rsh_rys_envs(
-        int3c2e_opt.int3c2e_envs, lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
+    int3c2e_envs = int3c2e_opt.int3c2e_envs
+    rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     aux0 = aux1 = 0
     buf = cp.empty((nao_pair*batch_size))
@@ -197,7 +197,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
             lib.c_null_ptr(),
             ctypes.c_int(1),
-            ctypes.byref(int3c2e_envs),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(kend-kbatch),

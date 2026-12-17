@@ -22,7 +22,6 @@ librys = load_library('librys')
 librys.free_mixed_rys_table.restype = None
 
 _rys_tables = {}
-_mixed_tables = {}
 _rys_lock = Lock()
 
 # Match RysType and RysDesc in rys/rys_desc.h.
@@ -97,21 +96,30 @@ def _get_rys_table(nroots=0, omega=0., lr_factor=None, sr_factor=None):
             err = librys.init_rys_table(ctypes.byref(tables), ctypes.byref(regular), stream)
             if err:
                 raise RuntimeError('Failed to initialize regular Rys table')
-            _rys_tables[device] = tables, regular, None, 0
-        tables, regular, sr, ready = _rys_tables[device]
-        table = regular
+            _rys_tables[device] = {
+                'tables': tables,
+                'regular': regular,
+                'sr': (None, 0),
+                'mixed': (None, None, 0),
+            }
+        cache = _rys_tables[device]
+        table = cache['regular']
+
         if kind == _SR:
-            if nroots > ready:
+            sr, initialized = cache['sr']
+            if nroots > initialized:
                 sr = ctypes.c_void_p()
                 err = librys.init_sr_rys_table(
-                    tables, ctypes.byref(sr), ctypes.c_int(ready + 1), ctypes.c_int(nroots), stream)
+                    cache['tables'], ctypes.byref(sr), ctypes.c_int(initialized + 1),
+                    ctypes.c_int(nroots), stream)
                 if err:
                     raise RuntimeError('Failed to initialize short-range Rys table')
-                _rys_tables[device] = tables, regular, sr, nroots
+                cache['sr'] = sr, nroots
             table = sr
+
         elif kind == _MIXED:
             ratio = lr_factor / sr_factor
-            old_ratio, ptr, initialized = _mixed_tables.get(device, (None, None, 0))
+            old_ratio, ptr, initialized = cache['mixed']
             if ratio != old_ratio:
                 ptr, initialized = None, 0
             if nroots > initialized:
@@ -123,20 +131,10 @@ def _get_rys_table(nroots=0, omega=0., lr_factor=None, sr_factor=None):
                     raise RuntimeError('Failed to initialize mixed-range Rys table')
                 release = weakref.finalize(new, librys.free_mixed_rys_table, ctypes.c_void_p(new.value))
                 release.atexit = False
-                _mixed_tables[device] = ratio, new, nroots
+                cache['mixed'] = ratio, new, nroots
                 ptr = new
             table = ptr
         desc = RysDesc(table, abs(omega), factor, kind)
         if kind == _MIXED:
             desc._table_ref = table
         return desc
-
-
-def _rsh_rys_envs(envs, nroots, omega, lr_factor=None, sr_factor=None):
-    # ctypes copies the pointers by value. Keep the original arrays and table
-    # alive for deferred launches without changing the optimizer's environment.
-    desc = _get_rys_table(nroots, omega, lr_factor, sr_factor)
-    local = type(envs).from_buffer_copy(envs)
-    local._rys_refs = envs, desc
-    local.rys = desc
-    return local

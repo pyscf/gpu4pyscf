@@ -24,7 +24,7 @@ Ref:
 import ctypes
 import numpy as np
 import cupy as cp
-from gpu4pyscf.lib.rys import _rsh_rys_envs
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cusolver import eigh_std
 from pyscf import lib
 from pyscf.gto import ATOM_OF
@@ -214,8 +214,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
         num_aux_batches = len(aux_splits) - 1
 
         # (20|0)(0|0)(0|00) + (10|1)(0|0)(0|00)
-        int3c2e_envs = _rsh_rys_envs(
-            int3c2e_opt.int3c2e_envs, lmax + laux // 2 + 2, omega, lr_factor, sr_factor)
+        int3c2e_envs = int3c2e_opt.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 2, omega, lr_factor, sr_factor)
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ejk = cp.zeros((natm, natm, 3, 3))
         buf = cp.empty((nao_pair*batch_size))
@@ -246,7 +246,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                 ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
                 ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
                 lib.c_null_ptr(),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(len(shl_pair_offsets) - 1),
                 ctypes.c_int(kend-kbatch),
@@ -595,13 +595,14 @@ def _j_energy_per_atom(int3c2e_opt, dm, verbose=None):
         ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
         int3c2e_envs = int3c2e_opt.int3c2e_envs
+        rys = _get_rys_table()
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ej = cp.zeros_like(ej_aux)
         err = kern_ip2(
             ctypes.cast(ej.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
-            ctypes.byref(int3c2e_envs),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(len(ksh_offsets_cpu) - 1),
@@ -1234,15 +1235,15 @@ def _int2c2e_ip2_per_atom(mol, dm, omega=None, lr_factor=None, sr_factor=None):
         opt.bas_ij_cache, nsp_per_block)
 
     nbatches_shl_pair = len(shl_pair_offsets) - 1
-    rys_envs = _rsh_rys_envs(
-        opt._rys_envs, lmax + 2, omega, lr_factor, sr_factor)
+    rys_envs = opt._rys_envs
+    rys = _get_rys_table(lmax + 2, omega, lr_factor, sr_factor)
     natm = mol.natm
     ejk = cp.zeros((natm, natm, 3, 3))
     libvhf_rys.e_int2c2e_ip2.restype = ctypes.c_int
     err = libvhf_rys.e_int2c2e_ip2(
         ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-        ctypes.byref(rys_envs),
+        ctypes.byref(rys_envs), ctypes.byref(rys),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(nbatches_shl_pair),
         ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),

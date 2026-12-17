@@ -66,6 +66,7 @@ def test_rys_operators():
 def test_launch_descriptors():
     # Only the ratio enters the mixed table. Keep the scale and omega local.
     first = _get_rys_table(1, omega=.3, lr_factor=.5, sr_factor=.25)
+    sr = _get_rys_table(1, -.3).table
     second = _get_rys_table(1, omega=.4, lr_factor=-1., sr_factor=-.5)
     assert first.table == second.table
     regular = _get_rys_table().table
@@ -75,7 +76,9 @@ def test_launch_descriptors():
             _get_rys_table(1, .3, ratio, 1.)
     for ratio in (.2, 7.):
         assert _get_rys_table(1, .3, ratio, 1.).type == first.type
-    assert len({regular, first.table, _get_rys_table(1, -.3).table}) == 3
+    assert len({regular, first.table, sr}) == 3
+    assert _get_rys_table().table == regular
+    assert _get_rys_table(1, -.3).table == sr
     assert (first.omega, first.factor) == (.3, .5)
     assert (second.omega, second.factor) == (.4, -1.)
     assert _get_rys_table(1, omega=.3, sr_factor=.5).type == _get_rys_table(1, -.3).type

@@ -28,7 +28,7 @@
 #define POOL_SIZE       25600
 
 __global__ static
-void int3c2e_kernel(double *out, RysIntEnvVars envs, double *pool,
+void int3c2e_kernel(double *out, RysIntEnvVars envs, RysDesc rys, double *pool,
                     int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset, int naux,
@@ -107,7 +107,7 @@ while (1) {
         nst_per_block = THREADS / gout_stride;
     }
     __syncthreads();
-    if (int3c2e_unrolled(out, envs, pool,
+    if (int3c2e_unrolled(out, envs, rys, pool,
                          shl_pair0, shl_pair1, ksh0, ksh1,
                          iprim, jprim, kprim, li, lj, lk, bas_ij_idx,
                          ao_pair_loc, ao_pair_offset, aux_start, naux,
@@ -218,7 +218,7 @@ while (1) {
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+            rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int lij = li + lj;
                 int stride_j = li + 1;
@@ -1582,7 +1582,7 @@ void cart2sph_kernel(double *out, double *input, PBCIntEnvVars envs,
 }
 
 extern "C" {
-int fill_int3c2e(double *out, RysIntEnvVars *envs, double *pool,
+int fill_int3c2e(double *out, RysIntEnvVars *envs, const RysDesc *rys, double *pool,
                  int shm_size, int nbatches_shl_pair, int nbatches_ksh,
                  int *shl_pair_offsets, uint32_t *bas_ij_idx,
                  int *ksh_offsets, int *gout_stride_lookup, int *ao_pair_loc,
@@ -1597,7 +1597,7 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, double *pool,
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( int3c2e_kernel, blocks, threads, shm_size, stream,
-        out, *envs, pool,
+        out, *envs, *rys, pool,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, naux,
         reorder_aux, to_sph, head, nbatches_shl_pair, nbatches_ksh);

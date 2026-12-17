@@ -32,7 +32,7 @@
 __global__ static
 void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                             double *dm, double *density_auxvec, int n_dm,
-                            RysIntEnvVars envs,
+                            RysIntEnvVars envs, RysDesc rys,
                             int *shl_pair_offsets, uint32_t *bas_ij_idx,
                             int *ksh_offsets, int *gout_stride_lookup,
                             int *ao_pair_loc, int aux_offset, int naux)
@@ -100,7 +100,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
     __syncthreads();
     if (n_dm == 1 &&
         int3c2e_ip1_unrolled(ejk, ejk_aux, dm, density_auxvec,
-            envs,
+            envs, rys,
             shl_pair0, shl_pair1, ksh0, ksh1,
             iprim, jprim, kprim, li, lj, lk,
             bas_ij_idx, ao_pair_loc,
@@ -258,7 +258,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                     double ypq = Rpq[1*nst_per_block];
                     double zpq = Rpq[2*nst_per_block];
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                    rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+                    rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 1;
                         int stride_j = li + 2;
@@ -394,7 +394,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
 __global__ static
 void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                             double *dm, double *density_auxvec, int n_dm,
-                            RysIntEnvVars envs,
+                            RysIntEnvVars envs, RysDesc rys,
                             int *shl_pair_offsets, uint32_t *bas_ij_idx,
                             int *ksh_offsets, int *gout_stride_lookup,
                             int *ao_pair_loc, int aux_offset, int npairs, int naux)
@@ -589,7 +589,7 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                     double ypq = Rpq[1*nst_per_block];
                     double zpq = Rpq[2*nst_per_block];
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                    rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+                    rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 1;
                         int stride_j = li + 2;
@@ -753,7 +753,7 @@ extern "C" {
 // For exchange energy (density_auxvec==NULL), n_dm must be 1
 int sum_ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
                     double *dm, double *density_auxvec, int n_dm,
-                    RysIntEnvVars *envs, int shm_size, int nbatches_shl_pair,
+                    RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
                     int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int aux_offset,
@@ -763,7 +763,7 @@ int sum_ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(sum_ejk_int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( sum_ejk_int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
-        ejk, ejk_aux, dm, density_auxvec, n_dm, *envs,
+        ejk, ejk_aux, dm, density_auxvec, n_dm, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup,
         ao_pair_loc, aux_offset, naux);
     cudaError_t err = cudaGetLastError();
@@ -776,7 +776,7 @@ int sum_ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
 
 int ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
                     double *dm, double *density_auxvec, int n_dm,
-                    RysIntEnvVars *envs, int shm_size, int nbatches_shl_pair,
+                    RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
                     int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int aux_offset,
@@ -791,7 +791,7 @@ int ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
         LAUNCH_KERNEL( ejk_int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
             ejk+n*natm*3, ejk_aux ? ejk_aux+n*natm*3 : (double *)NULL,
             dm, density_auxvec, n_dm-n,
-            *envs,
+            *envs, *rys,
             shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup,
             ao_pair_loc, aux_offset, npairs, naux);
         if (density_auxvec == NULL) { // for exchange

@@ -165,7 +165,7 @@ void fill_s_estimator(float *s_estimator, RysIntEnvVars envs,
 }
 
 __global__ static
-void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
+void q_cond_kernel(float *q_cond, RysIntEnvVars envs, RysDesc rys,
                    int64_t *bas_ij_idx, int *gout_stride_lookup,
                   uint32_t npairs)
 {
@@ -297,7 +297,7 @@ void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij / (aij + akl) * akl;
-                rys_roots(envs.rys, nroots, theta, rr, rw_cache, nsp_per_block, gout_id, gout_stride);
+                rys_roots(rys, nroots, theta, rr, rw_cache, nsp_per_block, gout_id, gout_stride);
                 for (int n = 0; n < nroots*2; ++n) {
                     __syncthreads();
                     if (gout_id == 0) {
@@ -511,7 +511,7 @@ int PBCfill_s_estimator(float *s_estimator, RysIntEnvVars *envs,
     return 0;
 }
 
-int PBCfill_qcond(float *q_cond, RysIntEnvVars *envs, int shm_size,
+int PBCfill_qcond(float *q_cond, RysIntEnvVars *envs, const RysDesc *rys, int shm_size,
                   int64_t *bas_ij_idx, int *gout_stride_lookup,
                   uint32_t npairs, cudaStream_t stream)
 {
@@ -519,7 +519,7 @@ int PBCfill_qcond(float *q_cond, RysIntEnvVars *envs, int shm_size,
     auto blocks = make_grid(sp_blocks);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( q_cond_kernel, blocks, threads, shm_size, stream,
-        q_cond, *envs, bas_ij_idx, gout_stride_lookup, npairs);
+        q_cond, *envs, *rys, bas_ij_idx, gout_stride_lookup, npairs);
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

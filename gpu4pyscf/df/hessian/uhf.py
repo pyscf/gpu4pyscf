@@ -26,7 +26,7 @@ import numpy as np
 import cupy as cp
 from pyscf import lib
 from pyscf.gto import ATOM_OF
-from gpu4pyscf.lib.rys import _rsh_rys_envs
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
@@ -184,8 +184,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
             dm = contract('npi,nqi->pq', dm_factor_l, dm_factor_r)
 
         # (20|0)(0|0)(0|00) + (10|1)(0|0)(0|00)
-        int3c2e_envs = _rsh_rys_envs(
-            int3c2e_opt.int3c2e_envs, lmax + laux // 2 + 2, omega, lr_factor, sr_factor)
+        int3c2e_envs = int3c2e_opt.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 2, omega, lr_factor, sr_factor)
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ejk = cp.zeros((natm, natm, 3, 3))
         aux0 = aux1 = 0
@@ -215,7 +215,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                 ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
                 ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
                 lib.c_null_ptr(),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(len(shl_pair_offsets) - 1),
                 ctypes.c_int(kend-kbatch),

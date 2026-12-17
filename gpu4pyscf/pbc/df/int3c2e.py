@@ -600,7 +600,7 @@ class SRInt3c2eOpt:
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = self.int3c2e_envs
-        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
+        rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
         kern = libpbc.PBCsr_int3c2e_latsum23
@@ -629,7 +629,7 @@ class SRInt3c2eOpt:
             batch_img_offsets = img_offsets[p0:p1+1]
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(head.data.ptr, ctypes.c_void_p),
@@ -710,7 +710,7 @@ class SRInt3c2eOpt:
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = self.int3c2e_envs
-        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
+        rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
 
@@ -719,7 +719,7 @@ class SRInt3c2eOpt:
         err = libpbc.PBCcontract_int3c2e_dm(
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-            ctypes.byref(int3c2e_envs),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(head.data.ptr, ctypes.c_void_p),
@@ -789,7 +789,7 @@ class SRInt3c2eOpt:
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = self.int3c2e_envs
-        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
+        rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
 
@@ -798,7 +798,7 @@ class SRInt3c2eOpt:
         err = libpbc.PBCcontract_int3c2e_auxvec(
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
-            ctypes.byref(int3c2e_envs),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(head.data.ptr, ctypes.c_void_p),

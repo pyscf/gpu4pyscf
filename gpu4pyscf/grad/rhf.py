@@ -20,7 +20,7 @@ import cupy as cp
 import cupy
 from pyscf import lib, gto
 from pyscf.grad import rhf as rhf_grad_cpu
-from gpu4pyscf.lib.rys import _rsh_rys_envs
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.grad.dispersion import get_dispersion
 from gpu4pyscf.gto.ecp import get_ecp_ip
 from gpu4pyscf.lib import utils
@@ -117,8 +117,8 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
         bas_pair_cache = {k: [cp.asarray(x) for x in v]
                           for k, v in vhfopt.bas_pair_cache.items()}
 
-        rys_envs = _rsh_rys_envs(
-            vhfopt.rys_envs, 2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
+        rys_envs = vhfopt.rys_envs
+        rys = _get_rys_table(2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
@@ -141,7 +141,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                 ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                 ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao),
-                rys_envs, (ctypes.c_int*2)(*scheme),
+                rys_envs, rys, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                 ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -268,6 +268,7 @@ def _grad_nuc_without_ecp(mol, dm0):
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+sorted_mol.nbas, dtype=np.int32)
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    rys = _get_rys_table()
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     de = cp.zeros((mol.natm, 3))
     # de_aux * 2 is identical to the results of int3c2e.get_dh1e
@@ -278,7 +279,7 @@ def _grad_nuc_without_ecp(mol, dm0):
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
         ctypes.c_int(1),
-        ctypes.byref(int3c2e_envs),
+        ctypes.byref(int3c2e_envs), ctypes.byref(rys),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),
         ctypes.c_int(len(ksh_offsets_gpu) - 1),

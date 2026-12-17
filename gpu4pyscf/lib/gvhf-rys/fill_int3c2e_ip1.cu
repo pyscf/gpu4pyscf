@@ -26,7 +26,7 @@
 #define GOUT_IP1_WIDTH  27
 
 __global__ static
-void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
+void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs, RysDesc rys,
                     int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset,
@@ -184,7 +184,7 @@ void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+            rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int stride_j = li + 2;
                 int stride_k = stride_j * (lj + 1);
@@ -251,7 +251,7 @@ void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
 }
 
 __global__ static
-void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
+void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs, RysDesc rys,
                     int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset,
@@ -409,7 +409,7 @@ void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+            rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int stride_j = li + 1;
                 int stride_k = stride_j * (lj + 1);
@@ -476,7 +476,7 @@ void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
 }
 
 extern "C" {
-int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs,
+int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs, const RysDesc *rys,
                  int shm_size, int nbatches_shl_pair,
                  int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                  int *ksh_offsets, int *gout_stride_lookup, int *ao_pair_loc,
@@ -486,7 +486,7 @@ int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
-        out, *envs,
+        out, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset,
         nao_pairs, naux);
@@ -498,7 +498,7 @@ int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs,
     return 0;
 }
 
-int fill_int3c2e_ipaux(double *out, RysIntEnvVars *envs,
+int fill_int3c2e_ipaux(double *out, RysIntEnvVars *envs, const RysDesc *rys,
                  int shm_size, int nbatches_shl_pair,
                  int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                  int *ksh_offsets, int *gout_stride_lookup, int *ao_pair_loc,
@@ -508,7 +508,7 @@ int fill_int3c2e_ipaux(double *out, RysIntEnvVars *envs,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(int3c2e_ipaux_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( int3c2e_ipaux_kernel, blocks, threads, shm_size, stream,
-        out, *envs,
+        out, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset,
         nao_pairs, naux);

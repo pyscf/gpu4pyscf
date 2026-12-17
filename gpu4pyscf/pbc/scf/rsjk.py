@@ -350,7 +350,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_build_k
             rys_envs = self.rys_envs
-            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
+            rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
 
             for task in tasks:
                 i, j, k, l = task
@@ -366,7 +366,7 @@ class PBCJKMatrixOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(dm_counts), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs), (ctypes.c_int*8)(*shls_slice),
+                    ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -721,7 +721,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_build_j
             rys_envs = self.rys_envs
-            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
+            rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
 
             for task in tasks:
                 i, j, k, l = task
@@ -737,7 +737,7 @@ class PBCJKMatrixOpt:
                     ctypes.cast(vj.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(dm_counts), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs), (ctypes.c_int*8)(*shls_slice),
+                    ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -999,7 +999,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_jk_derivatives
             rys_envs = self.rys_envs
-            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
+            rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
 
             for task in tasks:
                 i, j, k, l = task
@@ -1018,7 +1018,7 @@ class PBCJKMatrixOpt:
                     ctypes.cast(ejk_sigma[-3:].data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs), (ctypes.c_int*2)(*scheme),
+                    ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*2)(*scheme),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -1751,8 +1751,7 @@ def _cache_q_cond_and_non0pairs(vhfopt, tile=4, dd_pair_mask=None):
     q_kern.restype = ctypes.c_int
     s_kern.restype = ctypes.c_int
     rys_envs = vhfopt.rys_envs
-    if omega < 0:
-        rys_envs.rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1, omega)
+    rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1, omega)
     pair_cache = {}
 
     n = max(x.size for x in bas_idx_lookup)
@@ -1803,7 +1802,7 @@ def _cache_q_cond_and_non0pairs(vhfopt, tile=4, dd_pair_mask=None):
         q_cond = cp.empty(pair_ij.size, dtype=np.float32)
         if len(pair_ij) > 0:
             err = q_kern(ctypes.cast(q_cond.data.ptr, ctypes.c_void_p),
-                         ctypes.byref(rys_envs), ctypes.c_int(max_shm_size),
+                         ctypes.byref(rys_envs), ctypes.byref(rys), ctypes.c_int(max_shm_size),
                          ctypes.cast(pair_ij.data.ptr, ctypes.c_void_p),
                          ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                          ctypes.c_uint32(pair_ij.size),

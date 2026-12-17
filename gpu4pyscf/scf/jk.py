@@ -26,7 +26,7 @@ from pyscf.gto import ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD, PTR_COEFF
 from pyscf import lib, gto
 from pyscf.scf import _vhf
 from gpu4pyscf.lib.rys import (
-    _get_rys_table, _rsh_rys_envs, _check_rsh_factors, _mixed_rys_supported)
+    _get_rys_table, _check_rsh_factors, _mixed_rys_supported)
 from gpu4pyscf.lib.cupy_helper import (
     load_library, condense, transpose_sum, hermi_triu, asarray, ndarray)
 from gpu4pyscf.lib.utils import nearest_power2 as _nearest_power2
@@ -536,6 +536,7 @@ class _VHFOpt:
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
             rys_envs = self.rys_envs
+            rys = _get_rys_table()
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
             workers = gpu_specs['multiProcessorCount']
@@ -561,7 +562,7 @@ class _VHFOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs),
+                    ctypes.byref(rys_envs), ctypes.byref(rys),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
@@ -695,8 +696,9 @@ class _VHFOpt:
             rys_envs = RysIntEnvVars(
                 mol.natm, mol.nbas,
                 _atm.data.ptr, _bas.data.ptr, _env.data.ptr,
-                pair_loc_on_gpu.data.ptr, _get_rys_table(nroots, mol.omega),
+                pair_loc_on_gpu.data.ptr,
             )
+            rys = _get_rys_table(nroots, mol.omega)
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
@@ -728,7 +730,7 @@ class _VHFOpt:
                     ctypes.cast(vj_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs), (ctypes.c_int*3)(*scheme),
+                    ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*3)(*scheme),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -847,8 +849,8 @@ class _VHFOpt:
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
-            rys_envs = _rsh_rys_envs(
-                self.rys_envs, 2 * min(LMAX, uniq_l.max()) + 1, omega, lr_factor, sr_factor)
+            rys_envs = self.rys_envs
+            rys = _get_rys_table(2 * min(LMAX, uniq_l.max()) + 1, omega, lr_factor, sr_factor)
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
             workers = gpu_specs['multiProcessorCount']
@@ -872,7 +874,7 @@ class _VHFOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs),
+                    ctypes.byref(rys_envs), ctypes.byref(rys),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
@@ -1014,7 +1016,7 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     nfi = (li + 1) * (li + 2) // 2
     nfj = (lj + 1) * (lj + 2) // 2
     nroots = lij + 1
-    rys_envs = _rsh_rys_envs(rys_envs, 2 * min(LMAX, mol.uniq_l_ctr[:,0].max()) + 1, omega)
+    rys = _get_rys_table(2 * min(LMAX, mol.uniq_l_ctr[:,0].max()) + 1, omega)
 
     SIZEOF_FLOAT = ctypes.sizeof(ctypes.c_float)
     gout_width = 29
@@ -1089,7 +1091,7 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     libvhf_rys.int2e_qcond_estimator.restype = ctypes.c_int
     err = libvhf_rys.int2e_qcond_estimator(
         ctypes.cast(q_out.data.ptr, ctypes.c_void_p),
-        ctypes.byref(rys_envs),
+        ctypes.byref(rys_envs), ctypes.byref(rys),
         ctypes.c_int(max_shm_size),
         ctypes.c_int(nbatches_shl_pair),
         ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),

@@ -25,7 +25,7 @@ import numpy as np
 from pyscf.hessian import rhf as rhf_hess_cpu
 from pyscf import lib, gto
 from pyscf.gto import ATOM_OF
-from gpu4pyscf.lib.rys import _rsh_rys_envs
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.gto.ecp import get_ecp_ip, get_ecp_ipip
 from gpu4pyscf.scf import cphf, j_engine
 from gpu4pyscf.lib.cupy_helper import (
@@ -222,12 +222,13 @@ def _hess_nuc_without_ecp(mol, dm0):
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+sorted_mol.nbas, dtype=np.int32)
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    rys = _get_rys_table()
     de = cp.zeros((natm, natm, 3, 3))
     err = libvhf_rys.ejk_int3c2e_ip2(
         ctypes.cast(de.data.ptr, ctypes.c_void_p),
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
-        ctypes.byref(int3c2e_envs),
+        ctypes.byref(int3c2e_envs), ctypes.byref(rys),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),
         ctypes.c_int(len(ksh_offsets_gpu) - 1),
@@ -306,8 +307,8 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
         bas_pair_cache = {k: [cp.asarray(x) for x in v]
                           for k, v in vhfopt.bas_pair_cache.items()}
 
-        rys_envs = _rsh_rys_envs(
-            vhfopt.rys_envs, 2 * uniq_l.max() + 2, omega, lr_factor, sr_factor)
+        rys_envs = vhfopt.rys_envs
+        rys = _get_rys_table(2 * uniq_l.max() + 2, omega, lr_factor, sr_factor)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         dd_pool = cp.empty((workers, DD_CACHE_MAX), dtype=np.float64)
@@ -334,7 +335,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                     ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                     ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    rys_envs, (ctypes.c_int*2)(*scheme1),
+                    rys_envs, rys, (ctypes.c_int*2)(*scheme1),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(b1-b0),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -358,7 +359,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                     ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                     ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    rys_envs, (ctypes.c_int*2)(*scheme3),
+                    rys_envs, rys, (ctypes.c_int*2)(*scheme3),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(b1-b0),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -538,8 +539,8 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
         _bas_ij_cache = {k: [cp.asarray(x) for x in v]
                          for k, v in bas_ij_cache.items()}
 
-        rys_envs = _rsh_rys_envs(
-            vhfopt.rys_envs, 2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
+        rys_envs = vhfopt.rys_envs
+        rys = _get_rys_table(2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *cput0)
@@ -558,7 +559,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
             err = kern(
                 vj_ptr, vk_ptr, ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao), ctypes.c_int(atom0),
-                rys_envs, (ctypes.c_int*2)(*scheme),
+                rys_envs, rys, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                 ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),

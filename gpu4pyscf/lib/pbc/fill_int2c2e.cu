@@ -29,7 +29,7 @@
 #define L_AUX1          (L_AUX+1)
 
 __global__ static
-void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
+void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs, RysDesc rys,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
                         int *gout_stride_lookup)
 {
@@ -140,7 +140,7 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
                 double rr = Rpq[3*nsp_per_block];
                 int r_used = 0;
                 if (active) {
-                    r_used = rys_roots(envs.rys, nroots, theta, rr, rw, nsp_per_block, gout_id, gout_stride);
+                    r_used = rys_roots(rys, nroots, theta, rr, rw, nsp_per_block, gout_id, gout_stride);
                 }
                 if (!__syncthreads_or(r_used > 0)) continue;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -188,7 +188,7 @@ void pbc_int2c2e_kernel(double *out, PBCIntEnvVars envs,
 }
 
 extern "C" {
-int fill_int2c2e(double *out, PBCIntEnvVars *envs,
+int fill_int2c2e(double *out, PBCIntEnvVars *envs, const RysDesc *rys,
                  int shm_size,
                  int nbatches_shl_pair, int *shl_pair_offsets,
                  uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
@@ -200,7 +200,7 @@ int fill_int2c2e(double *out, PBCIntEnvVars *envs,
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( pbc_int2c2e_kernel, blocks, threads, shm_size, stream,
-            out, *envs,
+            out, *envs, *rys,
             shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

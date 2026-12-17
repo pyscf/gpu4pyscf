@@ -81,7 +81,7 @@ void _fill_tasks(int& ntasks, int& pair_kl0, uint32_t *pair_kl_idx,
 }
 
 __global__ static
-void int4c2e_kernel(double *out, RysIntEnvVars envs, BoundsInfo bounds,
+void int4c2e_kernel(double *out, RysIntEnvVars envs, RysDesc rys, BoundsInfo bounds,
                     float *q_cond_ij, float *q_cond_kl,
                     int *ij_pair_loc, int *kl_pair_loc,
                     uint32_t *pool, int *head, int nf, int nao_pairs,
@@ -288,7 +288,7 @@ while (1) {
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                     double theta = aij * akl / (aij + akl);
                     int nroots = bounds.nroots;
-                    rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
+                    rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                     for (int irys = 0; irys < nroots; ++irys) {
                         BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
                         if (task_id >= ntasks) {
@@ -369,7 +369,7 @@ static void threads_scheme(int *scheme, BoundsInfo &bounds, int shm_size, int nf
 
 extern "C" {
 int RYS_fill_int4c2e(double *out, int nao_pairs,
-                     RysIntEnvVars *envs, int *shls_slice, int shm_size,
+                     RysIntEnvVars *envs, const RysDesc *rys, int *shls_slice, int shm_size,
                      int npairs_ij, int npairs_kl,
                      uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                      float *q_cond_ij, float *q_cond_kl,
@@ -430,7 +430,7 @@ int RYS_fill_int4c2e(double *out, int nao_pairs,
     }
 
     LAUNCH_KERNEL( int4c2e_kernel, blocks, threads, buflen, stream,
-        out, *envs, bounds, q_cond_ij, q_cond_kl, ij_pair_loc, kl_pair_loc,
+        out, *envs, *rys, bounds, q_cond_ij, q_cond_kl, ij_pair_loc, kl_pair_loc,
         pool, head, nf, nao_pairs, reserved_shm_size);
 
     err = cudaGetLastError();
