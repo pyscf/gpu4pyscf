@@ -26,7 +26,7 @@ import cupy
 import cupy as cp
 from pyscf import lib
 from gpu4pyscf.scf import j_engine
-from gpu4pyscf.scf.jk import _VHFOpt, _check_rsh_factors
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.gto.ecp import get_ecp_ip
 from gpu4pyscf.lib.cupy_helper import (
     contract, transpose_sum, get_avail_mem, krylov, tag_array)
@@ -143,7 +143,7 @@ def _partial_hess_ejk(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     mocca = mo_coeff[0][:,mo_occ[0]>0]
     moccb = mo_coeff[1][:,mo_occ[1]>0]
     dm0 = mf.make_rdm1(mo_coeff, mo_occ)
-    vhfopt = mf._opt_gpu.get(None, None)
+    vhfopt = _get_vhfopt(mf, mol, mol.omega)
     ejk = rhf_hess_gpu._partial_ejk_ip2(mol, dm0, vhfopt, j_factor, k_factor,
                                         verbose=log)
     t1 = log.timer_debug1('hessian of 2e part', *t1)
@@ -371,16 +371,16 @@ def _get_jk_mo(hessobj, mol, dms, mo_coeff, mo_occ,
     '''
     assert hermi == 1
     mf = hessobj.base
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
     vj = vk = None
     nao = dms.shape[-1]
     dms = dms.reshape(-1,nao,nao)
     n_dm = len(dms)
     n_dm_2 = n_dm // 2
     if with_j:
-        if omega not in mf._opt_jengine:
-            mf._opt_jengine[omega] = j_engine._VHFOpt(mol, mf.direct_scf_tol).build()
-        jopt = mf._opt_jengine[omega]
+        if 0. not in mf._opt_jengine:
+            with mol.with_range_coulomb(0.):
+                mf._opt_jengine[0.] = j_engine._VHFOpt(mol, mf.direct_scf_tol).build()
+        jopt = mf._opt_jengine[0.]
         _dms = jopt.apply_coeff_C_mat_CT(dms)
         _dms = _dms[:n_dm_2] + _dms[n_dm_2:]
         vjab = jopt.get_j(_dms, mf.verbose)
@@ -392,12 +392,9 @@ def _get_jk_mo(hessobj, mol, dms, mo_coeff, mo_occ,
         vjb = _ao2mo(vjab, moccb, mob).reshape(n_dm_2,-1)
         vj = cp.hstack((vja, vjb))
     if with_k:
-        if omega not in mf._opt_gpu:
-            with mol.with_range_coulomb(omega):
-                mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
-        kopt = mf._opt_gpu[omega]
+        kopt = _get_vhfopt(mf, mol, omega, lr_factor, sr_factor)
         _dms = kopt.apply_coeff_C_mat_CT(dms)
-        vk = kopt.get_k(_dms, hermi, mf.verbose, omega, lr_factor, sr_factor)
+        vk = kopt.get_k(_dms, hermi, mf.verbose)
         moa = kopt.apply_coeff_C_mat(mo_coeff[0])
         mob = kopt.apply_coeff_C_mat(mo_coeff[1])
         mocca = moa[:,mo_occ[0]>0.5]

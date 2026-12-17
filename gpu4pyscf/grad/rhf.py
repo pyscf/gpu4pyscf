@@ -30,9 +30,10 @@ from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.df import int3c2e_bdiv
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib import multi_gpu
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.scf.jk import (
     LMAX, QUEUE_DEPTH, SHM_SIZE, THREADS, libvhf_rys, _VHFOpt,
-    _nearest_power2, _TimingCollector, _check_rsh_factors)
+    _nearest_power2, _TimingCollector, _resolve_vhfopt)
 from gpu4pyscf.gto.mole import groupby, extract_pgto_params, SortedMole
 from gpu4pyscf.df.int3c2e_bdiv import (
     Int3c2eOpt, _int3c2e_ip1_evaluator, int3c2e_scheme, int3c2e_scheme_ip1)
@@ -64,6 +65,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     Computes the first-order derivatives of the energy per atom for
     j_factor * J_derivatives - k_factor * K_derivatives
     '''
+    vhfopt = _resolve_vhfopt(vhfopt.mol, vhfopt, omega, lr_factor, sr_factor)
     log = logger.new_logger(vhfopt.mol, verbose)
     cput0 = log.init_timer()
     mol = vhfopt.sorted_mol
@@ -76,8 +78,6 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
     n_dm, nao = dms.shape[:2]
     assert n_dm <= 2
-
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
     ao_loc = mol.ao_loc
     uniq_l_ctr = mol.uniq_l_ctr
@@ -118,7 +118,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
-        rys = _get_rys_table(2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
+        rys = _get_rys_table(2 * uniq_l.max() + 1, *vhfopt.rsh)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
@@ -639,14 +639,7 @@ class Gradients(GradientsBase):
         '''
         if dm is None: dm = self.base.make_rdm1()
         mf = self.base
-        vhfopt = mf._opt_gpu.get(omega)
-        if vhfopt is None:
-            # For LDA and GGA, only mf._opt_jengine is initialized
-            mol = mf.mol
-            with mol.with_range_coulomb(omega):
-                vhfopt = mf._opt_gpu[omega] = _VHFOpt(
-                    mol, mf.direct_scf_tol).build()
-        return _jk_energy_per_atom(vhfopt, dm, j_factor, k_factor,
-                                   omega, lr_factor, sr_factor, verbose)
+        vhfopt = _get_vhfopt(mf, mf.mol, omega, lr_factor, sr_factor)
+        return _jk_energy_per_atom(vhfopt, dm, j_factor, k_factor, verbose=verbose)
 
 Grad = Gradients

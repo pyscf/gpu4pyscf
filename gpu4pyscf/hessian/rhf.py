@@ -36,9 +36,10 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.lib import utils
 from gpu4pyscf import scf
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.scf.jk import (
-    LMAX, QUEUE_DEPTH, SHM_SIZE, THREADS, GROUP_SIZE, libvhf_rys, _VHFOpt,
-    _nearest_power2, _cache_q_cond_and_non0pairs, _check_rsh_factors,
+    LMAX, QUEUE_DEPTH, SHM_SIZE, THREADS, GROUP_SIZE, libvhf_rys, _resolve_vhfopt,
+    _nearest_power2, _cache_q_cond_and_non0pairs,
     _TimingCollector)
 from gpu4pyscf.grad import rhf as rhf_grad
 from . import dispersion
@@ -136,7 +137,7 @@ def _partial_hess_ejk(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
     mocc = mo_coeff[:,mo_occ>0]
     dm0 = mocc.dot(mocc.T) * 2
-    vhfopt = mf._opt_gpu.get(mol.omega)
+    vhfopt = _get_vhfopt(mf, mol, mol.omega)
     ejk = _partial_ejk_ip2(mol, dm0, vhfopt, j_factor, k_factor, verbose=log)
     t1 = log.timer_debug1('hessian of 2e part', *t1)
 
@@ -254,8 +255,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
     '''
     log = logger.new_logger(mol, verbose)
     cput0 = log.init_timer()
-    if vhfopt is None:
-        vhfopt = _VHFOpt(mol).build()
+    vhfopt = _resolve_vhfopt(mol, vhfopt, omega, lr_factor, sr_factor)
     mol = vhfopt.sorted_mol
     nao_orig = vhfopt.mol.nao
 
@@ -266,8 +266,6 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
     n_dm, nao = dms.shape[:2]
     assert n_dm <= 2
-
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
     ao_loc = mol.ao_loc
     uniq_l_ctr = mol.uniq_l_ctr
@@ -308,7 +306,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
-        rys = _get_rys_table(2 * uniq_l.max() + 2, omega, lr_factor, sr_factor)
+        rys = _get_rys_table(2 * uniq_l.max() + 2, *vhfopt.rsh)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         dd_pool = cp.empty((workers, DD_CACHE_MAX), dtype=np.float64)
@@ -470,7 +468,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     assert mol.omega >= 0
     log = logger.new_logger(mol, verbose)
     cput0 = log.init_timer()
-    vhfopt = _VHFOpt(mol).build()
+    vhfopt = _resolve_vhfopt(mol, None, omega, lr_factor, sr_factor)
 
     mol = vhfopt.sorted_mol
     dm = cp.asarray(dm, order='C')
@@ -480,8 +478,6 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
     n_dm, nao = dms.shape[:2]
     assert n_dm == 1
-
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
     natm = mol.natm
     if atoms_slice is None:
@@ -499,7 +495,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     diffuse_exps, diffuse_ctr_coef = extract_pgto_params(mol, 'diffuse')
 
     bas_ij_cache = _cache_q_cond_and_non0pairs(
-        mol, vhfopt.rys_envs, vhfopt.direct_scf_tol, 6, tril=False)
+        mol, vhfopt.rys_envs, vhfopt.direct_scf_tol, 6, tril=False, rsh=vhfopt.rsh)
     bas_ij_cache = _make_pair_mappings_for_atoms_slice(
         mol, bas_ij_cache, atoms_slice)
 
@@ -540,7 +536,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
                          for k, v in bas_ij_cache.items()}
 
         rys_envs = vhfopt.rys_envs
-        rys = _get_rys_table(2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
+        rys = _get_rys_table(2 * uniq_l.max() + 1, *vhfopt.rsh)
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
         t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *cput0)
@@ -852,7 +848,6 @@ def _get_jk_mo(hessobj, mol, dms, mo_coeff, mo_occ,
     '''
     assert hermi == 1
     mf = hessobj.base
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
     vj = vk = None
     nao = dms.shape[-1]
     dms = dms.reshape(-1,nao,nao)
@@ -860,21 +855,19 @@ def _get_jk_mo(hessobj, mol, dms, mo_coeff, mo_occ,
     # When hessian obj is converted from CPU instance, _opt_jengine and _opt_gpu
     # might not be initialized
     if with_j:
-        if omega not in mf._opt_jengine:
-            mf._opt_jengine[omega] = j_engine._VHFOpt(mol, mf.direct_scf_tol).build()
-        jopt = mf._opt_jengine[omega]
+        if 0. not in mf._opt_jengine:
+            with mol.with_range_coulomb(0.):
+                mf._opt_jengine[0.] = j_engine._VHFOpt(mol, mf.direct_scf_tol).build()
+        jopt = mf._opt_jengine[0.]
         _dms = jopt.apply_coeff_C_mat_CT(dms)
         vj = jopt.get_j(_dms, mf.verbose)
         _mo_coeff = jopt.apply_coeff_C_mat(mo_coeff)
         _mocc = _mo_coeff[:,mo_occ>0.5]
         vj = _ao2mo(vj, _mocc, _mo_coeff).reshape(n_dm,-1)
     if with_k:
-        if omega not in mf._opt_gpu:
-            with mol.with_range_coulomb(omega):
-                mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
-        kopt = mf._opt_gpu[omega]
+        kopt = _get_vhfopt(mf, mol, omega, lr_factor, sr_factor)
         _dms = kopt.apply_coeff_C_mat_CT(dms)
-        vk = kopt.get_k(_dms, hermi, mf.verbose, omega, lr_factor, sr_factor)
+        vk = kopt.get_k(_dms, hermi, mf.verbose)
         _mo_coeff = kopt.apply_coeff_C_mat(mo_coeff)
         _mocc = _mo_coeff[:,mo_occ>0.5]
         vk = _ao2mo(vk, _mocc, _mo_coeff).reshape(n_dm,-1)
