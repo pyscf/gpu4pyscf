@@ -51,6 +51,7 @@ add_library(gecp SHARED
   ecp_type2.cu
   ecp_type2_ip.cu
   ecp_type2_ipip.cu
+  ecp_type2_lowmem.cu
 )
 
 set_target_properties(gecp PROPERTIES
