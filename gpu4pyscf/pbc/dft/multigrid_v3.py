@@ -2105,7 +2105,7 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         assert cell.uniq_l_ctr[:,0].max() <= LMAX
         self._wrap_Ls = _get_wrap_Ls(cell)
         if self._wrap_Ls is not None:
-            coords = coords - wrap_Ls
+            coords = cell.atom_coords() - self._wrap_Ls
             ptr = cell._atm[:,PTR_COORD]
             cell._env[ptr[:,None] + np.arange(3)] = coords
 
