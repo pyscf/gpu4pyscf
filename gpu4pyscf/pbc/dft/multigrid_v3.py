@@ -1879,7 +1879,7 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         veff = _inverse_wannier_transform_fock(ni, veff, kpts_band)
 
     veff = _format_jks(veff, dm_kpts, input_band, input_kpts)
-    veff = tag_array(veff, ecoul=ecoul, exc=xc_energy_sum, ehfk=0, enlc=0)
+    veff = tag_array(veff, ecoul=ecoul, exc=xc_energy_sum, exx=0, enlc=0)
     t0 = log.timer_debug1("xc matrix", *t0)
     return n_electrons, xc_energy_sum, veff
 
@@ -1921,10 +1921,10 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         if with_j:
             vj = ni.get_j(dm_kpts[0]+dm_kpts[1], hermi, input_kpts, kpts_band)
             veff = cp.stack([vj, vj])
-            return tag_array(veff, ecoul=vj.ecoul, exc=0, ehfk=0, enlc=0)
+            return tag_array(veff, ecoul=vj.ecoul, exc=0, exx=0, enlc=0)
         else:
             veff = cp.zeros_like(dm_kpts)
-            return tag_array(veff, ecoul=0, exc=0, ehfk=0, enlc=0)
+            return tag_array(veff, ecoul=0, exc=0, exx=0, enlc=0)
 
     dm_sc = _wannier_transform_dm(ni, dm_kpts, kpts, hermi, xctype)
     assert len(dm_sc) == 2
@@ -2019,7 +2019,7 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
             _inverse_wannier_transform_fock(ni, veff_b, kpts_band)])
 
     veff = _format_jks(veff, dm_kpts, input_band, input_kpts)
-    veff = tag_array(veff, ecoul=ecoul, exc=xc_energy_sum, ehfk=0, enlc=0)
+    veff = tag_array(veff, ecoul=ecoul, exc=xc_energy_sum, exx=0, enlc=0)
     t0 = log.timer_debug1("xc matrix", *t0)
     return n_electrons, xc_energy_sum, veff
 

@@ -41,7 +41,7 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
         raise NotImplementedError(f'NLC functional {ks.xc} + {ks.nlc}')
 
     hybrid = ni.libxc.is_hybrid_xc(ks.xc)
-    ehfk = enlc = 0
+    exx = enlc = 0
 
     # TODO GKS with hybrid functional
     if hybrid:
@@ -95,15 +95,15 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
         vxc += vj - vk
 
         if ground_state:
-            ehfk = -cp.einsum('ij,ji', dm, vk).real * .5
-            exc += ehfk
+            exx = -cp.einsum('ij,ji', dm, vk).real * .5
+            exc += exx
 
     if ground_state:
         ecoul = float(cp.einsum('ij,ji', dm, vj).real) * .5
     else:
         ecoul = None
 
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, ehfk=ehfk, enlc=enlc, vj=None, vk=None)
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=None, vk=None)
     return vxc
 
 

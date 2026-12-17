@@ -578,7 +578,7 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     if len(shape) == 3 and shape[0] != kpts_band.shape[0]:
         shape[0] = kpts_band.shape[0]
     veff = veff.reshape(shape)
-    veff = tag_array(veff, ecoul=ecoul, exc=excsum, ehfk=0, enlc=0)
+    veff = tag_array(veff, ecoul=ecoul, exc=excsum, exx=0, enlc=0)
     return nelec, excsum, veff
 
 # Note nr_uks handles only one set of KUKS density matrices (alpha, beta) in
@@ -678,7 +678,7 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     if len(shape) == 4 and shape[1] != kpts_band.shape[1]:
         shape[1] = kpts_band.shape[1]
     veff = veff.reshape(shape)
-    veff = tag_array(veff, ecoul=ecoul, exc=excsum, ehfk=0, enlc=0)
+    veff = tag_array(veff, ecoul=ecoul, exc=excsum, exx=0, enlc=0)
     return nelec, excsum, veff
 
 def get_rho(ni, dm, kpts=None):

@@ -145,7 +145,7 @@ def energy_elec(mf, dm_kpts=None, h1e_kpts=None, vhf=None):
         e1 = weight * cp.einsum('kij,kji', h1e_kpts, dm_kpts).get()[()]
     ecoul = vhf.ecoul
     exc = vhf.exc.real
-    ehfk = vhf.ehfk
+    exx = vhf.exx
     enlc = vhf.enlc
     E_U = vhf.E_U.real
     e2 = ecoul + exc + E_U
@@ -154,7 +154,7 @@ def energy_elec(mf, dm_kpts=None, h1e_kpts=None, vhf=None):
     mf.scf_summary['e2'] = e2.real
     mf.scf_summary['coul'] = ecoul.real
     mf.scf_summary['exc'] = exc
-    mf.scf_summary['ehfk'] = ehfk
+    mf.scf_summary['exx'] = exx
     mf.scf_summary['enlc'] = enlc
     mf.scf_summary['E_U'] = E_U.real
     logger.debug(mf, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s  EU = %s',

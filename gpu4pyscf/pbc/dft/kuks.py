@@ -50,7 +50,7 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
     hybrid = ni.libxc.is_hybrid_xc(ks.xc)
     nkpts = len(kpts)
     weight = 1. / nkpts
-    ehfk = enlc = 0
+    exx = enlc = 0
 
     if isinstance(ni, multigrid.MultiGridNumIntBase):
         if ks.do_nlc():
@@ -79,9 +79,9 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
     if hybrid:
         vxc = vxc - vk
         if ground_state:
-            ehfk = -float(cp.einsum('nKij,nKji->', dm, vk).real.get()) * .5 * weight
-            exc += ehfk
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, ehfk=ehfk, enlc=enlc)
+            exx = -float(cp.einsum('nKij,nKji->', dm, vk).real.get()) * .5 * weight
+            exc += exx
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc)
     if vj_sr is not None:
         vxc.vj = vj_sr
     if vk_sr is not None:
@@ -99,7 +99,7 @@ def energy_elec(mf, dm_kpts=None, h1e_kpts=None, vhf=None):
     e1 = weight * cp.einsum('kij,nkji->', h1e_kpts, dm_kpts).get()
     ecoul = vhf.ecoul
     exc = vhf.exc.real
-    ehfk = vhf.ehfk
+    exx = vhf.exx
     enlc = vhf.enlc
     e2 = ecoul + exc
     tot_e = e1 + e2
@@ -107,7 +107,7 @@ def energy_elec(mf, dm_kpts=None, h1e_kpts=None, vhf=None):
     mf.scf_summary['e2'] = e2.real
     mf.scf_summary['coul'] = ecoul.real
     mf.scf_summary['exc'] = exc
-    mf.scf_summary['ehfk'] = ehfk # Attention: ehfk is also included in exc
+    mf.scf_summary['exx'] = exx # Attention: exx is also included in exc
     mf.scf_summary['enlc'] = enlc # Attention: enlc is also included in exc
     logger.debug(mf, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s', e1, e2, ecoul, exc)
     if abs(ecoul.imag) > mf.cell.precision*10:
