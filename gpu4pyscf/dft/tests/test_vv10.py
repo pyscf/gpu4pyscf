@@ -144,6 +144,148 @@ class KnownValues(unittest.TestCase):
         }
         self._check_emulation(ref, mol_unrestricted, restricted=False, density_fitting=True)
 
+    def test_vv10_enlc_tag(self):
+        mol = pyscf.M(
+            atom = "He 0 0 0",
+            basis = "6-31g",
+            verbose = 0,
+        )
+
+        ### Q-Chem reference
+        # $rem
+        # JOBTYPE force
+        # METHOD wB97MV
+        # XC_GRID              000099000590
+        # NL_GRID              000050000194
+        # BASIS 6-31g
+        # SYMMETRY      FALSE
+        # SYM_IGNORE    TRUE
+        # MAX_SCF_CYCLES 100
+        # PURECART 1111
+        # SCF_CONVERGENCE 10
+        # THRESH        14
+        # ri_j        True
+        # ri_k        True
+        # aux_basis RIJK-def2-TZVP
+        # SCF_PRINT            1
+        # $end
+
+        mf = rks.RKS(mol, xc = "wB97M-V")
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        ref_enlc = 0.00919088575868
+        ref_exx = -0.42423039948419
+        ref_e_local_xc = -0.60861929908199 + -0.03977057116414
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert abs(enlc - ref_enlc) < 1e-9
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert abs(exx - ref_exx) < 1e-10
+        assert 'exc' in mf.scf_summary
+        e_local_xc = mf.scf_summary['exc'] - enlc - exx
+        assert abs(e_local_xc - ref_e_local_xc) < 1e-9
+
+        mf = rks.RKS(mol, xc = "wB97M-V").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.range_separated_mode = 'mix_inside_kernel'
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        ref_enlc = 0.00919091474566
+        ref_exx = -0.42423491402163
+        ref_e_local_xc = -0.60866055157707 + -0.03977088431994
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert abs(enlc - ref_enlc) < 1e-9
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert abs(exx - ref_exx) < 1e-10
+        assert 'exc' in mf.scf_summary
+        e_local_xc = mf.scf_summary['exc'] - enlc - exx
+        assert abs(e_local_xc - ref_e_local_xc) < 1e-9
+
+        mf = uks.UKS(mol, xc = "wB97M-V")
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        ref_enlc = 0.00919088575868
+        ref_exx = -0.42423039948419
+        ref_e_local_xc = -0.60861929908199 + -0.03977057116414
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert abs(enlc - ref_enlc) < 1e-9
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert abs(exx - ref_exx) < 1e-10
+        assert 'exc' in mf.scf_summary
+        e_local_xc = mf.scf_summary['exc'] - enlc - exx
+        assert abs(e_local_xc - ref_e_local_xc) < 1e-9
+
+        mf = uks.UKS(mol, xc = "wB97M-V").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.range_separated_mode = 'mix_inside_kernel'
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        ref_enlc = 0.00919091474566
+        ref_exx = -0.42423491402163
+        ref_e_local_xc = -0.60866055157707 + -0.03977088431994
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert abs(enlc - ref_enlc) < 1e-9
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert abs(exx - ref_exx) < 1e-10
+        assert 'exc' in mf.scf_summary
+        e_local_xc = mf.scf_summary['exc'] - enlc - exx
+        assert abs(e_local_xc - ref_e_local_xc) < 1e-9
+
+        # PBE
+
+        mf = rks.RKS(mol, xc = "PBE")
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert enlc == 0
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert exx == 0
+
+        mf = rks.RKS(mol, xc = "PBE").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert enlc == 0
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert exx == 0
+
+        mf = uks.UKS(mol, xc = "PBE")
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert enlc == 0
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert exx == 0
+
+        mf = uks.UKS(mol, xc = "PBE").density_fit(auxbasis = 'def2-universal-jkfit')
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        assert mf.converged
+        assert 'enlc' in mf.scf_summary
+        enlc = mf.scf_summary['enlc']
+        assert enlc == 0
+        assert 'exx' in mf.scf_summary
+        exx = mf.scf_summary['exx']
+        assert exx == 0
+
 if __name__ == '__main__':
     print('Full Tests for VV10 Emulation')
     unittest.main()

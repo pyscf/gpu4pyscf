@@ -38,6 +38,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         rks.initialize_grids(ks, mol, dm[0]+dm[1])
 
     ni = ks._numint
+    exx = enlc = 0
     if hermi == 2:  # because rho = 0
         n, exc, vxc = (0,0), 0, 0
     else:
@@ -75,16 +76,17 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         if vj_last is not None:
             vhf += asarray(vhf_last.vj)
         vxc += vhf
-        exc += float(cupy.einsum('nij,nji->', dm_orig, vhf).real.get()) * .5
+        exx = float(cupy.einsum('nij,nji->', dm_orig, vhf).real.get()) * .5
         if ecoul is not None:
-            exc -= ecoul
+            exx -= ecoul
+        exc += exx
         log.timer_debug1('vk', *cput2)
     else:
         if vj_last is not None:
             vhf += asarray(vhf_last.vj)
         vxc += vhf
     t0 = log.timer('veff', *t0)
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, vj=vhf)
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=vhf)
     return vxc
 
 

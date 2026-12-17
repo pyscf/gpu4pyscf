@@ -1586,7 +1586,7 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     kpts_band, input_band = _format_kpts_band(kpts_band, input_kpts), kpts_band
     veff = convert_xc_on_g_mesh_to_fock(ni, xc_for_fock, hermi, kpts_band, with_tau = (xc_type == "MGGA"))
     veff = _format_jks(veff, dm_kpts, input_band, input_kpts)
-    veff = tag_array(veff, ecoul=coulomb_energy, exc=xc_energy_sum)
+    veff = tag_array(veff, ecoul=coulomb_energy, exc=xc_energy_sum, exx=0, enlc=0)
     t0 = log.timer("xc", *t0)
     return n_electrons, xc_energy_sum, veff
 
@@ -1688,7 +1688,7 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     kpts_band, input_band = _format_kpts_band(kpts_band, input_kpts), kpts_band
     veff = convert_xc_on_g_mesh_to_fock(ni, xc_for_fock, hermi, kpts_band, with_tau = (xc_type == "MGGA"))
     veff = _format_jks(veff, dm_kpts, input_band, input_kpts)
-    veff = tag_array(veff, ecoul=coulomb_energy, exc=xc_energy_sum)
+    veff = tag_array(veff, ecoul=coulomb_energy, exc=xc_energy_sum, exx=0, enlc=0)
     t0 = log.timer("xc", *t0)
     return n_electrons, xc_energy_sum, veff
 

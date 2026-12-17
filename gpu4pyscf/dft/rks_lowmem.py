@@ -93,6 +93,7 @@ class RKS(rks.RKS):
 
         ni = self._numint
         n, exc, vxc = ni.nr_rks(mol, self.grids, self.xc, dm)
+        exx = enlc = 0
         if self.do_nlc():
             if ni.libxc.is_nlc(self.xc):
                 xc = self.xc
@@ -151,15 +152,15 @@ class RKS(rks.RKS):
                 dm = dm_or_wfn.copy()
             nao = dm.shape[-1]
             dm[cp.diag_indices(nao)] *= .5
-            exc += float(pack_tril(dm).dot(vhf).get())
-            exc -= ecoul
+            exx = float(pack_tril(dm).dot(vhf).get()) - ecoul
+            exc += exx
             log.timer_debug1('vk', *cput2)
         else:
             vxc += vhf
 
         vxc = vxc.get()
         log.timer('veff', *cput0)
-        vxc = pyscf_lib.tag_array(vxc, ecoul=ecoul, exc=exc, vj=vhf.get())
+        vxc = pyscf_lib.tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=vhf.get())
         return vxc
 
     def energy_elec(self, dm_or_wfn, h1e, vhf):
@@ -178,12 +179,16 @@ class RKS(rks.RKS):
         e1 = float(h1e.dot(dm_tril) * 2)
         ecoul = vhf.ecoul
         exc = vhf.exc
+        exx = vhf.exx
+        enlc = vhf.enlc
         e2 = ecoul + exc
         e_tot = e1 + e2
         self.scf_summary['e1'] = e1
         self.scf_summary['e2'] = e2
         self.scf_summary['coul'] = ecoul
         self.scf_summary['exc'] = exc
+        self.scf_summary['exx'] = exx # Attention: exx is also included in exc
+        self.scf_summary['enlc'] = enlc # Attention: enlc is also included in exc
         logger.debug(self, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s', e1, e2, ecoul, exc)
         return e_tot, e2
 
