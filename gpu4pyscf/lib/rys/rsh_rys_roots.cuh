@@ -262,35 +262,6 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     return n_sr;
 }
 
-// The sign of omega selects full, long or short range for a single rule.
-__device__ static int rys_roots(const RysDesc &desc, int nroots, double theta, double rr,
-                                double omega, double *rw, int block_size, int rt_id,
-                                int stride, double factor = 1.)
-{
-    if (rt_id >= nroots) return 0;
-    if (omega < 0) {
-        return sr_rys_roots_coop(nroots, theta, rr, omega, *desc.sr, rw,
-                                 block_size, rt_id, stride, factor);
-    }
-    double x = theta * rr;
-    for (int i = rt_id; i < nroots; i += stride) {
-        double r, w;
-        rys_regular_pair(desc.regular, nroots, i, theta, x, omega, r, w);
-        rw[2*i*block_size] = r;
-        rw[(2*i+1)*block_size] = w * factor;
-    }
-    return nroots;
-}
-
-// Same-sign mixtures outside the fitted interval and signed measures retain
-// the FR + LR decomposition. Keep in sync with _rys_two_rules in rys.py.
-__host__ __device__ static inline bool rys_two_rules(double omega, double lr, double sr)
-{
-    if (omega >= 0 || lr == 0) return false;
-    double ratio = lr / sr;
-    return ratio < 0.2 || ratio > 7.;
-}
-
 constexpr int MIX_RYS_PATCH_DOUBLES = 70;
 constexpr double MIX_RYS_CT = 36.;
 constexpr double MIX_RYS_CUT = 100.;
@@ -364,29 +335,32 @@ __device__ static int mixed_rys_roots(const RysTableDesc &desc, int n, double x,
     return n;
 }
 
-__device__ __forceinline__
-int rys_roots_for_k(const RysDesc &desc, int count, double theta, double rr, double *rw,
-                    double omega, double lr_factor, double sr_factor,
-                    int block_size, int stride, int rt_id)
+// count is the number of root-weight pairs consumed by the recurrence.
+__device__ static int rys_roots(const RysDesc &desc, int count, double theta, double rr,
+                                double *rw, int block_size, int rt_id, int stride)
 {
-    if (omega < 0 && lr_factor != 0) {
-        if (!rys_two_rules(omega, lr_factor, sr_factor)) {
-            double a = -omega / sqrt(omega*omega + theta);
-            double scale = fabs(lr_factor) > fabs(sr_factor) ? lr_factor : sr_factor;
-            return mixed_rys_roots(*desc.sr, count, theta*rr, a, scale, rw, block_size, stride, rt_id);
-        }
-        int n = count / 2;
-        rys_roots(desc, n, theta, rr, 0., rw, block_size, rt_id, stride, sr_factor);
-        rys_roots(desc, n, theta, rr, -omega, rw + count * block_size,
-                  block_size, rt_id, stride, lr_factor - sr_factor);
-        return count;
+    if (rt_id >= count) return 0;
+    if (desc.type == RYS_SR) {
+        return sr_rys_roots_coop(count, theta, rr, desc.omega, *desc.rsh, rw,
+                                 block_size, rt_id, stride, desc.factor);
     }
-    double factor = omega < 0 ? sr_factor : lr_factor;
-    return rys_roots(desc, count, theta, rr, omega, rw, block_size, rt_id, stride, factor);
+    double x = theta * rr;
+    if (desc.type == RYS_MIXED) {
+        double a = fabs(desc.omega) / sqrt(desc.omega * desc.omega + theta);
+        return mixed_rys_roots(*desc.rsh, count, x, a, desc.factor, rw, block_size, stride, rt_id);
+    }
+
+    for (int i = rt_id; i < count; i += stride) {
+        double r, w;
+        rys_regular_pair(desc.regular, count, i, theta, x, desc.omega, r, w);
+        rw[2*i*block_size] = r;
+        rw[(2*i+1)*block_size] = w * desc.factor;
+    }
+    return count;
 }
 
 __device__ __forceinline__
-int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega, const RysDesc &desc,
+int sr_rys_roots_3c(int nroots, double theta, double theta_ij, const RysDesc &desc,
                     const double *rjri, const double *Rpq,
                     double *rw, int nst, int gout_id, int gout_stride)
 {
@@ -399,7 +373,7 @@ int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega, con
     double ypq = Rpq[nst];
     double zpq = Rpq[2*nst];
     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-    return sr_rys_roots_coop(nroots, theta, rr, omega, *desc.sr, rw, nst, gout_id, gout_stride, 1., Kab);
+    return sr_rys_roots_coop(nroots, theta, rr, desc.omega, *desc.rsh, rw, nst, gout_id, gout_stride, 1., Kab);
 }
 
 // Compact precomputed per-(ai, aj, ak) state for nroots = 1

@@ -22,7 +22,7 @@
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/gxyz_offset.cuh"
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
 #include "pbc/create_tasks.cu"
@@ -395,9 +395,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                double lr_factor = 0.;
-                double sr_factor = 1.;
-                rys_roots(envs.rys, nroots, theta, rr, jmat.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
                     int lkl = lk + ll;
@@ -480,7 +478,7 @@ int PBC_build_j(double *vj, double *dm, int n_dm, int nao,
                 int *supcell_shl, int *Ts_ij_lookup, int nimgs, int nimgs_uniq_pair,
                 float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                 float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
-                int64_t *pool, int nbas_cell0, int *bas, double omega, cudaStream_t stream)
+                int64_t *pool, int nbas_cell0, int *bas, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -514,9 +512,7 @@ int PBC_build_j(double *vj, double *dm, int n_dm, int nao,
         npairs_ij, npairs_kl, NULL, NULL, NULL, NULL, dm_cond, cutoff,
         ntiles_i, ntiles_j, ntiles_k, ntiles_l};
 
-    JKMatrix jmat = {vj, NULL, dm, n_dm, 0, omega};
-    jmat.lr_factor = 0;
-    jmat.sr_factor = 1;
+    JKMatrix jmat = {vj, NULL, dm, n_dm, 0, envs->rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);

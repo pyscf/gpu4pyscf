@@ -379,6 +379,16 @@ def test_int2c2e():
     ref = mol.intor('int2c2e_ip1')
     assert abs(j2c.get() - ref).max() < 1e-11
 
+@pytest.mark.parametrize('lr,sr', [(-.2, .6), (.1, .6), (.9, .1)])
+def test_unsupported_mixed_rys(lr, sr):
+    mol = pyscf.M(atom='He 0 0 0', basis='sto-3g', verbose=0)
+    opt = int3c2e_bdiv.Int3c2eOpt(mol, mol).build()
+    for evaluate in (int3c2e_bdiv.int2c2e, int3c2e_bdiv.int2c2e_ip1):
+        with pytest.raises(ValueError, match='LR/SR'):
+            evaluate(mol, omega=.3, lr_factor=lr, sr_factor=sr)
+    with pytest.raises(ValueError, match='LR/SR'):
+        opt.int3c2e_evaluator(omega=.3, lr_factor=lr, sr_factor=sr)
+
 def test_int2c2e_rsh():
     mol = pyscf.M(
         atom='''C1   1.3   .2       .3

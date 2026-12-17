@@ -117,25 +117,3 @@ int init_rys_table(RysTableDesc **out, double **regular, cudaStream_t stream)
     *out = desc;
     return 0;
 }
-
-// Exercise the same cooperative writes as the integral kernels, with theta = 1.
-__global__ static void eval_rys_kernel(RysDesc desc, int n, int count, double omega, double lr, double sr,
-                                       const double *x, double *rw)
-{
-    setup_context();
-    int i = global_x;
-    if (i >= count * n) return;
-    int roots = rys_two_rules(omega, lr, sr) ? 2*n : n;
-    rys_roots_for_k(desc, roots, 1., x[i / n], rw + (i / n) * 2*roots, omega, lr, sr, 1, n, i % n);
-}
-
-extern "C"
-int eval_rys_test(const RysDesc *desc, int n, int count, double omega, double lr, double sr,
-                  const double *x, double *rw, cudaStream_t stream)
-{
-    if (n < 1 || n > RYS_MAX_ROOTS) return 1;
-    auto grid = make_grid((n * count + 127) / 128);
-    auto block = make_block(128);
-    LAUNCH_KERNEL(eval_rys_kernel, grid, block, 0, stream, *desc, n, count, omega, lr, sr, x, rw);
-    return (int)cudaGetLastError();
-}

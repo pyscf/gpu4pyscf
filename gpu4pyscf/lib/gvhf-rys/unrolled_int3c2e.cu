@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #define THREADS         256
 #define POOL_SIZE       25600
@@ -11,7 +11,6 @@
 
 #define KERNEL_ARGS \
     double *out, RysIntEnvVars& envs, double *pool, \
-    double omega, double lr_factor, double sr_factor, \
     int shl_pair0, int shl_pair1, \
     int ksh0, int ksh1, int iprim, int jprim, int kprim, \
     uint32_t *bas_ij_idx, int *ao_pair_loc, \
@@ -20,7 +19,7 @@
     int thread_id, int worker_id, double *shared_memory
 
 #define CALL_UNROLLED_KERNEL(KERNEL) \
-    KERNEL(out, envs, pool, omega, lr_factor, sr_factor, shl_pair0, shl_pair1, ksh0, ksh1, iprim, jprim, kprim, \
+    KERNEL(out, envs, pool, shl_pair0, shl_pair1, ksh0, ksh1, iprim, jprim, kprim, \
     bas_ij_idx, ao_pair_loc, ao_pair_offset, aux_start, naux, reorder_aux, to_sph, thread_id, worker_id, shared_memory)
 
 
@@ -35,10 +34,7 @@ void int3c2e_000(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 1;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 1;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -88,7 +84,7 @@ void int3c2e_000(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 gout[0] += 1 * fac1 * wt;
@@ -122,10 +118,7 @@ void int3c2e_100(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 1;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 1;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -175,7 +168,7 @@ void int3c2e_100(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -220,10 +213,7 @@ void int3c2e_110(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -273,7 +263,7 @@ void int3c2e_110(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -334,10 +324,7 @@ void int3c2e_200(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -387,7 +374,7 @@ void int3c2e_200(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -455,10 +442,7 @@ void int3c2e_210(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -508,7 +492,7 @@ void int3c2e_210(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -621,10 +605,7 @@ void int3c2e_220(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 3;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 3;
     __syncthreads();
     double *rjri = shared_memory + st_id;
     double *Rpq = shared_memory + 384 + st_id;
@@ -702,7 +683,7 @@ void int3c2e_220(KERNEL_ARGS)
             }
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, 128, 2, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, 128, gout_id, 2);
             for (int irys = 0; irys < nroots; ++irys) {
                 __syncthreads();
                 double rt = rw[irys*256];
@@ -923,10 +904,7 @@ void int3c2e_001(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 1;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 1;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -976,7 +954,7 @@ void int3c2e_001(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -1021,10 +999,7 @@ void int3c2e_101(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -1074,7 +1049,7 @@ void int3c2e_101(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -1136,10 +1111,7 @@ void int3c2e_111(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -1189,7 +1161,7 @@ void int3c2e_111(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -1288,10 +1260,7 @@ void int3c2e_201(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -1341,7 +1310,7 @@ void int3c2e_201(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -1436,10 +1405,7 @@ void int3c2e_211(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 3;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 3;
     __syncthreads();
     double *rjri = shared_memory + st_id;
     double *Rpq = shared_memory + 192 + st_id;
@@ -1517,7 +1483,7 @@ void int3c2e_211(KERNEL_ARGS)
             }
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, 64, 4, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, 64, gout_id, 4);
             for (int irys = 0; irys < nroots; ++irys) {
                 __syncthreads();
                 double rt = rw[irys*128];
@@ -1743,10 +1709,7 @@ void int3c2e_002(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -1796,7 +1759,7 @@ void int3c2e_002(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -1848,10 +1811,7 @@ void int3c2e_102(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 2;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 2;
     double *rw = shared_memory + st_id;
     for (int ijk_idx = st_id; ijk_idx < nst; ijk_idx += nst_per_block) {
         int shl_pair_in_block = ijk_idx / nksh;
@@ -1901,7 +1861,7 @@ void int3c2e_102(KERNEL_ARGS)
             double zpq = zij - env[rk+2];
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, nst_per_block, 1, 0);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
             for (int irys = 0; irys < nroots; ++irys) {
                 double wt = rw[(2*irys+1)*nst_per_block];
                 double rt = rw[ 2*irys   *nst_per_block];
@@ -1980,10 +1940,7 @@ void int3c2e_112(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 3;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 3;
     __syncthreads();
     double *rjri = shared_memory + st_id;
     double *Rpq = shared_memory + 192 + st_id;
@@ -2061,7 +2018,7 @@ void int3c2e_112(KERNEL_ARGS)
             }
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, 64, 4, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, 64, gout_id, 4);
             for (int irys = 0; irys < nroots; ++irys) {
                 __syncthreads();
                 double rt = rw[irys*128];
@@ -2226,10 +2183,7 @@ void int3c2e_202(KERNEL_ARGS)
     int nshl_pair = shl_pair1 - shl_pair0;
     int nksh = ksh1 - ksh0;
     int nst = nshl_pair * nksh;
-    int nroots = 3;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
+    constexpr int nroots = 3;
     __syncthreads();
     double *rjri = shared_memory + st_id;
     double *Rpq = shared_memory + 384 + st_id;
@@ -2307,7 +2261,7 @@ void int3c2e_202(KERNEL_ARGS)
             }
             double rr = xpq * xpq + ypq * ypq + zpq * zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor, 128, 2, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, 128, gout_id, 2);
             for (int irys = 0; irys < nroots; ++irys) {
                 __syncthreads();
                 double rt = rw[irys*256];
@@ -2457,7 +2411,6 @@ void int3c2e_202(KERNEL_ARGS)
 
 __device__ inline
 int int3c2e_unrolled(double *out, RysIntEnvVars& envs, double *pool,
-                    double omega, double lr_factor, double sr_factor,
                     int shl_pair0, int shl_pair1, int ksh0, int ksh1,
                     int iprim, int jprim, int kprim, int li, int lj, int lk,
                     uint32_t *bas_ij_idx, int *ao_pair_loc,

@@ -19,7 +19,7 @@ from functools import reduce
 import numpy as np
 import cupy as cp
 from pyscf import lib, gto
-from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
+from gpu4pyscf.lib.rys import _rsh_rys_envs
 from gpu4pyscf.lib import logger
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.df import int3c2e
@@ -337,7 +337,6 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
         sum_results : bool
             If True, aggregate all sets of derivatives into a single result.
     '''
-    assert lr_factor is None and sr_factor is None
     log = logger.new_logger(vhfopt.mol, verbose)
     cput0 = log.init_timer()
     mol = vhfopt.sorted_mol
@@ -384,8 +383,7 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    mixed_rsh = _rys_two_rules(omega, lr_factor, sr_factor)
-    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)], mixed_rsh=mixed_rsh)
+    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)])
                for t in tasks}
 
     nf = (uniq_l + 1) * (uniq_l + 2) // 2
@@ -452,9 +450,6 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
                 ctypes.cast(_dm1.data.ptr, ctypes.c_void_p),
                 ctypes.cast(_dm2.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
                 rys_envs, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),

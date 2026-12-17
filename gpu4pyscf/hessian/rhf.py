@@ -25,7 +25,7 @@ import numpy as np
 from pyscf.hessian import rhf as rhf_hess_cpu
 from pyscf import lib, gto
 from pyscf.gto import ATOM_OF
-from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
+from gpu4pyscf.lib.rys import _rsh_rys_envs
 from gpu4pyscf.gto.ecp import get_ecp_ip, get_ecp_ipip
 from gpu4pyscf.scf import cphf, j_engine
 from gpu4pyscf.lib.cupy_helper import (
@@ -210,8 +210,6 @@ def _hess_nuc_without_ecp(mol, dm0):
     int3c2e_opt = Int3c2eOpt(sorted_mol, fakemol).build()
     dm = sorted_mol.apply_C_mat_CT(dm0)
 
-    omega, lr_factor, sr_factor = 0., 1., 1.
-
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2()
     gout_stride = cp.asarray(gout_stride, dtype=np.int32)
     lmax = sorted_mol.uniq_l_ctr[:,0].max()
@@ -229,9 +227,6 @@ def _hess_nuc_without_ecp(mol, dm0):
         ctypes.cast(de.data.ptr, ctypes.c_void_p),
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
         ctypes.byref(int3c2e_envs),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -256,7 +251,6 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
     '''Compute the energy per atom for
         j_factor * J_derivatives - k_factor * K_derivatives
     '''
-    assert lr_factor is None and sr_factor is None
     log = logger.new_logger(mol, verbose)
     cput0 = log.init_timer()
     if vhfopt is None:
@@ -330,9 +324,9 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
             if npairs_ij == 0 or npairs_kl == 0:
                 continue
             scheme1 = _ip2_quartets_scheme(
-                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
+                mol, uniq_l_ctr[[i, j, k, l]])
             scheme3 = _ip2_type3_quartets_scheme(
-                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
+                mol, uniq_l_ctr[[i, j, k, l]])
             blksize = QUEUE_DEPTH - 512
             for b0, b1 in lib.prange(0, npairs_kl, blksize):
                 err1 = kern1(
@@ -340,9 +334,6 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                     ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                     ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.c_double(omega),
-                    ctypes.c_double(lr_factor),
-                    ctypes.c_double(sr_factor),
                     rys_envs, (ctypes.c_int*2)(*scheme1),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(b1-b0),
@@ -367,9 +358,6 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
                     ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                     ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.c_double(omega),
-                    ctypes.c_double(lr_factor),
-                    ctypes.c_double(sr_factor),
                     rys_envs, (ctypes.c_int*2)(*scheme3),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(b1-b0),
@@ -411,7 +399,7 @@ def _partial_ejk_ip2(mol, dm, vhfopt=None, j_factor=1., k_factor=1.,
     log.timer_debug1('ejk_ip2', *cput0)
     return ejk
 
-def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
+def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -420,14 +408,12 @@ def _ip2_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False)
     ij_prims = nps[0] * nps[1]
     nroots = (order + 2) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mixed_rsh:
-        unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
     return n, gout_stride
 
-def _ip2_type3_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
+def _ip2_type3_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -436,8 +422,6 @@ def _ip2_type3_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=
     ij_prims = nps[0] * nps[1]
     nroots = (order + 2) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mixed_rsh:
-        unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
@@ -570,13 +554,10 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
                 continue
             llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
             scheme = _ip1_quartets_scheme(
-                mol, uniq_l_ctr[[i, j, k, l]], mixed_rsh=_rys_two_rules(omega, lr_factor, sr_factor))
+                mol, uniq_l_ctr[[i, j, k, l]])
             err = kern(
                 vj_ptr, vk_ptr, ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao), ctypes.c_int(atom0),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
                 rys_envs, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
@@ -623,7 +604,7 @@ def _get_jk_ip1(mol, dm, with_j=True, with_k=True, atoms_slice=None,
     log.timer('vj and vk gradients', *cput0)
     return vj, vk
 
-def _ip1_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
+def _ip1_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -638,8 +619,6 @@ def _ip1_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False)
     nroots = (order + 1) // 2 + 1
 
     unit = nroots*2 + g_size*3 + 6
-    if mixed_rsh:
-        unit += nroots * 2
     counts = (shm_size - ij_prims * 8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n

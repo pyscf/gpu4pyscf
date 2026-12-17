@@ -18,7 +18,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "unrolled_int3c2e.cu"
 #include "build_rys_gxyz.cuh"
@@ -29,7 +29,6 @@
 
 __global__ static
 void int3c2e_kernel(double *out, RysIntEnvVars envs, double *pool,
-                    double omega, double lr_factor, double sr_factor,
                     int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset, int naux,
@@ -92,9 +91,6 @@ while (1) {
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         int lij = li + lj;
         nroots = (lij + lk) / 2 + 1;
-        if (rys_two_rules(omega, lr_factor, sr_factor)) {
-            nroots *= 2;
-        }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh0*BAS_SLOTS+NPRIM_OF];
@@ -111,7 +107,7 @@ while (1) {
         nst_per_block = THREADS / gout_stride;
     }
     __syncthreads();
-    if (int3c2e_unrolled(out, envs, pool, omega, lr_factor, sr_factor,
+    if (int3c2e_unrolled(out, envs, pool,
                          shl_pair0, shl_pair1, ksh0, ksh1,
                          iprim, jprim, kprim, li, lj, lk, bas_ij_idx,
                          ao_pair_loc, ao_pair_offset, aux_start, naux,
@@ -222,8 +218,7 @@ while (1) {
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
-                            nst_per_block, gout_stride, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int lij = li + lj;
                 int stride_j = li + 1;
@@ -1588,7 +1583,6 @@ void cart2sph_kernel(double *out, double *input, PBCIntEnvVars envs,
 
 extern "C" {
 int fill_int3c2e(double *out, RysIntEnvVars *envs, double *pool,
-                 double omega, double lr_factor, double sr_factor,
                  int shm_size, int nbatches_shl_pair, int nbatches_ksh,
                  int *shl_pair_offsets, uint32_t *bas_ij_idx,
                  int *ksh_offsets, int *gout_stride_lookup, int *ao_pair_loc,
@@ -1603,7 +1597,7 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, double *pool,
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( int3c2e_kernel, blocks, threads, shm_size, stream,
-        out, *envs, pool, omega, lr_factor, sr_factor,
+        out, *envs, pool,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, naux,
         reorder_aux, to_sph, head, nbatches_shl_pair, nbatches_ksh);

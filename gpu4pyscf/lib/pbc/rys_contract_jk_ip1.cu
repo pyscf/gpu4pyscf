@@ -21,7 +21,7 @@
 
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 //#include "gvhf-rys/create_tasks.cu"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
@@ -353,7 +353,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots(envs.rys, nroots, theta, rr, jk.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
                     if (task_id >= ntasks) {
@@ -546,7 +546,7 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
                        float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                        float *diffuse_exps, float *dm_cond, float cutoff,
                        int64_t *pool, double *dd_pool, int nbas_cell0,
-                       int *bas, double omega, cudaStream_t stream)
+                       int *bas, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -580,9 +580,7 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
     }
     // *4 for the symmetry (i,j) = (j,i), (k,l) = (l,k) in J contraction
     // Additional factor 1/2 from the two-electron Coulomb operator
-    JKEnergy jk = {ejk, dm, 2.*j_factor, -k_factor, n_dm, omega};
-    jk.lr_factor = 0;
-    jk.sr_factor = 1;
+    JKEnergy jk = {ejk, dm, 2.*j_factor, -k_factor, n_dm, envs->rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);

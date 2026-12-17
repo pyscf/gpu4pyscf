@@ -364,7 +364,8 @@ def test_get_k_rsh_distant_centers():
     k_lr = get_jk(mol, dm, hermi=1, with_j=False, omega=omega)[1]
     k_sr = get_jk(mol, dm, hermi=1, with_j=False, omega=-omega)[1]
     assert abs(k_lr[0, 1]) > .05
-    for lr_factor, sr_factor in ((.65, .19), (1., 0.), (0., 1.), (1., 1.)):
+    for lr_factor, sr_factor in ((.65, .19), (1., 0.), (0., 1.), (1., 1.),
+                                 (.9, .1), (-.2, .7), (1e-9, 1.)):
         ref = lr_factor * k_lr + sr_factor * k_sr
         vk = jk.get_k(mol, cp.asarray(dm), hermi=1, omega=omega,
                       lr_factor=lr_factor, sr_factor=sr_factor)
@@ -477,11 +478,9 @@ def small_jk_model(request):
     return mol, density, transition
 
 
-@pytest.mark.parametrize('lr,sr', [(1., 0.), (0., 1.), (.7, .2)])
+@pytest.mark.parametrize('lr,sr', [(1., 0.), (0., 1.), (.7, .2), (.4, .4), (.9, .1), (0., -.3)])
 def test_weighted_exchange_and_full_coulomb(small_jk_model, lr, sr):
     mol, density, _ = small_jk_model
-    if mol._bas[:, gto.ANG_OF].max() > jk.LMAX and (lr not in (0, 1) or sr not in (0, 1)):
-        pytest.skip('High-angular CPU fallback supports only factors 0 and 1')
     omega = .3
     ref_j = get_jk(mol, density, hermi=1)[0]
     ref_k = (lr * get_jk(mol, density, hermi=1, omega=omega)[1]
@@ -578,8 +577,6 @@ def test_optimizer_geometry_reset(small_jk_model):
 @pytest.mark.parametrize('hermi', [0, 1])
 def test_range_separated_exchange_batch(small_jk_model, hermi):
     mol, density, transition = small_jk_model
-    if mol._bas[:, gto.ANG_OF].max() > jk.LMAX:
-        pytest.skip('High-angular CPU fallback supports only factors 0 and 1')
     dm = density if hermi else density + .02*transition
     batch = np.stack([dm, .4*dm])[:, None, ::-1, ::-1]
     before = batch.copy()

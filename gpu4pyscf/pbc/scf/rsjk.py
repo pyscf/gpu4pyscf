@@ -350,8 +350,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_build_k
             rys_envs = self.rys_envs
-            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1)
-            rsjk_omega = -self.omega
+            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
 
             for task in tasks:
                 i, j, k, l = task
@@ -384,7 +383,7 @@ class PBCJKMatrixOpt:
                     ctypes.c_float(log_cutoff), ctypes.c_float(dm_penalty),
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(cell.nbas),
-                    supmol._bas.ctypes, ctypes.c_double(rsjk_omega),
+                    supmol._bas.ctypes,
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError(f'PBC_build_k kernel for {llll} failed')
@@ -722,8 +721,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_build_j
             rys_envs = self.rys_envs
-            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1)
-            rsjk_omega = -self.omega
+            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
 
             for task in tasks:
                 i, j, k, l = task
@@ -756,7 +754,7 @@ class PBCJKMatrixOpt:
                     ctypes.c_float(log_cutoff), ctypes.c_float(dm_penalty),
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(cell.nbas),
-                    supmol._bas.ctypes, ctypes.c_double(rsjk_omega),
+                    supmol._bas.ctypes,
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError(f'PBC_build_j kernel for {llll} failed')
@@ -1001,8 +999,7 @@ class PBCJKMatrixOpt:
             kern_counts = 0
             kern = libpbc.PBC_jk_derivatives
             rys_envs = self.rys_envs
-            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1)
-            omega = -self.omega
+            rys_envs.rys = _get_rys_table(2 * uniq_l_ctr[:,0].max() + 1, -self.omega)
 
             for task in tasks:
                 i, j, k, l = task
@@ -1039,7 +1036,7 @@ class PBCJKMatrixOpt:
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dd_pool.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(cell.nbas),
-                    supmol._bas.ctypes, ctypes.c_double(omega),
+                    supmol._bas.ctypes,
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError(f'PBC_jk_derivatives kernel for {llll} failed')
@@ -1755,7 +1752,7 @@ def _cache_q_cond_and_non0pairs(vhfopt, tile=4, dd_pair_mask=None):
     s_kern.restype = ctypes.c_int
     rys_envs = vhfopt.rys_envs
     if omega < 0:
-        rys_envs.rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1)
+        rys_envs.rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1, omega)
     pair_cache = {}
 
     n = max(x.size for x in bas_idx_lookup)
@@ -1810,7 +1807,6 @@ def _cache_q_cond_and_non0pairs(vhfopt, tile=4, dd_pair_mask=None):
                          ctypes.cast(pair_ij.data.ptr, ctypes.c_void_p),
                          ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                          ctypes.c_uint32(pair_ij.size),
-                         ctypes.c_double(omega),
                          ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('PBCfill_qcond kernel failed for group {(i,j)} batch {b0}:{b1}')

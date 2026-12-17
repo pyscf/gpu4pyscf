@@ -25,7 +25,8 @@ from collections import Counter
 from pyscf.gto import ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD, PTR_COEFF
 from pyscf import lib, gto
 from pyscf.scf import _vhf
-from gpu4pyscf.lib.rys import _get_rys_table, _rsh_rys_envs
+from gpu4pyscf.lib.rys import (
+    _get_rys_table, _rsh_rys_envs, _check_rsh_factors, _mixed_rys_supported)
 from gpu4pyscf.lib.cupy_helper import (
     load_library, condense, transpose_sum, hermi_triu, asarray, ndarray)
 from gpu4pyscf.lib.utils import nearest_power2 as _nearest_power2
@@ -127,7 +128,8 @@ def get_jk(mol, dm, hermi=0, vhfopt=None, with_j=True, with_k=True,
 
     if omega == 0:
         vj, vk = vhfopt.get_jk(dms, hermi, log)
-        assert lr_factor == 1
+        if with_k and lr_factor != 1:
+            vk *= lr_factor
     else:
         if with_k:
             vk = vhfopt.get_k(dms, hermi, log, omega, lr_factor, sr_factor)
@@ -540,8 +542,6 @@ class _VHFOpt:
             # An additional integer to count for the proccessed pair_ijs
             pool = cp.empty(workers*QUEUE_DEPTH+3, dtype=np.int32)
 
-            omega, lr_factor, sr_factor = 0., 1., 1.
-
             timing_collection = _TimingCollector(log.timer_debug1)
             kern_counts = 0
             kern = libvhf_rys.RYS_build_jk
@@ -561,9 +561,6 @@ class _VHFOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.c_double(omega),
-                    ctypes.c_double(lr_factor),
-                    ctypes.c_double(sr_factor),
                     ctypes.byref(rys_envs),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
@@ -579,7 +576,7 @@ class _VHFOpt:
                     ctypes.c_float(log_cutoff),
                     ctypes.c_float(dm_penalty),
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
-                    mol._bas.ctypes, mol._env.ctypes,
+                    mol._bas.ctypes,
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError(f'RYS_build_jk kernel for {llll} failed')
@@ -698,7 +695,7 @@ class _VHFOpt:
             rys_envs = RysIntEnvVars(
                 mol.natm, mol.nbas,
                 _atm.data.ptr, _bas.data.ptr, _env.data.ptr,
-                pair_loc_on_gpu.data.ptr, _get_rys_table(nroots),
+                pair_loc_on_gpu.data.ptr, _get_rys_table(nroots, mol.omega),
             )
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
@@ -745,7 +742,7 @@ class _VHFOpt:
                     ctypes.c_float(log_cutoff),
                     ctypes.c_float(dm_penalty),
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
-                    mol._bas.ctypes, mol._env.ctypes,
+                    mol._bas.ctypes,
                     ctypes.c_int(nao_pairs),
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
@@ -799,6 +796,16 @@ class _VHFOpt:
             self.build()
         if callable(dms):
             dms = dms()
+        omega, lr_factor, sr_factor = _check_rsh_factors(self.mol, omega, lr_factor, sr_factor)
+        # The high-angular-momentum CPU path supports only pure operators.
+        if (omega != 0 and lr_factor != 0 and sr_factor != 0 and
+                (self.h_shls or not _mixed_rys_supported(lr_factor, sr_factor))):
+            vk = self.get_k(dms, hermi, verbose, 0., 1., 1.)
+            vk *= sr_factor
+            vk_lr = self.get_k(dms, hermi, verbose, abs(omega), 1., 0.)
+            vk += (lr_factor - sr_factor) * vk_lr
+            return vk
+
         mol = self.sorted_mol
         ao_loc = mol.ao_loc
         uniq_l = mol.uniq_l_ctr[:,0]
@@ -816,8 +823,6 @@ class _VHFOpt:
         log_cutoff = math.log(self.direct_scf_tol)
 
         diffuse_exps, diffuse_ctr_coef = extract_pgto_params(mol, 'diffuse')
-
-        omega, lr_factor, sr_factor = _check_rsh_factors(self.mol, omega, lr_factor, sr_factor)
 
         # Share a list iterator: concurrent next() calls can re-enter a generator.
         tasks = iter([(i,j,k,l)
@@ -867,9 +872,6 @@ class _VHFOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.c_double(omega),
-                    ctypes.c_double(lr_factor),
-                    ctypes.c_double(sr_factor),
                     ctypes.byref(rys_envs),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
@@ -929,9 +931,8 @@ class _VHFOpt:
             else:
                 scripts.append('jk->s1il')
             shls_excludes = [0, h_shls[0]] * 4
-            assert (lr_factor == sr_factor == 1 or
-                    (lr_factor, sr_factor) == (0, 1) or
-                    (lr_factor, sr_factor) == (1, 0))
+            if sr_factor == 0:
+                omega = abs(omega)
             with mol.with_range_coulomb(omega):
                 vs_h = _vhf.direct_mapdm('int2e_cart', 's8', scripts,
                                          dms, 1, mol._atm, mol._bas, mol._env,
@@ -939,6 +940,9 @@ class _VHFOpt:
             vk1 = asarray(vs_h[0])
             if hermi == 1:
                 vk1 = hermi_triu(vk1)
+            factor = sr_factor if omega < 0 else lr_factor
+            if factor != 1:
+                vk1 *= factor
             vk += vk1
         return vk
 
@@ -1010,8 +1014,7 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     nfi = (li + 1) * (li + 2) // 2
     nfj = (lj + 1) * (lj + 2) // 2
     nroots = lij + 1
-    if omega < 0:
-        rys_envs.rys = _get_rys_table(2 * min(LMAX, mol.uniq_l_ctr[:,0].max()) + 1)
+    rys_envs = _rsh_rys_envs(rys_envs, 2 * min(LMAX, mol.uniq_l_ctr[:,0].max()) + 1, omega)
 
     SIZEOF_FLOAT = ctypes.sizeof(ctypes.c_float)
     gout_width = 29
@@ -1081,11 +1084,6 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     bas_ij_cum = np.cumsum(bas_ij_counts)
     bas_ij_idx = cp.array(cp.hstack(bas_ij_cache.values()), dtype=np.uint32)
 
-    lr_factor = sr_factor = 1
-    if omega < 0:
-        lr_factor = 0
-    if omega > 0:
-        sr_factor = 0
     nbatches_shl_pair = len(shl_pair_offsets) - 1
     q_out = cp.empty(len(bas_ij_idx), dtype=np.float32)
     libvhf_rys.int2e_qcond_estimator.restype = ctypes.c_int
@@ -1097,9 +1095,6 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
         ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
         ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
         ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
         ctypes.c_void_p(stream.ptr))
     if err != 0:
         raise RuntimeError('int2e_qcond_estimator kernel failed')
@@ -1136,54 +1131,6 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
             s_cond_ij = s_cond[i][idx]
         q_cond_cache[key] = pair_ij, q_cond_ij, s_cond_ij
     return q_cond_cache
-
-def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
-    '''
-    The exchange operator of the range-separation hybrid functional is
-
-        lr_factor * erf(|omega|r12)/r12 + sr_factor * erfc(|omega|r12)/r12.
-
-    This function returns (omega, lr_factor, sr_factor) that are compatible for
-    rys_contract_k CUDA kernel. In this kernel, omega<0 indicates that SR
-    contribution is present. Mixed operators use one rule for LR/SR in [0.2, 7].
-    '''
-    if omega is None:
-        omega = mol.omega
-
-    if lr_factor is None and sr_factor is None:
-        # This is the convention employed by libcint, which uses the sign of
-        # omega to determine the lr_factor and sr_factor
-        if omega == 0:
-            lr_factor = sr_factor = 1
-        elif omega < 0: # short-range Coulomb
-            lr_factor, sr_factor = 0, 1
-        else: # long-range
-            lr_factor, sr_factor = 1, 0
-    elif lr_factor is None: # short-range
-        if omega == 0:
-            lr_factor = sr_factor
-        else:
-            # omega<0 is allowed, following libcint convention
-            lr_factor = 0
-    elif sr_factor is None: # long-range
-        if omega == 0:
-            sr_factor = lr_factor
-        else:
-            # libcint convention requires omega>0 for long-range
-            assert omega > 0
-            sr_factor = 0
-    else:
-        # When lr_factor and sr_factor are both provided, omega >= 0 is enforced
-        if omega == 0:
-            assert lr_factor == sr_factor
-        elif lr_factor == sr_factor: # identical to full-range
-            omega = 0
-
-    if sr_factor != 0 and omega != 0:
-        # rys_contract_k kernel follows libcint convention, which uses omega<0
-        # to indicate SR Coulomb potential
-        omega = -abs(omega)
-    return omega, lr_factor, sr_factor
 
 class _TimingCollector:
     def __init__(self, timer):

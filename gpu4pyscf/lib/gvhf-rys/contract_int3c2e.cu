@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include "gint/cuda_alloc.cuh"
 #include "vhf.cuh"
-#include "rys_roots.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "rys_contract_k.cuh"
 #include "create_tasks.cu"
 #include "build_rys_gxyz.cuh"
@@ -144,7 +144,6 @@ void contract_int3c2e_dm_kernel(double *out, double *dm, int n_dm, int naux,
     int *bas = envs.bas;
     int *ao_loc = envs.ao_loc;
     double *env = envs.env;
-    double omega = env[PTR_RANGE_OMEGA];
     if (thread_id == 0) {
         int sp_block_id = gridDim_y - blockIdx_y - 1;
         shl_pair0 = shl_pair_offsets[sp_block_id];
@@ -282,7 +281,7 @@ while (dm_id0 < n_dm) {
                 if (gout_id == 0) {
                     gx[gx_len] = env[ck+kp] / (aij*ak*sqrt(aij+ak));
                 }
-                rys_roots(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
+                rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block,
                              gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
@@ -386,7 +385,6 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
     int nbas = envs.nbas;
     int *bas = envs.bas;
     double *env = envs.env;
-    double omega = env[PTR_RANGE_OMEGA];
     if (thread_id == 0) {
         int sp_block_id = gridDim_x - blockIdx_x - 1;
         int ksh_block_id = gridDim_y - blockIdx_y - 1;
@@ -533,7 +531,7 @@ void contract_int3c2e_auxvec_kernel(double *out, double *auxvec, int n_dm, int n
                         if (gout_id == 0) {
                             gx[gx_len] = ck[kp] / (aij*ak*sqrt(aij+ak));
                         }
-                        rys_roots(envs.rys, nroots, theta, rr, omega, rw, nst_per_block,
+                        rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block,
                                      gout_id, gout_stride);
                         for (int irys = 0; irys < nroots; ++irys) {
                             int lij = li + lj;

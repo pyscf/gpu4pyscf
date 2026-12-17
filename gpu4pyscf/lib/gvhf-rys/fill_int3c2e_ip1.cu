@@ -18,9 +18,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots.cu"
 #include "gvhf-rys/rys_contract_k.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "build_rys_gxyz.cuh"
 
 #define THREADS         256
@@ -28,7 +27,6 @@
 
 __global__ static
 void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
-                    double omega, double lr_factor, double sr_factor,
                     int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset,
@@ -77,9 +75,6 @@ void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         lij = li + lj + 1;
         nroots = (lij + lk) / 2 + 1;
-        if (rys_two_rules(omega, lr_factor, sr_factor)) {
-            nroots *= 2;
-        }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh0*BAS_SLOTS+NPRIM_OF];
@@ -189,8 +184,7 @@ void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
-                            nst_per_block, gout_stride, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int stride_j = li + 2;
                 int stride_k = stride_j * (lj + 1);
@@ -258,7 +252,6 @@ void int3c2e_ip1_kernel(double *out, RysIntEnvVars envs,
 
 __global__ static
 void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
-                    double omega, double lr_factor, double sr_factor,
                     int *shl_pair_offsets, uint32_t *bas_ij_idx,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset,
@@ -307,9 +300,6 @@ void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
         lk = bas[ksh0*BAS_SLOTS+ANG_OF];
         lij = li + lj;
         nroots = (lij + lk + 1) / 2 + 1;
-        if (rys_two_rules(omega, lr_factor, sr_factor)) {
-            nroots *= 2;
-        }
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         kprim = bas[ksh0*BAS_SLOTS+NPRIM_OF];
@@ -419,8 +409,7 @@ void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
             }
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * ak / (aij + ak);
-            rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
-                            nst_per_block, gout_stride, gout_id);
+            rys_roots(envs.rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
             for (int irys = 0; irys < nroots; ++irys) {
                 int stride_j = li + 1;
                 int stride_k = stride_j * (lj + 1);
@@ -488,7 +477,6 @@ void int3c2e_ipaux_kernel(double *out, RysIntEnvVars envs,
 
 extern "C" {
 int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs,
-                 double omega, double lr_factor, double sr_factor,
                  int shm_size, int nbatches_shl_pair,
                  int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                  int *ksh_offsets, int *gout_stride_lookup, int *ao_pair_loc,
@@ -498,7 +486,7 @@ int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
-        out, *envs, omega, lr_factor, sr_factor,
+        out, *envs,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset,
         nao_pairs, naux);
@@ -511,7 +499,6 @@ int fill_int3c2e_ip1(double *out, RysIntEnvVars *envs,
 }
 
 int fill_int3c2e_ipaux(double *out, RysIntEnvVars *envs,
-                 double omega, double lr_factor, double sr_factor,
                  int shm_size, int nbatches_shl_pair,
                  int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                  int *ksh_offsets, int *gout_stride_lookup, int *ao_pair_loc,
@@ -521,7 +508,7 @@ int fill_int3c2e_ipaux(double *out, RysIntEnvVars *envs,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(int3c2e_ipaux_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( int3c2e_ipaux_kernel, blocks, threads, shm_size, stream,
-        out, *envs, omega, lr_factor, sr_factor,
+        out, *envs,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset,
         nao_pairs, naux);

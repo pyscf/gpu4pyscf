@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include "gvhf-rys/vhf.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "pbc/recursion.cuh"
 
 #define THREADS         256
@@ -30,7 +30,6 @@
 
 __global__ static
 void pbc_int2c2e_ip1_kernel(double *out, PBCIntEnvVars envs,
-                            double omega, double lr_factor, double sr_factor,
                             int *shl_pair_offsets, uint32_t *bas_ij_idx,
                             int *gout_stride_lookup)
 {
@@ -63,9 +62,6 @@ void pbc_int2c2e_ip1_kernel(double *out, PBCIntEnvVars envs,
         li = bas[ish0*BAS_SLOTS+ANG_OF];
         lj = bas[jsh0*BAS_SLOTS+ANG_OF];
         nroots = (li + lj + 1) / 2 + 1;
-        if (rys_two_rules(omega, lr_factor, sr_factor)) {
-            nroots *= 2;
-        }
         nao = envs.ao_loc[envs.nbas];
         iprim = bas[ish0*BAS_SLOTS+NPRIM_OF];
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
@@ -152,8 +148,7 @@ void pbc_int2c2e_ip1_kernel(double *out, PBCIntEnvVars envs,
                     gx[0] = cicj / (ai*aj*sqrt(aij));
                 }
                 double rr = Rpq[3*nsp_per_block];
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor,
-                                nsp_per_block, gout_stride, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsp_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
                     if (gout_id == 0) {
@@ -222,7 +217,7 @@ void pbc_int2c2e_ip1_kernel(double *out, PBCIntEnvVars envs,
 
 extern "C" {
 int fill_int2c2e_ip1(double *out, PBCIntEnvVars *envs,
-                     double omega, double lr_factor, double sr_factor, int shm_size,
+                     int shm_size,
                      int nbatches_shl_pair, int *shl_pair_offsets,
                      uint32_t *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
 {
@@ -230,7 +225,7 @@ int fill_int2c2e_ip1(double *out, PBCIntEnvVars *envs,
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(pbc_int2c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( pbc_int2c2e_ip1_kernel, blocks, threads, shm_size, stream,
-            out, *envs, omega, lr_factor, sr_factor,
+            out, *envs,
             shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

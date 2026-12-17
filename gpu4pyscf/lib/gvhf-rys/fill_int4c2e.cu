@@ -21,7 +21,7 @@
 
 #include "gint/cuda_alloc.cuh"
 #include "vhf.cuh"
-#include "rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "create_tasks.cu"
 #include "rys_contract_k.cuh"
 #include "build_rys_gxyz.cuh"
@@ -85,8 +85,7 @@ void int4c2e_kernel(double *out, RysIntEnvVars envs, BoundsInfo bounds,
                     float *q_cond_ij, float *q_cond_kl,
                     int *ij_pair_loc, int *kl_pair_loc,
                     uint32_t *pool, int *head, int nf, int nao_pairs,
-                    int reserved_shm_size,
-                    double omega, double lr_factor, double sr_factor)
+                    int reserved_shm_size)
 {
     setup_context();
     DYNAMIC_SHARED_PTR(double, shared_memory);
@@ -289,7 +288,7 @@ while (1) {
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                     double theta = aij * akl / (aij + akl);
                     int nroots = bounds.nroots;
-                    rys_roots_for_k(envs.rys, nroots, theta, rr, rw, omega, lr_factor, sr_factor);
+                    rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                     for (int irys = 0; irys < nroots; ++irys) {
                         BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
                         if (task_id >= ntasks) {
@@ -370,7 +369,6 @@ static void threads_scheme(int *scheme, BoundsInfo &bounds, int shm_size, int nf
 
 extern "C" {
 int RYS_fill_int4c2e(double *out, int nao_pairs,
-                     double omega, double lr_factor, double sr_factor,
                      RysIntEnvVars *envs, int *shls_slice, int shm_size,
                      int npairs_ij, int npairs_kl,
                      uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
@@ -400,9 +398,6 @@ int RYS_fill_int4c2e(double *out, int nao_pairs,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 1);
@@ -436,7 +431,7 @@ int RYS_fill_int4c2e(double *out, int nao_pairs,
 
     LAUNCH_KERNEL( int4c2e_kernel, blocks, threads, buflen, stream,
         out, *envs, bounds, q_cond_ij, q_cond_kl, ij_pair_loc, kl_pair_loc,
-        pool, head, nf, nao_pairs, reserved_shm_size, omega, lr_factor, sr_factor);
+        pool, head, nf, nao_pairs, reserved_shm_size);
 
     err = cudaGetLastError();
     if (err != cudaSuccess) {

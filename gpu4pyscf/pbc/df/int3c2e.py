@@ -561,7 +561,7 @@ class SRInt3c2eOpt:
         bvk_ncells = np.prod(self.bvkmesh)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            gout_width=GOUT_WIDTH, cache_cart_idx=True, short_range=False)
+            gout_width=GOUT_WIDTH, cache_cart_idx=True)
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -600,7 +600,7 @@ class SRInt3c2eOpt:
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = self.int3c2e_envs
-        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1)
+        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
         kern = libpbc.PBCsr_int3c2e_latsum23
@@ -629,7 +629,6 @@ class SRInt3c2eOpt:
             batch_img_offsets = img_offsets[p0:p1+1]
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(-self.omega),
                 ctypes.byref(int3c2e_envs),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -693,7 +692,7 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, auxcell.uniq_l_ctr, aux_batch_size)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            cache_cart_idx=True, gout_width=28, gout_ndim='k', short_range=False)
+            cache_cart_idx=True, gout_width=28, gout_ndim='k')
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -711,7 +710,7 @@ class SRInt3c2eOpt:
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = self.int3c2e_envs
-        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1)
+        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
 
@@ -720,7 +719,6 @@ class SRInt3c2eOpt:
         err = libpbc.PBCcontract_int3c2e_dm(
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-            ctypes.c_double(-self.omega),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -772,7 +770,7 @@ class SRInt3c2eOpt:
             l_ctr_aux_offsets, auxcell.uniq_l_ctr, aux_batch_size)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            cache_cart_idx=True, gout_width=29, gout_ndim='ij', short_range=False)
+            cache_cart_idx=True, gout_width=29, gout_ndim='ij')
         lmax = cell.uniq_l_ctr[:,0].max()
         laux = auxcell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -791,7 +789,7 @@ class SRInt3c2eOpt:
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = self.int3c2e_envs
-        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1)
+        int3c2e_envs.rys = _get_rys_table(lmax + laux // 2 + 1, -self.omega)
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
 
@@ -800,7 +798,6 @@ class SRInt3c2eOpt:
         err = libpbc.PBCcontract_int3c2e_auxvec(
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
-            ctypes.c_double(-self.omega),
             ctypes.byref(int3c2e_envs),
             ctypes.cast(pool.data.ptr, ctypes.c_void_p),
             ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
@@ -841,9 +838,9 @@ def _conc_locs(ao_loc1, ao_loc2):
     return cp.array(comp_loc, dtype=np.int32)
 
 def int3c2e_scheme(*, shm_size=SHM_SIZE, gout_width=None, gout_ndim='ijk',
-                   deriv=None, cache_cart_idx=False, short_range=False):
+                   deriv=None, cache_cart_idx=False):
     return mol_int3c2e_scheme(
-        short_range=short_range, shm_size=shm_size, gout_width=gout_width,
+        shm_size=shm_size, gout_width=gout_width,
         gout_ndim=gout_ndim, deriv=deriv, cache_cart_idx=cache_cart_idx)
 
 # This modified rcut estimation function will be available in pyscf-2.8 or newer

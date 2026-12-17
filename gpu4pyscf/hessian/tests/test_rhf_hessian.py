@@ -68,6 +68,26 @@ class KnownValues(unittest.TestCase):
         assert abs(e1_cpu - e1_gpu.get()).max() < 1e-7
         assert abs(e2_cpu - e2_gpu.get()).max() < 1e-7
 
+    def test_rsh_exchange_derivatives(self):
+        from gpu4pyscf.grad.rhf import _jk_energy_per_atom
+        from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
+        from gpu4pyscf.scf.jk import _VHFOpt
+        m = gto.M(atom='H 0 0 0; H .4 .2 .8', basis='6-31g', verbose=0)
+        opt = _VHFOpt(m).build()
+        dm = cp.asarray(m.RHF().get_init_guess(key='1e'))
+
+        for evaluate in (
+            lambda **kw: _jk_energy_per_atom(opt, dm, 0., 1., **kw),
+            lambda **kw: _jk_energies_per_atom(opt, [(dm, dm)], [0.], [1.], **kw),
+            lambda **kw: rhf_gpu._partial_ejk_ip2(m, dm, opt, 0., 1., **kw),
+            lambda **kw: rhf_gpu._get_jk_ip1(m, dm, with_j=False, **kw)[1],
+        ):
+            ref = .65 * evaluate(omega=.35) + .19 * evaluate(omega=-.35)
+            mixed = evaluate(omega=.35, lr_factor=.65, sr_factor=.19)
+            self.assertLess(float(abs(mixed - ref).max()), 1e-11)
+            with self.assertRaisesRegex(ValueError, 'LR/SR'):
+                evaluate(omega=.35, lr_factor=-.2, sr_factor=.7)
+
     def test_ejk_ip2(self):
         mol = gto.M(
             atom = '''

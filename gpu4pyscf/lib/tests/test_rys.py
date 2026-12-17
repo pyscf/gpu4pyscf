@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ctypes
-import cupy as cp
 import numpy as np
+import pytest
 from scipy.special import gamma, gammainc, hyp1f1
-from gpu4pyscf.lib.rys import _get_rys_table, librys
+from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.tests.rys_test_utils import eval_rys
 
 
 def test_regular_rys_moments():
@@ -27,15 +27,7 @@ def test_regular_rys_moments():
         t = np.linspace(0., cut / (cut + 22.), 97)
         x = np.r_[22*t/(1-t), 1e-14, 3e-7, np.nextafter(cut, 0.), cut,
                   np.nextafter(cut, np.inf), 200., 1e4]
-        x_gpu = cp.asarray(x)
-        rw = cp.empty((x.size, n, 2))
-        err = librys.eval_rys_test(
-            ctypes.byref(desc), ctypes.c_int(n), ctypes.c_int(x.size),
-            ctypes.c_double(0.), ctypes.c_double(1.), ctypes.c_double(1.),
-            ctypes.c_void_p(x_gpu.data.ptr), ctypes.c_void_p(rw.data.ptr),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        assert err == 0
-        r, w = rw.get().transpose(2, 0, 1)
+        r, w = eval_rys(desc, n, x)
         assert ((r > 0) & (r < 1) & (w > 0)).all()
         assert (np.diff(r, axis=1) > 0).all()
         for k in range(2*n):
@@ -55,21 +47,12 @@ def test_rys_operators():
     omega = .4
     a = omega / np.sqrt(1 + omega**2)
     x = np.array([0., .01, 1., 20., 60., 100., 100.0001, 250., 1e4])
-    x_gpu = cp.asarray(x)
     for n in (1, 4, 9, 10):
-        for sr, lr, rules in [(1., 0., 1), (0., -.6, 1), (.4, .4, 1), (.19, .65, 1),
-                              (-.19, -.65, 1), (.1, .9, 2), (.7, -.2, 2), (0., 0., 1)]:
-            om = 0. if sr == lr else (-omega if sr else omega)
-            desc = _get_rys_table(n if om < 0 else 0, lr, sr)
-            count = rules * n
-            rw = cp.full((x.size, count, 2), cp.nan)
-            err = librys.eval_rys_test(
-                ctypes.byref(desc), n, x.size, ctypes.c_double(om),
-                ctypes.c_double(lr), ctypes.c_double(sr), ctypes.c_void_p(x_gpu.data.ptr),
-                ctypes.c_void_p(rw.data.ptr), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-            assert err == 0
-            r, w = rw.get().transpose(2, 0, 1)
-            if sr != lr and sr * lr > 0 and rules == 1:
+        for sr, lr in [(1., 0.), (0., -.6), (.4, .4), (.19, .65),
+                       (-.19, -.65), (0., 0.)]:
+            desc = _get_rys_table(n, omega, lr, sr)
+            r, w = eval_rys(desc, n, x)
+            if sr != lr and sr * lr > 0:
                 assert (np.diff(r, axis=1) > 0).all()
                 assert ((r > 0) & (r < 1) & (w * sr > 0)).all()
             for k in range(2*n):
@@ -78,3 +61,22 @@ def test_rys_operators():
                 long = a**(2*k+1) * hyp1f1(m, m+1, -a*a*x) / (2*k+1)
                 ref = sr * full + (lr - sr) * long
                 np.testing.assert_allclose((w * r**k).sum(1), ref, atol=2e-15, rtol=0)
+
+
+def test_launch_descriptors():
+    # Only the ratio enters the mixed table. Keep the scale and omega local.
+    first = _get_rys_table(1, omega=.3, lr_factor=.5, sr_factor=.25)
+    second = _get_rys_table(1, omega=.4, lr_factor=-1., sr_factor=-.5)
+    assert first.table == second.table
+    regular = _get_rys_table().table
+    assert _get_rys_table(1, .3).table == regular
+    for ratio in (-2., 1e-9, np.nextafter(.2, 0.), np.nextafter(7., 8.)):
+        with pytest.raises(ValueError, match='LR/SR'):
+            _get_rys_table(1, .3, ratio, 1.)
+    for ratio in (.2, 7.):
+        assert _get_rys_table(1, .3, ratio, 1.).type == first.type
+    assert len({regular, first.table, _get_rys_table(1, -.3).table}) == 3
+    assert (first.omega, first.factor) == (.3, .5)
+    assert (second.omega, second.factor) == (.4, -1.)
+    assert _get_rys_table(1, omega=.3, sr_factor=.5).type == _get_rys_table(1, -.3).type
+    assert _get_rys_table(1, omega=.3, lr_factor=.5).type == _get_rys_table(1, .3).type

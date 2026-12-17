@@ -19,7 +19,7 @@ import cupy as cp
 from cupyx.scipy.linalg import solve_triangular
 from pyscf import lib
 from gpu4pyscf import BACKEND
-from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
+from gpu4pyscf.lib.rys import _rsh_rys_envs
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
@@ -133,7 +133,7 @@ def _jk_energy_per_atom(int3c2e_opt, dms, j_factor=None, k_factor=None, hermi=0,
 
     # contract the derivatives and the pseudo DM/rho
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=_rys_two_rules(omega, lr_factor, sr_factor), gout_width=54, deriv=(1,0,0))
+        gout_width=54, deriv=(1,0,0))
     gout_stride = cp.asarray(gout_stride, dtype=np.int32)
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
@@ -198,9 +198,6 @@ def _jk_energy_per_atom(int3c2e_opt, dms, j_factor=None, k_factor=None, hermi=0,
             ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
             lib.c_null_ptr(),
             ctypes.c_int(1),
-            ctypes.c_double(omega),
-            ctypes.c_double(lr_factor),
-            ctypes.c_double(sr_factor),
             ctypes.byref(int3c2e_envs),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -270,10 +267,8 @@ def _j_energy_per_atom(int3c2e_opt, dms, j_factor, hermi=0, verbose=None):
     naux = auxvec.shape[1]
     j2c = None
 
-    omega, lr_factor, sr_factor = 0., 1., 1.
-
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=_rys_two_rules(omega, lr_factor, sr_factor), gout_width=54, deriv=(1,0,0))
+        gout_width=54, deriv=(1,0,0))
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -285,8 +280,7 @@ def _j_energy_per_atom(int3c2e_opt, dms, j_factor, hermi=0, verbose=None):
     ksh_offsets_cpu = np.append(0, np.cumsum(aux_counts))
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
-    int3c2e_envs = _rsh_rys_envs(
-        int3c2e_opt.int3c2e_envs, lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
+    int3c2e_envs = int3c2e_opt.int3c2e_envs
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     ej = cp.zeros((mol.natm, 3))
     ej_aux = cp.zeros_like(ej)
@@ -297,9 +291,6 @@ def _j_energy_per_atom(int3c2e_opt, dms, j_factor, hermi=0, verbose=None):
         ctypes.cast(dms.data.ptr, ctypes.c_void_p),
         ctypes.cast(auxvec_jfac.data.ptr, ctypes.c_void_p),
         ctypes.c_int(n_dm),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
         ctypes.byref(int3c2e_envs),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -592,7 +583,7 @@ def _jk_energies_by_dm_factors(int3c2e_opt, dm_factors, j_factor, k_factor,
 
     # contract the derivatives and the pseudo DM/rho
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=_rys_two_rules(omega, lr_factor, sr_factor), gout_width=54, deriv=(1,0,0))
+        gout_width=54, deriv=(1,0,0))
     gout_stride = cp.asarray(gout_stride, dtype=np.int32)
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
@@ -668,9 +659,6 @@ def _jk_energies_by_dm_factors(int3c2e_opt, dm_factors, j_factor, k_factor,
             ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
             lib.c_null_ptr(),
             ctypes.c_int(n_dm),
-            ctypes.c_double(omega),
-            ctypes.c_double(lr_factor),
-            ctypes.c_double(sr_factor),
             ctypes.byref(int3c2e_envs),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -741,10 +729,8 @@ def _j_energies_per_atom(int3c2e_opt, dm_pairs, j_factor,
     auxvec21 = auxvec_jfac[[1, 0]].reshape(2*n_dm, naux)
     j2c = None
 
-    omega, lr_factor, sr_factor = 0., 1., 1.
-
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=_rys_two_rules(omega, lr_factor, sr_factor), gout_width=54, deriv=(1,0,0))
+        gout_width=54, deriv=(1,0,0))
     lmax = mol.uniq_l_ctr[:,0].max()
     laux = auxmol.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -756,8 +742,7 @@ def _j_energies_per_atom(int3c2e_opt, dm_pairs, j_factor,
     ksh_offsets_cpu = np.append(0, np.cumsum(aux_counts))
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
-    int3c2e_envs = _rsh_rys_envs(
-        int3c2e_opt.int3c2e_envs, lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
+    int3c2e_envs = int3c2e_opt.int3c2e_envs
     if sum_results:
         kern = libvhf_rys.sum_ejk_int3c2e_ip1
         ej = cp.zeros((mol.natm, 3))
@@ -773,9 +758,6 @@ def _j_energies_per_atom(int3c2e_opt, dm_pairs, j_factor,
         ctypes.cast(dms.data.ptr, ctypes.c_void_p),
         ctypes.cast(auxvec21.data.ptr, ctypes.c_void_p),
         ctypes.c_int(2*n_dm),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
         ctypes.byref(int3c2e_envs),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),

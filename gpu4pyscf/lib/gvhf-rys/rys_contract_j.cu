@@ -19,7 +19,7 @@
 #include <stdlib.h>
 
 #include "vhf.cuh"
-#include "rys_roots.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "create_tasks.cu"
 
 #ifdef USE_SYCL
@@ -70,7 +70,6 @@ void rys_j_kernel(RysIntEnvVars envs, JKMatrix jk, BoundsInfo bounds,
     int *pair_loc = envs.ao_loc;
     int nbas = envs.nbas;
     double *env = envs.env;
-    double omega = jk.omega;
     double *dm = jk.dm;
     double *vj = jk.vj;
     int nf_ij = (lij+1)*(lij+2)/2;
@@ -115,7 +114,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.omega >= 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_vj_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                        q_cond_ij, q_cond_kl, dm_penalty,
                        (int *)shared_memory, envs, bounds);
@@ -259,7 +258,7 @@ while (1) {
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
-                rys_roots(envs.rys, nroots, theta, rr, omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0x, s1x, s2x;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -575,7 +574,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (omega >= 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_vj_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                        q_cond_ij, q_cond_kl, dm_penalty,
                        (int *)shared_memory, envs, bounds);
@@ -709,7 +708,7 @@ while (1) {
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
-                rys_roots(envs.rys, nroots, theta, rr, omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0x, s1x, s2x;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -837,7 +836,7 @@ int RYS_build_j(double *vj, double *dm, int n_dm, int nao,
                 int npairs_ij, int npairs_kl, uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                 float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                 float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
-                uint32_t *pool, int *bas, double *env, int nao_pairs, cudaStream_t stream)
+                uint32_t *pool, int *bas, int nao_pairs, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -857,7 +856,6 @@ int RYS_build_j(double *vj, double *dm, int n_dm, int nao,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    double omega = env[PTR_RANGE_OMEGA];
     int lij = li + lj;
     int lkl = lk + ll;
     uint8_t stride_j = 1;
@@ -874,7 +872,7 @@ int RYS_build_j(double *vj, double *dm, int n_dm, int nao,
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
 
-    JKMatrix jk = {vj, NULL, dm, n_dm, 0, omega};
+    JKMatrix jk = {vj, NULL, dm, n_dm, 0, envs->rys.omega};
 
     if (1){//!rys_j_unrolled(envs, &jk, &bounds, pool)) {
         int quartets_per_block = scheme[0];

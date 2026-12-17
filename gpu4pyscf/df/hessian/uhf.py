@@ -26,7 +26,7 @@ import numpy as np
 import cupy as cp
 from pyscf import lib
 from pyscf.gto import ATOM_OF
-from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
+from gpu4pyscf.lib.rys import _rsh_rys_envs
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
@@ -95,7 +95,6 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
     t0 = log.init_timer()
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
-    two_rules = _rys_two_rules(omega, lr_factor, sr_factor)
 
     dm_factor_l = dm_factor_r = df_rhf_hess._factorize_dm(mol, dm)
     nao, nocc = dm_factor_l.shape[1:]
@@ -160,7 +159,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
 
     # (00|0)(2|0)(0|00)
     def proc():
-        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2(omega, mixed_rsh=two_rules)
+        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2()
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
@@ -216,8 +215,6 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                 ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
                 ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
                 lib.c_null_ptr(),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
                 ctypes.byref(int3c2e_envs),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -244,10 +241,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
     # (00|1)(0|0)(1|00)
     # ...
     eval_ipaux = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=two_rules), batch_size,
+        int3c2e_opt, int3c2e_scheme_ipaux(27), batch_size,
         'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
     eval_ip1 = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=two_rules), batch_size,
+        int3c2e_opt, int3c2e_scheme_ip1(27), batch_size,
         'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
 
     j3c_full = cp.zeros((nao, nao, blksize))
@@ -454,7 +451,6 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
     t0 = log.init_timer()
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
-    two_rules = _rys_two_rules(omega, lr_factor, sr_factor)
     ao_idx = mol.get_ao_idx()
     mo_coeff = mol.apply_C_dot(mo_coeff, axis=1)
     mo_coeff = mo_coeff[:,ao_idx]
@@ -609,10 +605,10 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
 
     # (10|0)(0|0)(0|00)
     eval_ip1 = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ip1(omega, 27, mixed_rsh=two_rules), batch_size,
+        int3c2e_opt, int3c2e_scheme_ip1(27), batch_size,
         'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
     eval_ipaux = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27, mixed_rsh=two_rules), batch_size,
+        int3c2e_opt, int3c2e_scheme_ipaux(27), batch_size,
         'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
 
     work = cp.empty(max(

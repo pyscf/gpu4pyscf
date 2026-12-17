@@ -48,8 +48,6 @@ if (USE_SYCL)
   # a seperate TU and cause multi-definition error from all the
   # `#inlcudes <>` of this file
   set_source_files_properties(
-    ${CMAKE_CURRENT_SOURCE_DIR}/rys_roots_for_k.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/rys_roots.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/rys_contract_k.cuh
     ${CMAKE_CURRENT_SOURCE_DIR}/vhf.cuh
     PROPERTIES HEADER_FILE_ONLY ON

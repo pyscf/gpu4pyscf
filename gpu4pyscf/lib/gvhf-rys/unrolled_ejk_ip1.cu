@@ -1,6 +1,6 @@
 
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/create_tasks.cu"
 #include "gvhf-rys/unrolled_kernels.cuh"
 
@@ -40,7 +40,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -194,7 +194,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -316,7 +316,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -480,7 +480,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -681,7 +681,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -875,7 +875,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -1299,7 +1299,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -1583,7 +1583,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -2673,7 +2673,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -2867,7 +2867,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -3299,7 +3299,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -3583,7 +3583,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -4683,7 +4683,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -4883,7 +4883,7 @@ while (1) {
                     gx[1152] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 8, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 8);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -6671,7 +6671,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -6850,7 +6850,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -7162,7 +7162,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -7401,7 +7401,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -8156,7 +8156,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -8356,7 +8356,7 @@ while (1) {
                     gx[1536] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 4);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -9569,7 +9569,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -9898,7 +9898,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -11304,7 +11304,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -11504,7 +11504,7 @@ while (1) {
                     gx[1024] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 8, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 8);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -13782,7 +13782,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -14021,7 +14021,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -14784,7 +14784,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -14984,7 +14984,7 @@ while (1) {
                     gx[1536] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 4, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 4);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -16193,7 +16193,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -16393,7 +16393,7 @@ while (1) {
                     gx[1536] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 8, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 8);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -19770,7 +19770,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -19970,7 +19970,7 @@ while (1) {
                     gx[1024] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 8, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 8);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -22245,7 +22245,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -22574,7 +22574,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -24006,7 +24006,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -24206,7 +24206,7 @@ while (1) {
                     gx[1152] = cicj / (aij*akl*sqrt(aij+akl));
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 8, gout_id);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, 8);
                 double s0, s1, s2;
                 for (int irys = 0; irys < nroots; ++irys) {
                     __syncthreads();
@@ -26560,35 +26560,35 @@ int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, JKEnergy *jk, BoundsInfo *bounds,
     case 155: // (1, 1, 1, 0)
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_1110); break;
     case 156: // (1, 1, 1, 1)
-        buflen = 4032 + iprim * jprim;
+        buflen = 3840 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_1111); break;
     case 250: // (2, 0, 0, 0)
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2000); break;
     case 255: // (2, 0, 1, 0)
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2010); break;
     case 256: // (2, 0, 1, 1)
-        buflen = 5760 + iprim * jprim;
+        buflen = 5376 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2011); break;
     case 260: // (2, 0, 2, 0)
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2020); break;
     case 261: // (2, 0, 2, 1)
-        buflen = 3776 + iprim * jprim;
+        buflen = 3520 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2021); break;
     case 275: // (2, 1, 0, 0)
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2100); break;
     case 280: // (2, 1, 1, 0)
-        buflen = 5760 + iprim * jprim;
+        buflen = 5376 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2110); break;
     case 281: // (2, 1, 1, 1)
-        buflen = 5312 + iprim * jprim;
+        buflen = 5056 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2111); break;
     case 285: // (2, 1, 2, 0)
-        buflen = 3776 + iprim * jprim;
+        buflen = 3520 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2120); break;
     case 300: // (2, 2, 0, 0)
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2200); break;
     case 305: // (2, 2, 1, 0)
-        buflen = 4160 + iprim * jprim;
+        buflen = 3904 + iprim * jprim;
         LAUNCH_JKENERGY_KERNEL(rys_ejk_ip1_2210); break;
     default: return 0;
     }

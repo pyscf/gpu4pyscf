@@ -20,7 +20,7 @@ import cupy as cp
 import cupy
 from pyscf import lib, gto
 from pyscf.grad import rhf as rhf_grad_cpu
-from gpu4pyscf.lib.rys import _rsh_rys_envs, _rys_two_rules
+from gpu4pyscf.lib.rys import _rsh_rys_envs
 from gpu4pyscf.grad.dispersion import get_dispersion
 from gpu4pyscf.gto.ecp import get_ecp_ip
 from gpu4pyscf.lib import utils
@@ -64,7 +64,6 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     Computes the first-order derivatives of the energy per atom for
     j_factor * J_derivatives - k_factor * K_derivatives
     '''
-    assert lr_factor is None and sr_factor is None
     log = logger.new_logger(vhfopt.mol, verbose)
     cput0 = log.init_timer()
     mol = vhfopt.sorted_mol
@@ -97,8 +96,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    mixed_rsh = _rys_two_rules(omega, lr_factor, sr_factor)
-    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)], mixed_rsh=mixed_rsh)
+    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)])
                for t in tasks}
     tasks = iter(tasks)
 
@@ -143,9 +141,6 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                 ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                 ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
                 rys_envs, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
@@ -183,7 +178,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     log.timer_debug1('grad jk energy', *cput0)
     return ejk.get()
 
-def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False):
+def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ls = l_ctr_pattern[:,0]
     li, lj, lk, ll = ls
     order = li + lj + lk + ll
@@ -192,8 +187,6 @@ def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE, mixed_rsh=False)
     ij_prims = nps[0] * nps[1]
     nroots = (order + 1) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mixed_rsh:
-        unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
@@ -242,7 +235,7 @@ def int1e_ipnuc(mol):
     batch_size = 32
     omega = 0.
     eval_ip1, _, aux_offsets = _int3c2e_ip1_evaluator(
-        opt, int3c2e_scheme_ip1(omega, 27), batch_size, 'fill_int3c2e_ip1', omega)
+        opt, int3c2e_scheme_ip1(27), batch_size, 'fill_int3c2e_ip1', omega)
     ipnuc = 0
     for batch_id, (p0, p1) in enumerate(zip(aux_offsets[:-1], aux_offsets[1:])):
         ipnuc += cp.einsum('xpk,k->xp', eval_ip1(batch_id), -charges[p0:p1])
@@ -265,7 +258,7 @@ def _grad_nuc_without_ecp(mol, dm0):
     dm = sorted_mol.apply_C_mat_CT(dm0)
 
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=False, gout_width=54, deriv=(1,0,0))
+        gout_width=54, deriv=(1,0,0))
     lmax = sorted_mol.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[0,:lmax+1,:lmax+1].max()
     bas_ij_idx, shl_pair_offsets = sorted_mol.aggregate_shl_pairs(
@@ -273,8 +266,6 @@ def _grad_nuc_without_ecp(mol, dm0):
     auxmol = int3c2e_opt.auxmol
     ksh_offsets_cpu = np.append(0, np.cumsum(auxmol.l_ctr_counts))
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+sorted_mol.nbas, dtype=np.int32)
-
-    omega, lr_factor, sr_factor = 0., 1., 1.
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
@@ -287,9 +278,6 @@ def _grad_nuc_without_ecp(mol, dm0):
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
         ctypes.c_int(1),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
         ctypes.byref(int3c2e_envs),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),
@@ -399,7 +387,7 @@ def get_grad_hcore(mf_grad, mo_coeff=None, mo_occ=None):
     batch_size = min(32, natm)
     omega = 0.
     eval_ip1, _, aux_offsets = _int3c2e_ip1_evaluator(
-        opt, int3c2e_scheme_ip1(omega, 27), batch_size, 'fill_int3c2e_ip1', omega)
+        opt, int3c2e_scheme_ip1(27), batch_size, 'fill_int3c2e_ip1', omega)
     pair_addresses = opt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
     nao1 = sorted_mol.nao
     work = cp.zeros([batch_size,3,nao1*nao1])

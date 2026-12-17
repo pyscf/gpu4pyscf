@@ -17,7 +17,14 @@
 #pragma once
 
 // The layout must match gpu4pyscf.lib.rys.RysDesc.
+typedef enum { RYS_FR, RYS_LR, RYS_SR, RYS_MIXED } RysType;
+
 typedef struct {
-    const double *regular;
-    const struct RysTableDesc *sr;
+    union {
+        const double *regular;           // FR and LR
+        const struct RysTableDesc *rsh;  // SR and direct mixed evaluation
+    };
+    double omega;
+    double factor;
+    RysType type;
 } RysDesc;

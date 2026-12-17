@@ -22,7 +22,7 @@
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/gxyz_offset.cuh"
 #include "vhf.cuh"
-#include "rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "create_tasks.cu"
 #include "rys_contract_k.cuh"
 
@@ -117,7 +117,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (kmat.lr_factor != 0) {
+    if (envs.rys.type != RYS_SR) {
         _fill_vk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                        q_cond_ij, q_cond_kl, dm_penalty,
                        (int *)shared_memory, envs, bounds);
@@ -257,7 +257,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(envs.rys, nroots, theta, rr, rw, kmat.omega, kmat.lr_factor, kmat.sr_factor);
+                rys_roots(envs.rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 int lij = li + lj;
                 int lkl = lk + ll;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -531,8 +531,6 @@ void threads_scheme_for_k(int *scheme, BoundsInfo &bounds,
     cart_idx_size = (ntiles_i+ntiles_j+ntiles_k+ntiles_l)*9
     g_size = (li+1)*(lj+1)*(lk+1)*(ll+1)
     nroots = order // 2 + 1
-    if mixed_rsh:
-        nroots *= 2
     root_g_cache_size = nroots*2 + g_size*3 + 6
     unit = root_g_cache_size;
     counts = (shm_size - cart_idx_size*4) // (unit*8)
@@ -575,7 +573,6 @@ extern int rys_k_unrolled(RysIntEnvVars *envs, JKMatrix *kmat, BoundsInfo *bound
 
 extern "C" {
 int RYS_build_k(double *vk, double *dm, int n_dm, int nao,
-                double omega, double lr_factor, double sr_factor,
                 RysIntEnvVars *envs, int *shls_slice, int shm_size,
                 int npairs_ij, int npairs_kl,
                 uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
@@ -605,9 +602,6 @@ int RYS_build_k(double *vk, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    if (rys_two_rules(omega, lr_factor, sr_factor)) {
-        nroots *= 2;
-    }
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 1);
@@ -619,7 +613,7 @@ int RYS_build_k(double *vk, double *dm, int n_dm, int nao,
         NULL, NULL, dm_cond, cutoff,
         ntiles_i, ntiles_j, ntiles_k, ntiles_l};
 
-    JKMatrix kmat = {NULL, vk, dm, n_dm, 0, omega, lr_factor, sr_factor};
+    JKMatrix kmat = {NULL, vk, dm, n_dm, 0, envs->rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);

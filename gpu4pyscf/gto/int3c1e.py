@@ -148,7 +148,7 @@ class VHFOpt(_vhf.VHFOpt):
                     _sorted_mol._atm.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_sorted_mol.natm),
                     _sorted_mol._bas.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_sorted_mol.nbas),
                     _sorted_mol._env.ctypes.data_as(ctypes.c_void_p),
-                    ctypes.c_void_p(_get_rys_table().regular), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    ctypes.c_void_p(_get_rys_table().table), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
                 self._bpcache[n] = bpcache
 
         cput1 = log.timer_debug1('Initialize GPU cache', *cput1)

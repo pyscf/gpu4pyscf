@@ -404,8 +404,9 @@ int init_mixed_rys_table(RysTableDesc **device, const RysTableDesc *previous,
     int patches = 0;
     for (int n = 1; n <= RYS_MAX_ROOTS; ++n) {
         RysOrderDesc &ord = desc.ord[n];
-        ord.nt = n == 1 ? 100 : 88;
-        ord.ns = n == 1 ? 256 : 224 + 24 * (n > 6 ? n-6 : 0);
+        // Grid sizes for the 49-term fit over 0.2 <= LR/SR <= 7.
+        ord.nt = n == 1 ? 100 : n == 2 ? 84 : 80;
+        ord.ns = n == 1 ? 256 : n <= 5 ? 208 : 224 + 24 * (n-6);
         ord.dtau = MIX_RYS_CUT / (MIX_RYS_CUT + MIX_RYS_CT) / ord.nt;
         ord.inv_dtau = 1. / ord.dtau;
         ord.dsig = 1. / ord.ns;
@@ -524,59 +525,6 @@ int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int l
     if (!out->table_2d) *out = desc;
     *device = metadata;
     return 0;
-}
-
-__global__ static void test_eval_sr_rys_kernel(int n, int M, RysDesc desc,
-                                               const double *T_in, const double *low_in,
-                                               double *r_out, double *w_out, int *n_used_out)
-{
-    setup_context();
-    int idx = global_x;
-    if (idx >= M) return;
-    double T = T_in[idx];
-    double low = low_in[idx];
-    double oml2 = (1.0 - low) * (1.0 + low);
-    // At low = 0 use the Coulomb limit. At low = 1 the interval is empty.
-    if (low == 1.0) {
-        n_used_out[idx] = 0;
-        return;
-    }
-    double omega = low == 0.0 ? 0.0 : 1.0;
-    double theta = low == 0.0 ? 1.0 : (omega * omega) * oml2 / (low * low);
-    double rr = (T / oml2) / theta;
-    double rw_loc[2 * SR_RYS_MAX_ORDER];
-    int n_used = sr_rys_roots_coop<false>(n, theta, rr, omega, *desc.sr, rw_loc, 1, 0, 1, 1.0);
-    n_used_out[idx] = n_used;
-    for (int k = 0; k < n_used; ++k) {
-        r_out[idx * (2 * n) + k] = rw_loc[2 * k];
-        w_out[idx * (2 * n) + k] = rw_loc[2 * k + 1];
-    }
-}
-
-int eval_sr_rys_test(const RysDesc *desc, int n, int M,
-                         const double *h_T, const double *h_low,
-                         double *h_r, double *h_w, int *h_n_used)
-{
-    double *d_T = nullptr, *d_low = nullptr, *d_r = nullptr, *d_w = nullptr;
-    int *d_nu = nullptr;
-    cudaMalloc((void **)&d_T, M * sizeof(double));
-    cudaMalloc((void **)&d_low, M * sizeof(double));
-    cudaMalloc((void **)&d_r, (size_t)M * 2 * n * sizeof(double));
-    cudaMalloc((void **)&d_w, (size_t)M * 2 * n * sizeof(double));
-    cudaMalloc((void **)&d_nu, M * sizeof(int));
-    cudaMemcpy(d_T, h_T, M * sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_low, h_low, M * sizeof(double), cudaMemcpyHostToDevice);
-    cudaMemset(d_r, 0, (size_t)M * 2 * n * sizeof(double));
-    cudaMemset(d_w, 0, (size_t)M * 2 * n * sizeof(double));
-    auto grid = make_grid((M + 127) / 128);
-    auto blk = make_block(128);
-    LAUNCH_KERNEL(test_eval_sr_rys_kernel, grid, blk, 0, 0,
-                  n, M, *desc, d_T, d_low, d_r, d_w, d_nu);
-    cudaMemcpy(h_r, d_r, (size_t)M * 2 * n * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_w, d_w, (size_t)M * 2 * n * sizeof(double), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_n_used, d_nu, M * sizeof(int), cudaMemcpyDeviceToHost);
-    cudaFree(d_T); cudaFree(d_low); cudaFree(d_r); cudaFree(d_w); cudaFree(d_nu);
-    return (int)cudaGetLastError();
 }
 
 } // extern "C"

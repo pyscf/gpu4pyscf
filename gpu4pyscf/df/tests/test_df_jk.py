@@ -246,6 +246,18 @@ class SmallMetricAndResponse(unittest.TestCase):
     def setUp(self):
         self.mol = pyscf.M(atom='H .1 0 0; H -.1 .2 .8', basis='6-31g', verbose=0)
 
+    def test_mixed_exchange_ratio_limit(self):
+        mf = gpu_scf.RHF(self.mol).density_fit(auxbasis='weigend')
+        dm = cp.eye(self.mol.nao)
+        # TUNED_CAM_B3LYP has LR/SR above the mixed table limit.
+        omega, lr, sr = .15, 1., .0799
+        ref = sr * mf.get_k(dm=dm) + (lr-sr) * mf.get_k(dm=dm, omega=omega)
+        actual = mf.get_k(dm=dm, omega=omega, lr_factor=lr, sr_factor=sr)
+        cp.testing.assert_allclose(actual, ref, atol=1e-12, rtol=0)
+        mf.range_separated_mode = 'mix_inside_kernel'
+        with self.assertRaisesRegex(ValueError, 'LR/SR'):
+            mf.get_k(dm=dm, omega=omega, lr_factor=lr, sr_factor=sr)
+
     def _only_dfj_case(self, unrestricted):
         mol = self.mol
         cpu = (pyscf.scf.UHF if unrestricted else pyscf.scf.RHF)(mol)

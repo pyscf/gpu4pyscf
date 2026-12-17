@@ -463,7 +463,7 @@ def _cache_q_cond_and_non0pairs(vhfopt):
     s_kern.restype = ctypes.c_int
     rys_envs = vhfopt.rys_envs
     if omega < 0:
-        rys_envs.rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1)
+        rys_envs.rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1, omega)
     pair_cache = {}
     stream = cp.cuda.get_current_stream()
     for i in range(n_groups):
@@ -506,7 +506,6 @@ def _cache_q_cond_and_non0pairs(vhfopt):
                              ctypes.cast(pair_ij.data.ptr, ctypes.c_void_p),
                              ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                              ctypes.c_int(pair_ij.size),
-                             ctypes.c_double(omega),
                              ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBCfill_qcond kernel failed')
@@ -548,7 +547,6 @@ def _cache_q_cond_and_non0pairs(vhfopt):
                              ctypes.cast(pair_kl.data.ptr, ctypes.c_void_p),
                              ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                              ctypes.c_int(pair_kl.size),
-                             ctypes.c_double(omega),
                              ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBCfill_qcond kernel failed')
