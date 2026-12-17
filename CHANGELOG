@@ -1,3 +1,11 @@
+v1.9.4 (2026-12-17)
+-------------------
+* Improvements
+  - Report exx and enlc energies separately in scf_summary for molecular and periodic DFT calculations. (#1115)
+* Fixes
+  - Incorrect number of recontraction coefficients when splitting single-contraction shells. (#1089)
+
+
 v1.9.3 (2026-11-25)
 -------------------
 * Fixes
