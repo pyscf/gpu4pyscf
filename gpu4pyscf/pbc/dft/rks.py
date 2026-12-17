@@ -69,6 +69,7 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
     ground_state = kpts_band is None
     ni = ks._numint
     hybrid = ni.libxc.is_hybrid_xc(ks.xc)
+    ehfk = enlc = 0
 
     if isinstance(ni, multigrid.MultiGridNumIntBase):
         if ks.do_nlc():
@@ -112,8 +113,9 @@ def get_veff(ks, cell=None, dm=None, dm_last=None, vhf_last=None, hermi=1,
     if hybrid:
         vxc -= .5 * vk
         if ground_state:
-            exc -= float(cp.einsum('ij,ji->', dm, vk).real.get()) * .25
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc)
+            ehfk = -float(cp.einsum('ij,ji->', dm, vk).real.get()) * .25
+            exc += ehfk
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, ehfk=ehfk, enlc=enlc)
     if vj_sr is not None:
         vxc.vj = vj_sr
     if vk_sr is not None:
