@@ -315,6 +315,7 @@ class _DFHF:
                 if self.grids.coords is None:
                     rks.initialize_grids(self, mol, dm[0]+dm[1])
                 n, exc, vxc = ni.nr_uks(mol, self.grids, self.xc, dm)
+                exx = enlc = 0
                 log.debug('nelec by numeric integration = %s', n)
                 if self.do_nlc():
                     if ni.libxc.is_nlc(self.xc):
@@ -353,12 +354,14 @@ class _DFHF:
                     vj = vj[0] + vj[1]
                     vxc += vj
                     vxc -= vk
-                    exc -= float(cupy.einsum('sij,sji->', dm, vk).real.get()) * .5
+                    exx = -float(cupy.einsum('sij,sji->', dm, vk).real.get()) * .5
+                    exc += exx
                 ecoul = float(cupy.einsum('sij,ji->', dm, vj).real.get()) * .5
 
             elif isinstance(self, hf.RHF):
                 rks.initialize_grids(self, mol, dm)
                 n, exc, vxc = ni.nr_rks(mol, self.grids, self.xc, dm)
+                exx = enlc = 0
                 log.debug('nelec by numeric integration = %s', n)
                 if self.do_nlc():
                     if ni.libxc.is_nlc(self.xc):
@@ -396,9 +399,11 @@ class _DFHF:
                         vk *= hyb
                     vxc += vj
                     vxc -= vk * .5
-                    exc -= float(cupy.einsum('ij,ji->', dm, vk).real.get()) * .25
+                    exx = -float(cupy.einsum('ij,ji->', dm, vk).real.get()) * .25
+                    exc += exx
                 ecoul = float(cupy.einsum('ij,ji->', dm, vj).real.get()) * .5
             elif isinstance(self, ghf.GHF):
+                exx = enlc = 0
                 if hermi == 2:  # because rho = 0
                     n, exc, vxc = 0, 0, 0
                 else:
@@ -461,12 +466,13 @@ class _DFHF:
                         else:
                             raise ValueError(f'range_separated_mode = {range_separated_mode} is not supported')
                     vxc += vj - vk
-                    exc -= cupy.einsum('ij,ji->', dm, vk).real * .5
+                    exx = -float(cupy.einsum('ij,ji->', dm, vk).real.get()) * .5
+                    exc += exx
                 ecoul = cupy.einsum('ij,ji->', dm, vj).real * .5
             else:
                 raise NotImplementedError("DF only supports R/U/RO KS.")
             t0 = log.timer('veff', *t0)
-            return tag_array(vxc, ecoul=ecoul, exc=exc)
+            return tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc)
 
         if isinstance(self, (uhf.UHF, rohf.ROHF)):
             vj, vk = self.get_jk(mol, dm, hermi=hermi)
