@@ -370,6 +370,26 @@ def test_get_k_rsh_distant_centers():
                       lr_factor=lr_factor, sr_factor=sr_factor)
         assert abs(vk.get() - ref).max() < 1e-10
 
+def test_get_k_rsh_tight_shells():
+    from gpu4pyscf import scf as gpu_scf
+    # For this density increment, (sp|sp) contributes 1.5e-14 to LR exchange
+    # but 9.7e-7 to the mixed exchange. LR Schwarz bounds discard it.
+    mol = gto.M(atom='He 0 0 0', basis=[[0, [1e5, 1.]], [1, [1e3, 1.]]], verbose=0)
+    dm = np.diag([1e-3, 0., 0., 0.])
+    omega = .3
+    j_lr, k_lr = get_jk(mol, dm, omega=omega)
+    k_sr = get_jk(mol, dm, with_j=False, omega=-omega)[1]
+    mf = gpu_scf.RHF(mol)
+    # Warm the LR cache before requesting mixed exchange at the same omega.
+    assert abs(mf.get_k(mol, dm, omega=omega) - k_lr).max() < 1e-10
+    for lr, sr in ((1., .15), (0., 1.)):
+        ref = lr * k_lr + sr * k_sr
+        vk = mf.get_k(mol, dm, omega=omega, lr_factor=lr, sr_factor=sr)
+        assert abs(vk - ref).max() < 1e-10
+        vj, vk = mf.get_jk(mol, dm, omega=omega, lr_factor=lr, sr_factor=sr)
+        assert abs(vj - j_lr).max() < 1e-10
+        assert abs(vk - ref).max() < 1e-10
+
 def test_get_jk_rsh_stacked_dms():
     # J for several densities at a range-separation omega goes through the
     # J engine (_VHFOpt.get_j). jk.get_jk documents a full-range J there;
