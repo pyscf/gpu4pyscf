@@ -86,9 +86,14 @@ def tearDownModule():
     global cell_orth, cell_nonorth
     del cell_orth, cell_nonorth
 
-@unittest.skipIf(multigrid.libmgrid is None,
-                 "legacy multigrid collocation kernels are not compiled")
 class KnownValues(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            multigrid._load_libmgrid()
+        except OSError as err:
+            raise unittest.SkipTest(str(err)) from err
+
     def test_get_pp(self):
         ref = MultiGridNumInt_cpu(cell_orth).get_pp()
         out = multigrid.MultiGridNumInt(cell_orth).get_pp().get()
