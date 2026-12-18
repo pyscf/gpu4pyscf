@@ -20,6 +20,7 @@
 DIIS
 """
 
+import numpy as np
 import cupy as cp
 import scipy.linalg
 import scipy.optimize
@@ -39,19 +40,55 @@ from gpu4pyscf.lib.cupy_helper import (
 # error vector = SDF-FDS
 # error vector = F_ai ~ (S-SDS)*S^{-1}FDS = FDS - SDFDS ~ FDS-SDF in converge
 class CDIIS(lib.diis.DIIS):
+    """Commutator DIIS for SCF.
+
+    Treat ``Corth`` as immutable once history is recorded; reassign ``Corth``
+    or call ``reset()`` when changing the orthogonal basis.
+    """
+
     incore = None
+    real_coeff = True
 
     def __init__(self, mf=None, filename=None):
         lib.diis.DIIS.__init__(self, mf, filename)
         self.rollback = False
         self.Corth = None
+        self._corth_id = None
         self.space = 8
         self.damp = 0
 
+    def _clear_history(self):
+        self._buffer = {}
+        self._bookkeep = []
+        self._head = 0
+        self._H = None
+        self._xprev = None
+        self._err_vec_touched = False
+
+    def _on_corth_change(self):
+        self._clear_history()
+
+    def reset(self, mol=None):
+        self._clear_history()
+        self.Corth = None
+        self._corth_id = None
+
+    def _combine(self, c):
+        if np.any(c.imag):
+            raise NotImplementedError('SCF DIIS requires real extrapolation coefficients')
+        return super()._combine(c.real)
+
     def update(self, s, d, f, *args, **kwargs):
-        if d.dtype == cp.complex128:
-            s = s.astype(cp.complex128)
+        if cp.iscomplexobj(d) or cp.iscomplexobj(f):
+            s = s.astype(cp.complex128, copy=False)
+            d = d.astype(cp.complex128, copy=False)
+            f = f.astype(cp.complex128, copy=False)
         errvec = self._sdf_err_vec(s, d, f)
+        if self._corth_id is None:
+            self._corth_id = id(self.Corth)
+        elif id(self.Corth) != self._corth_id:
+            self._on_corth_change()
+            self._corth_id = id(self.Corth)
         if self.incore is None:
             mem_avail = get_avail_mem()
             self.incore = errvec.nbytes*2 * (20+self.space) < mem_avail

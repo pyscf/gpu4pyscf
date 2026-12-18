@@ -1,0 +1,894 @@
+# Copyright 2021-2026 The PySCF Developers. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Author: Jiashu Liang <jsliang25@gmail.com>
+#
+
+"""Core unit and E2E tests for DIIS hooks, ODIIS, SSSCF_FAST, and SSSCF."""
+
+import gc
+import importlib
+import inspect
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import weakref
+from types import SimpleNamespace
+
+import cupy as cp
+import numpy as np
+from pyscf import gto
+from pyscf.data.nist import HARTREE2EV
+
+from gpu4pyscf import dft, scf
+from gpu4pyscf.lib.cupy_helper import tag_array
+from gpu4pyscf.scf import diis as diis_mod
+from gpu4pyscf.scf import hf as hf_mod
+
+ssscf_fast_mod = importlib.import_module('gpu4pyscf.scf.ssscf_fast')
+ssscf_mod = importlib.import_module('gpu4pyscf.scf.ssscf')
+
+
+class TestDIISAndHFHooks(unittest.TestCase):
+    """Behavior-level contract tests for scf/diis.py, scf/odiis.py, and hf.py hooks."""
+
+    def test_hermitian_fock(self):
+        s = cp.eye(2, dtype=cp.complex128)
+        dm = cp.diag(cp.array([2., 0.], dtype=cp.complex128))
+        f1 = cp.array([[1., 1.], [1., 3.]], dtype=cp.complex128)
+        f2 = cp.array([[2., -1j], [1j, 4.]])
+        for cls in (diis_mod.CDIIS, scf.ODIIS):
+            cd = cls()
+            cd.Corth = s
+            cd.update(s, dm, f1)
+            f = cd.update(s, dm, f2)
+            f_np = cp.asnumpy(f)
+            np.testing.assert_allclose(f_np, f_np.conj().T, atol=1e-14)
+            np.testing.assert_allclose(f_np, cp.asnumpy((f1 + f2) / 2), atol=1e-14)
+
+            cd.reset()
+            cd.Corth = s
+            cd.real_coeff = False
+            cd.update(s, dm, f1)
+            with self.assertRaisesRegex(NotImplementedError, 'real extrapolation coefficients'):
+                cd.update(s, dm, f2)
+
+            cd.reset()
+            cd.Corth = cp.eye(2)
+            cd.update(cp.eye(2), cp.diag(cp.array([2., 0.])), cp.array([[1., 1.], [1., 3.]]))
+            with self.assertRaisesRegex(TypeError, 'dtype changed'):
+                cd.update(s, dm, f2)
+
+    def test_packed_damping_and_bb2_wraparound(self):
+        s = cp.eye(2)
+        dm = cp.stack([cp.diag(cp.array([1., 0.]))] * 2)
+        x = cp.array([[0., 1.], [1., 0.]])
+        a = cp.stack([x, cp.zeros_like(x)])
+        b = cp.stack([cp.zeros_like(x), 2 * x])
+        weights = [1., .84, .8576, .834816, .83149824]
+        for incore in (True, False):
+            od = scf.ODIIS()
+            od.incore = incore
+            od.Corth = s
+            od.space = 2
+            od.damp = .2
+            for raw, w in zip((a, b, a, b, a), weights):
+                out = od.update(s, dm, raw)
+                expected = w * a + (1 - w) * b
+                np.testing.assert_allclose(cp.asnumpy(out), cp.asnumpy(expected), rtol=0, atol=1e-14)
+
+    def test_corth_reassignment_and_callback_isolation(self):
+        s = cp.eye(2, dtype=cp.float64)
+        dm = cp.diag(cp.array([2.0, 0.0], dtype=cp.float64))
+        f1 = cp.array([[0.0, 0.3], [0.3, 1.0]], dtype=cp.float64)
+        f2 = cp.array([[0.0, 0.1], [0.1, 1.0]], dtype=cp.float64)
+        for cls in (diis_mod.CDIIS, scf.ODIIS):
+            cd = cls()
+            cd.Corth = cp.eye(2, dtype=cp.float64)
+            cd.update(s, dm, f1)
+            cd.Corth = cp.diag(cp.array([-1.0, 1.0], dtype=cp.float64))
+            out = cd.update(s, dm, f2)
+            self.assertEqual(cd.get_num_vec(), 1)
+            self.assertAlmostEqual(float(out[0, 1]), 0.1, places=12)
+
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='6-31g', verbose=0)
+        for ext in (None, diis_mod.CDIIS()):
+            mf_mut = scf.RHF(mol)
+            mf_mut.chkfile = None
+            if ext is not None:
+                mf_mut.diis = ext
+            mf_mut.callback = lambda env: env['mf_diis'].Corth.__imul__(10.0) if env['cycle'] == 0 else None
+            mf_mut.kernel()
+            s_mut = mf_mut.get_ovlp()
+            self.assertLess(float(cp.max(cp.abs(mf_mut.mo_coeff.T @ s_mut @ mf_mut.mo_coeff - cp.eye(mol.nao)))), 1e-12)
+
+    def test_custom_get_fock_and_spin_array_damp(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='6-31g', verbose=0)
+        seen_fock_last = []
+
+        class _CustomFockRHF(hf_mod.RHF):
+            def get_fock(self, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1,
+                         diis=None, diis_start_cycle=None, level_shift_factor=None,
+                         damp_factor=None, fock_last=None):
+                if cycle >= 1:
+                    seen_fock_last.append(fock_last is not None)
+                return super().get_fock(
+                    h1e, s1e, vhf, dm, cycle, diis, diis_start_cycle,
+                    level_shift_factor, damp_factor, fock_last=fock_last,
+                )
+
+        mf = _CustomFockRHF(mol)
+        mf.chkfile = None
+        scf.ssscf_fast(mf).kernel()
+        self.assertTrue(mf.converged)
+        self.assertTrue(seen_fock_last and all(seen_fock_last))
+
+        mol_oh = gto.M(atom='O 0 0 0; H 0 0 0.97', basis='sto-3g', spin=1, verbose=0)
+        mf_ud = scf.UHF(mol_oh)
+        mf_ud.chkfile = None
+        mf_ud.damp = np.array([0.2, 0.3])
+        mf_ud.diis_start_cycle = 3
+        scf.ssscf_fast(mf_ud).kernel()
+        self.assertTrue(mf_ud.converged)
+
+    def test_external_corth_geometry_change(self):
+        mol_sub = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='6-31g', verbose=0)
+        mf_sub = scf.RHF(mol_sub)
+        mf_sub.chkfile = None
+        x_sub = mf_sub.check_linear_dependency(mf_sub.get_ovlp())[:, 1:]
+        ext_sub = diis_mod.CDIIS()
+        ext_sub.Corth = x_sub
+        mf_sub.diis = ext_sub
+        mf_sub.kernel()
+        self.assertEqual(ext_sub.Corth.shape, x_sub.shape)
+        self.assertTrue(mf_sub.converged)
+        mol_sub2 = gto.M(atom='H 0 0 0; H 0 0 1.25', basis='6-31g', verbose=0)
+        mf_sub2 = scf.RHF(mol_sub2)
+        mf_sub2.chkfile = None
+        mf_sub2.diis = ext_sub
+        mf_sub2.kernel()
+        self.assertEqual(ext_sub.Corth.shape, (mol_sub2.nao, mol_sub2.nao))
+        self.assertTrue(mf_sub2.converged)
+
+    def test_padded_orthogonalizer(self):
+        s_3d = cp.stack([cp.eye(2), 2.0 * cp.eye(2), cp.eye(2)], axis=0)
+        x_rag = [cp.eye(2)[:, :1], (1.0 / np.sqrt(2.0)) * cp.eye(2), cp.eye(2)]
+        ext_3d = diis_mod.CDIIS()
+        ext_3d.Corth = hf_mod.stack_with_padding(x_rag)
+        ext_3d._corth_id = id(ext_3d.Corth)
+        projection = ext_3d.Corth
+        hf_mod._refresh_diis_corth(ext_3d, x_rag, s_3d)
+        self.assertIs(ext_3d.Corth, projection)
+
+        s_f32_bad = cp.eye(64, dtype=cp.float32)
+        s_f32_bad[0, 1] = s_f32_bad[1, 0] = np.float32(0.01)
+        self.assertFalse(hf_mod._is_s_orthonormal_corth(cp.eye(64, dtype=cp.float32), s_f32_bad))
+        c_nan_3d = cp.stack([cp.eye(2), cp.full((2, 2), np.nan)], axis=0)
+        self.assertFalse(hf_mod._is_s_orthonormal_corth(c_nan_3d, cp.stack([cp.eye(2), cp.eye(2)], axis=0)))
+
+    def test_configured_diis_space(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        orig_base_sp = hf_mod.SCF.diis_space
+        try:
+            hf_mod.SCF.diis_space = 3
+            self.assertTrue(hf_mod._has_custom_diis_space(scf.RHF(mol)))
+            self.assertEqual(scf.ssscf_fast(scf.RHF(mol)).diis_space, 3)
+        finally:
+            hf_mod.SCF.diis_space = orig_base_sp
+
+        with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False) as tf:
+            tf.write('scf_hf_SCF_diis_space = 9\n')
+            cfg_path = tf.name
+        try:
+            env = dict(os.environ, PYSCF_CONFIG_FILE=cfg_path)
+            out = subprocess.check_output(
+                [sys.executable, '-c',
+                 'from pyscf import gto; from gpu4pyscf import scf; '
+                 'm = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=0); '
+                 'print(scf.ssscf_fast(scf.RHF(m)).diis_space)'],
+                env=env, text=True,
+            ).strip()
+            self.assertEqual(int(out), 9)
+        finally:
+            os.unlink(cfg_path)
+
+
+class TestAlgorithmPrimitives(unittest.TestCase):
+    """Focused unit tests for rotations, state offload, boundary checks, and stationary probes."""
+
+    def test_gram_sinc_rotation(self):
+        rng = np.random.default_rng(7)
+        q, _ = np.linalg.qr(rng.standard_normal((16, 16)) + 1j * rng.standard_normal((16, 16)))
+        c_gpu = cp.asarray(q)
+        k_vo = cp.asarray((rng.standard_normal((1, 15)) + 1j * rng.standard_normal((1, 15))) * 0.2)
+        c_rot = ssscf_fast_mod._gram_sinc_rotate_contiguous_gpu(c_gpu, 15, k_vo)
+        self.assertLess(float(cp.max(cp.abs(c_rot.conj().T @ c_rot - cp.eye(16)))), 1e-13)
+        c_sub = ssscf_fast_mod.apply_unitary_mo_rotation_gpu(
+            cp.eye(4), [(0, np.array([0]), np.array([1]), cp.array([[0.3]]))], 0.5
+        )
+        self.assertEqual(c_sub.shape, (4, 4))
+        np.testing.assert_allclose(cp.asnumpy(c_sub[:, 2:]), np.eye(4)[:, 2:], atol=1e-14)
+
+    def test_solvent_state_offload(self):
+        fixed_s = cp.eye(2)
+        ws_v_orig = cp.eye(2) * 2.0
+        ws_q_orig = cp.asarray([1.0, -1.0])
+        ws = SimpleNamespace(e=cp.asarray(-0.25), v=ws_v_orig, e_cds=None, _intermediates={'S': fixed_s, 'q': ws_q_orig})
+        mf_solv = SimpleNamespace(scf_summary={}, with_solvent=ws)
+        bs_gpu = ssscf_fast_mod._snapshot_best_state(
+            mf_solv, cp.eye(2), cp.zeros(2), cp.zeros(2), cp.eye(2),
+            tag_array(cp.eye(2), v_solvent=ws_v_orig), 0.0, to_host=False,
+        )
+        self.assertIs(bs_gpu[4].v_solvent, bs_gpu[6]['ws_v'])
+        ref_v = weakref.ref(bs_gpu[6]['ws_v'])
+        ref_q = weakref.ref(bs_gpu[6]['ws_inter']['q'])
+        bs_host = ssscf_fast_mod._offload_best_state_to_host(bs_gpu)
+        del bs_gpu
+        gc.collect()
+        self.assertIsNone(ref_v())
+        self.assertIsNone(ref_q())
+        self.assertIs(bs_host[4][2]['v_solvent'], bs_host[6]['ws_v'])
+        self.assertIs(bs_host[6]['ws_inter']['S'], fixed_s)
+        ws.v = cp.zeros((2, 2))
+        ws._intermediates['q'] = cp.zeros(2)
+        _, _, _, _, vhf_r, _ = ssscf_fast_mod._restore_best_state(mf_solv, bs_host)
+        self.assertIs(vhf_r.v_solvent, ws.v)
+        self.assertAlmostEqual(float(cp.max(cp.abs(ws.v - ws_v_orig))), 0.0, places=12)
+
+    def test_escape_rollback(self):
+        mol_h2s = gto.M(atom='H 0 0 0; H 0 0 3.0', basis='sto-3g', verbose=0)
+        mf_r0 = scf.RHF(mol_h2s).PCM()
+        mf_r0.chkfile = None
+        mf_r0.kernel()
+        dm_sym = cp.stack([0.5 * mf_r0.make_rdm1(), 0.5 * mf_r0.make_rdm1()], axis=0)
+        mf_uk = scf.UHF(mol_h2s).PCM()
+        mf_uk.chkfile = None
+        orig_gf = mf_uk.get_fock
+        snap_cb = []
+
+        def _boom_after_probe(h1e, s1e=None, vhf=None, dm=None, cycle=-1, diis=None, *a, **kw):
+            if snap_cb and cycle < 0 and diis is None:
+                raise RuntimeError('injected escape get_fock failure')
+            return orig_gf(h1e, s1e, vhf, dm, cycle, diis, *a, **kw)
+
+        sv_uk = scf.ssscf(mf_uk)
+        sv_uk.max_probe_evals = 2
+        mf_uk.get_fock = _boom_after_probe
+        mf_uk.callback = lambda env: snap_cb.append(
+            (dict(mf_uk.scf_summary), mf_uk.with_solvent.v.copy())
+        )
+        with self.assertRaises(RuntimeError):
+            sv_uk.kernel(dm0=dm_sym)
+        self.assertTrue(snap_cb)
+        self.assertAlmostEqual(float(mf_uk.scf_summary['e2']), float(snap_cb[-1][0]['e2']), places=12)
+        self.assertAlmostEqual(float(cp.linalg.norm(mf_uk.with_solvent.v - snap_cb[-1][1])), 0.0, places=12)
+
+    def test_custom_gradient_and_lbfgs_kwarg_forwarding(self):
+        mol_oh = gto.M(atom='O 0 0 0; H 0 0 0.97', basis='6-31g', spin=1, verbose=0)
+
+        class _ZeroGradUHF(scf.uhf.UHF):
+            def get_grad(self, mo_coeff, mo_occ, fock=None):
+                return super().get_grad(mo_coeff, mo_occ, fock) * 0.0
+
+        mf_zg = _ZeroGradUHF(mol_oh)
+        mf_zg.chkfile = None
+        mf_zg.max_cycle = 3
+        seen_gnorms = []
+        mf_zg.check_convergence = lambda env: (seen_gnorms.append(env['norm_gorb']) or (env['cycle'] >= 2 and env['norm_gorb'] == 0.0))
+        sv_zg = scf.ssscf_fast(mf_zg)
+        sv_zg.step_limit = 1
+        sv_zg.max_n_lbfgs_record = 0
+        bound = inspect.signature(ssscf_fast_mod._kernel).bind_partial(
+            mf_zg, None, **sv_zg._common_kernel_kwargs(),
+        )
+        self.assertEqual(bound.arguments['max_n_lbfgs_record'], 0)
+        sv_zg.kernel()
+        self.assertTrue(mf_zg.converged)
+        self.assertEqual(seen_gnorms[-1], 0.0)
+
+    def test_undamped_orbital_energies(self):
+        mol_hd = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        mf_hd = scf.RHF(mol_hd)
+        mf_hd.chkfile = None
+        mf_hd.diis_damp = 0.7
+        scf.ssscf(mf_hd).kernel(dm0=mf_hd.get_init_guess(key='minao'))
+        eps_phys, _ = mf_hd.eig(mf_hd.get_fock(dm=mf_hd.make_rdm1()), mf_hd.get_ovlp())
+        np.testing.assert_allclose(cp.asnumpy(mf_hd.mo_energy), cp.asnumpy(eps_phys), atol=1e-10)
+
+    def test_unsupported_modes(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        from gpu4pyscf.scf import hf_lowmem
+        for bad_mf in (hf_lowmem.RHF(mol), scf.RHF(mol).newton()):
+            for wrap in (scf.odiis, scf.ssscf_fast, scf.ssscf):
+                with self.assertRaises(NotImplementedError):
+                    wrap(bad_mf)
+
+        mf_mom = scf.RHF(mol)
+        mf_mom.get_occ = lambda mo_energy=None, mo_coeff=None: cp.array([2.0, 0.0])
+        for wrap in (scf.odiis, scf.ssscf_fast, scf.ssscf):
+            with self.assertRaises(NotImplementedError):
+                wrap(mf_mom)
+
+        orig_uhf_get_occ = scf.uhf.UHF.get_occ
+        try:
+            scf.uhf.UHF.get_occ = lambda self, e, c=None: orig_uhf_get_occ(self, e, c)
+            mf_cls_mom = scf.UHF(mol)
+            for wrap in (scf.odiis, scf.ssscf_fast, scf.ssscf):
+                with self.assertRaises(NotImplementedError):
+                    wrap(mf_cls_mom)
+        finally:
+            scf.uhf.UHF.get_occ = orig_uhf_get_occ
+
+        # Direct mf.DIIS = scf.ODIIS rejects unsupported drivers before touching chkfile,
+        # while honoring external mf.diis = CDIIS() or None precedence.
+        mol_1e = gto.M(atom='H 0 0 0; H 0 0 1.0', charge=1, spin=1, basis='sto-3g', verbose=0)
+        with tempfile.TemporaryDirectory() as td:
+            chk_guard = os.path.join(td, 'keep.chk')
+            with open(chk_guard, 'wb') as fh:
+                fh.write(b'KEEP')
+            for bad_direct in (
+                scf.rohf.HF1e(mol_1e),
+                scf.RHF(mol_1e),
+                hf_lowmem.RHF(mol),
+                scf.RHF(mol).smearing(sigma=0.01),
+                scf.RHF(mol).newton(),
+                mf_mom,
+            ):
+                bad_direct.chkfile = chk_guard
+                bad_direct.DIIS = scf.ODIIS
+                with self.assertRaises(NotImplementedError):
+                    bad_direct.kernel()
+            with open(chk_guard, 'rb') as fh:
+                self.assertEqual(fh.read(), b'KEEP')
+
+        for ext_sel in (diis_mod.CDIIS(), None):
+            mf_prec = scf.RHF(mol)
+            mf_prec.chkfile = None
+            mf_prec.DIIS = scf.ODIIS
+            mf_prec.diis = ext_sel
+            mf_prec.get_occ = lambda e, c=None: cp.array([2.0, 0.0])
+            mf_prec.kernel()
+            self.assertTrue(mf_prec.converged)
+
+        build_called = [False]
+        mf_kp = scf.RHF(mol)
+        mf_kp.kpts = np.zeros((2, 3))
+        mf_kp.DIIS = scf.ODIIS
+        mf_kp.build = lambda *a, **kw: build_called.__setitem__(0, True)
+        with self.assertRaises(NotImplementedError):
+            mf_kp.kernel()
+        self.assertFalse(build_called[0])
+
+    def test_odiis_to_cpu_and_probe_parameters(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        for attr_k, attr_v in (('DIIS', scf.ODIIS), ('diis', scf.ODIIS())):
+            mf_tc = scf.RHF(mol)
+            setattr(mf_tc, attr_k, attr_v)
+            with self.assertRaises(NotImplementedError):
+                mf_tc.to_cpu()
+        for bad_attr, bad_val in (('bg_floor', 0.0), ('bg_floor', 1.5), ('probe_eps', 0.0), ('probe_eps', -1e-3)):
+            sv_bad = scf.ssscf(scf.RHF(mol))
+            setattr(sv_bad, bad_attr, bad_val)
+            with self.assertRaises(ValueError):
+                sv_bad.kernel()
+        h0_s, s0_s = scf.RHF(mol).get_hcore(), scf.RHF(mol).get_ovlp()
+        _, th_z, *_ = ssscf_mod._stationary_first_order_probe_fast(
+            scf.RHF(mol), cp.eye(mol.nao), np.array([2.0, 0.0]), h0_s, s0_s, cp.zeros((mol.nao, 0)), h0_s, bg_floor=0.0,
+        )
+        self.assertTrue(np.isnan(th_z))
+
+    def test_ano_projector(self):
+        mol_be = gto.M(atom='Be 0 0 0', basis='ano', verbose=0)
+        s_be = cp.asarray(mol_be.intor_symmetric('int1e_ovlp'))
+        w_be, v_be = cp.linalg.eigh(s_be)
+        x_be = v_be / cp.sqrt(w_be)[None, :]
+        q_be = ssscf_mod._build_minao_dual_projector_fast(mol_be, s_be, x_be)
+        sh_f_be = [sh for sh in gto.basis.load('ano', 'Be') if sh[0] == 3][0]
+        mol_be_f = gto.M(atom='Be 0 0 0', basis={'Be': [[3] + [b[:2] for b in sh_f_be[1:]]]}, verbose=0)
+        s_xf = cp.asarray(gto.intor_cross('int1e_ovlp', mol_be, mol_be_f))
+        self.assertEqual(q_be.shape, (mol_be.nao, 18))
+        self.assertAlmostEqual(float(cp.linalg.norm(q_be.T @ s_xf[:, 0])), 1.0, places=12)
+
+        mol_bk = gto.M(atom='Bk 0 0 0', basis={'Bk': [[0, [1.0, 1.0]]]}, charge=95, spin=0, verbose=0)
+        q_bk = ssscf_mod._build_minao_dual_projector_fast(mol_bk, cp.eye(mol_bk.nao), cp.eye(mol_bk.nao))
+        self.assertIsNone(q_bk)
+
+    def test_stationary_krylov_probe_depth_and_saddle(self):
+        mol_s = gto.M(atom='H 0 0 0; H 0 0 3.0', basis='6-31g', verbose=0)
+        mfr_s = scf.RHF(mol_s)
+        mfr_s.chkfile = None
+        mfr_s.kernel()
+        mfu_s = scf.UHF(mol_s)
+        mfu_s.chkfile = None
+        h_s, s_s = mfu_s.get_hcore(), mfu_s.get_ovlp()
+        mc_s = cp.stack([cp.asarray(mfr_s.mo_coeff)] * 2, axis=0)
+        occ_s = np.zeros((2, mol_s.nao))
+        occ_s[:, 0] = 1.0
+        dm_s = mfu_s.make_rdm1(mc_s, cp.asarray(occ_s))
+        f_s = mfu_s.get_fock(h_s, s_s, mfu_s.get_veff(mol_s, dm_s), dm_s)
+        x_s = mfu_s.check_linear_dependency(s_s)
+        q_s = ssscf_mod._build_minao_dual_projector_fast(mol_s, s_s, x_s)
+        unstable_s, th_s, *_, nev_s, _ = ssscf_mod._stationary_first_order_probe_fast(
+            mfu_s, mc_s, occ_s, h_s, s_s, q_s, f_s, max_probe_evals=4, min_probe_evals=1,
+        )
+        self.assertTrue(unstable_s)
+        self.assertLess(th_s, -0.1)
+        self.assertGreaterEqual(nev_s, 1)
+
+        mol_w = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        mf_w = scf.RHF(mol_w)
+        mf_w.chkfile = None
+        mf_w.kernel()
+        h_w, s_w = mf_w.get_hcore(), mf_w.get_ovlp()
+        dm_w = mf_w.make_rdm1()
+        f_w = mf_w.get_fock(h_w, s_w, mf_w.get_veff(mol_w, dm_w), dm_w)
+        q_w = ssscf_mod._build_minao_dual_projector_fast(mol_w, s_w, mf_w.check_linear_dependency(s_w))
+        unstable_w, th_w, *_, nev_w, _ = ssscf_mod._stationary_first_order_probe_fast(
+            mf_w, mf_w.mo_coeff, cp.asnumpy(mf_w.mo_occ), h_w, s_w, q_w, f_w,
+            max_probe_evals=6, min_probe_evals=2,
+        )
+        self.assertFalse(unstable_w)
+        self.assertGreater(th_w, 0.0)
+        self.assertGreaterEqual(nev_w, 2)
+
+    def test_singlet_stripped_secant_probe(self):
+        mol_sp = gto.M(atom='H 0 0 0; H 0 0 3.30', basis='def2-svp', verbose=0)
+        mfr_sp = scf.RHF(mol_sp)
+        mfr_sp.chkfile = None
+        mfr_sp.kernel()
+        mfu_sp = scf.UHF(mol_sp)
+        mfu_sp.chkfile = None
+        s_sp, h_sp = mfu_sp.get_ovlp(), mfu_sp.get_hcore()
+        cr_sp = cp.asarray(mfr_sp.mo_coeff)
+        nmo_sp = int(cr_sp.shape[1])
+        nv_sp = nmo_sp - 1
+        mc_sp = cp.stack([cr_sp, cr_sp], axis=0)
+        mo_sp = cp.asarray(np.array([[1.0] + [0.0] * nv_sp, [1.0] + [0.0] * nv_sp]))
+        dm_sp = cp.asarray(mfu_sp.make_rdm1(mc_sp, mo_sp))
+        f_sp = mfu_sp.get_fock(h_sp, s_sp, mfu_sp.get_veff(mol_sp, dm_sp), dm_sp)
+        x_a0 = cp.zeros((nv_sp, 1))
+        x_a0[0, 0] = 1.0
+        x_s1 = cp.zeros((nv_sp, 1))
+        x_s1[1, 0] = 2.0 ** -0.5
+        dm_h0 = cp.asarray(mfu_sp.make_rdm1(
+            ssscf_fast_mod.apply_unitary_mo_rotation_gpu(mc_sp, [(0, np.array([0]), np.arange(1, nmo_sp), x_a0)], 1e-2),
+            mo_sp,
+        ))
+        dm_h1 = cp.asarray(mfu_sp.make_rdm1(
+            ssscf_fast_mod.apply_unitary_mo_rotation_gpu(
+                mc_sp, [(s, np.array([0]), np.arange(1, nmo_sp), x_s1) for s in (0, 1)], 1e-4,
+            ),
+            mo_sp,
+        ))
+        f_h0 = mfu_sp.get_fock(h_sp, s_sp, mfu_sp.get_veff(mol_sp, dm_h0), dm_h0)
+        f_h1 = mfu_sp.get_fock(h_sp, s_sp, mfu_sp.get_veff(mol_sp, dm_h1), dm_h1)
+
+        def _make_hvec_sp(mc_ref):
+            def _ev_sp(qb, gv0):
+                mcp = ssscf_fast_mod.apply_unitary_mo_rotation_gpu(mc_ref, qb, 1e-3)
+                dmp = cp.ascontiguousarray(cp.real(cp.asarray(mfu_sp.make_rdm1(mcp, mo_sp))))
+                fkp = ssscf_fast_mod._get_unshifted_fock(mfu_sp, h_sp, s_sp, mfu_sp.get_veff(mol_sp, dmp), dmp)
+                return cp.concatenate([
+                    ((cp.asarray(mcp[s])[:, vi].conj().T @ (cp.asarray(fkp[s]) @ cp.asarray(mcp[s])[:, oi]) - g) * 1e3).ravel()
+                    for (s, oi, vi, _), g in zip(qb, gv0)
+                ])
+            _ev_sp.eps_fd = 1e-3
+            return _ev_sp
+
+        l_raw, _, x_raw = ssscf_fast_mod.subspace_hessian_ritz_gpu(
+            mc_sp, mo_sp, s_sp, dm_sp, f_sp, [dm_h0, dm_h1], [f_h0, f_h1], 4, 1, -1.5e-4, 0.25, None,
+        )
+        self.assertGreater(l_raw, 0.0)
+        self.assertIsNone(x_raw)
+
+        l_ab, _, x_ab = ssscf_fast_mod.subspace_hessian_ritz_gpu(
+            mc_sp, mo_sp, s_sp, dm_sp, f_sp, [dm_h0, dm_h1], [f_h0, f_h1], 4, 1, -1.5e-4, 0.25,
+            (None, 0.0, _make_hvec_sp(mc_sp)),
+        )
+        l_ba, _, _ = ssscf_fast_mod.subspace_hessian_ritz_gpu(
+            mc_sp, mo_sp, s_sp, dm_sp, f_sp, [dm_h1, dm_h0], [f_h1, f_h0], 4, 1, -1.5e-4, 0.25,
+            (None, 0.0, _make_hvec_sp(mc_sp)),
+        )
+        self.assertLess(l_ab, -0.30)
+        self.assertIsNotNone(x_ab)
+        self.assertAlmostEqual(l_ab, l_ba, places=10)
+
+        rng_sp = np.random.default_rng(19)
+        ca_c = cp.asnumpy(cr_sp).astype(np.complex128) * np.exp(1j * rng_sp.uniform(-np.pi, np.pi, nmo_sp))[None, :]
+        cb_c = cp.asnumpy(cr_sp).astype(np.complex128) * np.exp(1j * rng_sp.uniform(-np.pi, np.pi, nmo_sp))[None, :]
+        mc_sp_c = cp.asarray(np.stack([ca_c, cb_c], axis=0))
+        l_cp, _, x_cp = ssscf_fast_mod.subspace_hessian_ritz_gpu(
+            mc_sp_c, mo_sp, s_sp, dm_sp, f_sp, [dm_h0, dm_h1], [f_h0, f_h1], 4, 1, -1.5e-4, 0.25,
+            (None, 1e-4, _make_hvec_sp(mc_sp_c)),
+        )
+        self.assertIsNotNone(x_cp)
+        self.assertAlmostEqual(l_cp, l_ab, places=6)
+
+        rhf_calls = [0]
+        dm_rhf = cp.asarray(mfr_sp.make_rdm1())
+        f_rhf = mfr_sp.get_fock(mfr_sp.get_hcore(), mfr_sp.get_ovlp(), mfr_sp.get_veff(mol_sp, dm_rhf), dm_rhf)
+        dm_rhf_h = cp.asarray(mfr_sp.make_rdm1(
+            ssscf_fast_mod.apply_unitary_mo_rotation_gpu(cr_sp, [(None, np.array([0]), np.arange(1, nmo_sp), x_s1)], 1e-3),
+            mfr_sp.mo_occ,
+        ))
+        f_rhf_h = mfr_sp.get_fock(mfr_sp.get_hcore(), mfr_sp.get_ovlp(), mfr_sp.get_veff(mol_sp, dm_rhf_h), dm_rhf_h)
+        ssscf_fast_mod.subspace_hessian_ritz_gpu(
+            cr_sp, mfr_sp.mo_occ, mfr_sp.get_ovlp(), dm_rhf, f_rhf, [dm_rhf_h], [f_rhf_h], 4, 1, -1.5e-4, 0.25,
+            (None, 1e-4, lambda *_: rhf_calls.__setitem__(0, rhf_calls[0] + 1)),
+        )
+        self.assertEqual(rhf_calls[0], 0)
+
+
+class TestODIISE2E(unittest.TestCase):
+    """Representative E2E tests for ODIIS (<= 5 molecules: RHF, ROHF, IEF-PCM, stretched FH)."""
+
+    def test_odiis_rhf_warm_restart_and_wrapper(self):
+        mol = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        mf_ref = scf.RHF(mol)
+        mf_ref.chkfile = None
+        e_ref = float(mf_ref.kernel())
+
+        mf = scf.RHF(mol)
+        mf.chkfile = None
+        sv = scf.odiis(mf)
+        e_od = float(sv.kernel())
+        self.assertTrue(mf.converged)
+        self.assertAlmostEqual(e_od, e_ref, places=8)
+        self.assertIs(sv.undo_odiis(), mf)
+        self.assertNotIn('DIIS', vars(mf))
+
+        mf_ext = scf.RHF(mol)
+        mf_ext.chkfile = None
+        ext_diis = scf.ODIIS()
+        mf_ext.diis = ext_diis
+        mf_ext.kernel()
+        n_vec_first = ext_diis.get_num_vec()
+        self.assertTrue(mf_ext.converged)
+        self.assertGreater(n_vec_first, 0)
+
+        c_pert = mf_ext.mo_coeff.copy()
+        th_w = 0.03
+        u_w = cp.asarray([[np.cos(th_w), -np.sin(th_w)], [np.sin(th_w), np.cos(th_w)]])
+        c_pert[:, [4, 5]] = c_pert[:, [4, 5]] @ u_w
+        dm_pert = mf_ext.make_rdm1(c_pert, mf_ext.mo_occ)
+        mf_ext2 = scf.RHF(mol)
+        mf_ext2.chkfile = None
+        mf_ext2.diis = ext_diis
+        history = []
+        mf_ext2.callback = lambda env: history.append(ext_diis.get_num_vec())
+        e_warm2 = float(scf.odiis(mf_ext2).kernel(dm0=dm_pert))
+        self.assertIs(mf_ext2.diis, ext_diis)
+        self.assertTrue(mf_ext2.converged)
+        self.assertEqual(history[0], n_vec_first)
+        self.assertGreater(history[mf_ext2.diis_start_cycle], n_vec_first)
+        self.assertGreater(ext_diis.get_num_vec(), n_vec_first)
+        self.assertAlmostEqual(e_warm2, e_ref, places=8)
+
+    def test_dump_chk_disabled(self):
+        mol = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        with tempfile.TemporaryDirectory() as td:
+            chk_p = os.path.join(td, 'no_write.chk')
+            for wrap_fn in (scf.odiis, scf.ssscf_fast, scf.ssscf):
+                mf_nc = scf.RHF(mol)
+                mf_nc.chkfile = chk_p
+                wrap_fn(mf_nc).kernel(dump_chk=False)
+                self.assertFalse(os.path.exists(chk_p))
+            chk_sad = os.path.join(td, 'keep_sad.chk')
+            with open(chk_sad, 'wb') as fh:
+                fh.write(b'KEEP_SAD')
+            from pyscf.data import elements as _el_mod
+            _had_nas = hasattr(_el_mod, 'NEUTRAL_ATOM_SPIN')
+            if not _had_nas:
+                _el_mod.NEUTRAL_ATOM_SPIN = [1, 0, 1, 0, 1, 2, 3, 2, 1, 0]
+            try:
+                mf_sad = scf.UHF(mol)
+                mf_sad.chkfile = chk_sad
+                mf_sad.init_guess = 'qchem_autosad'
+                scf.ssscf_fast(mf_sad).kernel(dump_chk=False)
+            finally:
+                if not _had_nas:
+                    delattr(_el_mod, 'NEUTRAL_ATOM_SPIN')
+            with open(chk_sad, 'rb') as fh:
+                self.assertEqual(fh.read(), b'KEEP_SAD')
+
+    def test_odiis_rohf_and_implicit_solvent_grad(self):
+        mol_o2 = gto.M(atom='O 0 0 0; O 0 0 1.21', basis='sto-3g', spin=2, verbose=0)
+        mf_ro = scf.ROHF(mol_o2)
+        mf_ro.chkfile = None
+        mf_ro.DIIS = scf.ODIIS
+        mf_ro.kernel()
+        self.assertTrue(mf_ro.converged)
+
+        mol_w = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='6-31g', verbose=0)
+        mf_c = dft.RKS(mol_w, xc='b3lyp').density_fit().PCM()
+        mf_c.chkfile = None
+        e_c = float(mf_c.kernel())
+        g_c = mf_c.nuc_grad_method().kernel()
+
+        mf_o = dft.RKS(mol_w, xc='b3lyp').density_fit().PCM()
+        mf_o.chkfile = None
+        e_o = float(scf.odiis(mf_o).kernel())
+        g_o = mf_o.nuc_grad_method().kernel()
+        self.assertTrue(mf_o.converged)
+        self.assertAlmostEqual(e_o, e_c, places=6)
+        np.testing.assert_allclose(g_o, g_c, atol=1e-4)
+
+    def test_odiis_stretched_hf_oda_damping(self):
+        mol_fh = gto.M(atom='F 0 0 0; H 0 0 2.8', basis='6-31g', verbose=0)
+        mf_ref = scf.RHF(mol_fh)
+        mf_ref.chkfile = None
+        e_ref = float(mf_ref.kernel())
+
+        mf = scf.RHF(mol_fh)
+        mf.chkfile = None
+        od = scf.ODIIS()
+        oda_steps = []
+        orig_oda = od._oda_lambda
+        orig_upd = od.update
+
+        def _spy_oda(*a, **kw):
+            lam = orig_oda(*a, **kw)
+            if lam < 1.0:
+                oda_steps.append(lam)
+            return lam
+
+        nvec_deltas = []
+        oda_mix_norms = []
+
+        def _spy_upd(*a, **kw):
+            nv0 = od.get_num_vec()
+            n_oda0 = len(oda_steps)
+            out = orig_upd(*a, **kw)
+            if len(oda_steps) > n_oda0:
+                nvec_deltas.append(od.get_num_vec() - nv0)
+                oda_mix_norms.append(float(cp.linalg.norm(out - a[2])))
+            return out
+
+        od._oda_lambda = _spy_oda
+        od.update = _spy_upd
+        mf.diis = od
+        s = mf.get_ovlp()
+        _, c_init = mf.eig(mf.get_hcore(), s)
+        for i, j, th in ((2, 5, 0.8), (1, 6, 0.6)):
+            u_ij = cp.asarray([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+            c_init[:, [i, j]] = c_init[:, [i, j]] @ u_ij
+        occ0 = cp.zeros(c_init.shape[1])
+        occ0[:mol_fh.nelectron // 2] = 2.0
+        e_od = float(mf.kernel(dm0=mf.make_rdm1(c_init, occ0)))
+        self.assertTrue(mf.converged)
+        self.assertGreaterEqual(len(oda_steps), 1)
+        self.assertIn(0, nvec_deltas)
+        self.assertGreater(max(oda_mix_norms), 1e-3)
+        self.assertAlmostEqual(e_od, e_ref, places=7)
+
+
+class TestSSSCFFastE2E(unittest.TestCase):
+    """Representative E2E tests for SSSCF_FAST (<= 5 molecules)."""
+
+    def test_ssscf_fast_saddle_escape_and_symmetry_control(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 3.0', basis='sto-3g', verbose=0)
+        mf_r = scf.RHF(mol)
+        mf_r.chkfile = None
+        e_rhf = float(mf_r.kernel())
+        dm_sym = cp.asarray(mf_r.make_rdm1()) * 0.5
+        dm_sym = cp.stack([dm_sym, dm_sym], axis=0)
+
+        mf_u = scf.UHF(mol)
+        mf_u.chkfile = None
+        sv = scf.ssscf_fast(mf_u)
+        e_u = float(sv.kernel(dm0=dm_sym))
+        self.assertTrue(mf_u.converged)
+        self.assertLess(e_u, e_rhf - 0.15)
+
+        mf_sym = scf.UHF(mol)
+        mf_sym.chkfile = None
+        e_sym = float(scf.ssscf_fast(mf_sym, break_symmetry=False).kernel(dm0=dm_sym))
+        self.assertTrue(mf_sym.converged)
+        self.assertAlmostEqual(e_sym, e_rhf, places=7)
+
+    def test_ssscf_fast_oh_true_minimum_and_empty_alpha_channel(self):
+        # Use conv_tol=1e-9 on 2Pi OH so azimuthal Lebedev grid noise stays below tolerance.
+        mol_oh = gto.M(atom='O 0 0 0; H 0 0 0.97', basis='sto-3g', spin=1, verbose=0)
+        mf_oh = dft.UKS(mol_oh, xc='PBE')
+        mf_oh.conv_tol = 1e-9
+        mf_oh.chkfile = None
+        scf.ssscf_fast(mf_oh).kernel()
+        self.assertTrue(mf_oh.converged)
+
+        mol_h2m = gto.M(atom='H 0 0 0; H 0 0 1.5', basis='6-31g', charge=1, spin=-1, verbose=0)
+        mf_od = scf.UHF(mol_h2m)
+        mf_od.chkfile = None
+        # The orbital-energy gap is first order in orbital rotation, so the implicit
+        # grad gate sqrt(conv_tol) must be tight enough to resolve 6 decimals in eV.
+        mf_od.conv_tol = 1e-12
+        scf.odiis(mf_od).kernel()
+        me_od = cp.asnumpy(mf_od.mo_energy)
+        occ_od = cp.asnumpy(mf_od.mo_occ)
+        exp_gap_od = (float(np.min(me_od[occ_od <= 0.5])) - float(np.max(me_od[occ_od > 0.5]))) * HARTREE2EV
+        self.assertTrue(mf_od.converged)
+        self.assertAlmostEqual(mf_od.scf_summary['gap'], exp_gap_od, places=8)
+        self.assertGreater(exp_gap_od, 10.0)
+
+        mf_d = scf.UHF(mol_h2m)
+        mf_d.chkfile = None
+        mf_d.conv_tol = 1e-12
+        cb_gaps = []
+        mf_d.callback = lambda env: cb_gaps.append(float(env['mf'].scf_summary['gap']))
+        scf.ssscf_fast(mf_d).kernel()
+        self.assertTrue(mf_d.converged)
+        self.assertTrue(cb_gaps and all(g >= 0.0 for g in cb_gaps) and cb_gaps[-1] > 10.0)
+        self.assertAlmostEqual(mf_d.scf_summary['gap'], exp_gap_od, places=6)
+
+        mf_g = scf.UHF(mol_h2m)
+        mf_g.chkfile = None
+        mf_g.conv_tol = 1e-12
+        sv_g = scf.ssscf_fast(mf_g)
+        sv_g.step_limit = 1
+        sv_g.kernel()
+        self.assertTrue(mf_g.converged and sv_g.switched_to_gdm)
+        self.assertAlmostEqual(mf_g.scf_summary['gap'], exp_gap_od, places=6)
+
+    def test_ssscf_fast_gdm_handoff_hooks(self):
+        mol_w = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        mf_w = scf.RHF(mol_w)
+        mf_w.chkfile = None
+        mf_w.level_shift = 0.2
+        cb_cycles = []
+        mf_w.callback = lambda env: cb_cycles.append((env['cycle'], bool(env['scf_conv'])))
+        sv_w = scf.ssscf_fast(mf_w)
+        sv_w.step_limit = 1
+        sv_w.kernel()
+        self.assertTrue(mf_w.converged and sv_w.switched_to_gdm)
+        self.assertTrue(cb_cycles and cb_cycles[-1][1] and cb_cycles[-1][0] < mf_w.cycles)
+        me, occ = cp.asnumpy(mf_w.mo_energy), cp.asnumpy(mf_w.mo_occ)
+        exp_gap = (float(np.min(me[occ <= 0.5])) - float(np.max(me[occ > 0.5]))) * HARTREE2EV
+        self.assertAlmostEqual(mf_w.scf_summary['gap'], exp_gap, places=5)
+
+    def test_damped_exit_orbital_energies_and_gap(self):
+        mol_d = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        mf_d_ref = scf.RHF(mol_d)
+        mf_d_ref.chkfile = None
+        mf_d_ref.kernel()
+        gap_ref = float(mf_d_ref.scf_summary['gap'])
+        me_ref = cp.asnumpy(mf_d_ref.mo_energy)
+        for use_ssscf in (False, True):
+            mf_dp = scf.RHF(mol_d)
+            mf_dp.chkfile = None
+            mf_dp.damp = 0.7
+            mf_dp.diis_damp = 0.7
+            cb_me = []
+            mf_dp.callback = lambda env: cb_me.append((cp.asnumpy(env['mo_energy']).copy(), float(env['mf'].scf_summary['gap']), bool(env['scf_conv'])))
+            if use_ssscf:
+                sv_dp = scf.ssscf(mf_dp)
+                sv_dp.probe_saddle = False
+            else:
+                sv_dp = scf.ssscf_fast(mf_dp)
+            sv_dp.kernel()
+            self.assertTrue(mf_dp.converged and cb_me[-1][2])
+            np.testing.assert_allclose(cp.asnumpy(mf_dp.mo_energy), me_ref, atol=1e-6)
+            np.testing.assert_allclose(cb_me[-1][0], me_ref, atol=1e-6)
+            self.assertAlmostEqual(cb_me[-1][1], gap_ref, places=4)
+
+    def test_failed_gdm_after_kick(self):
+        mol_k0 = gto.M(atom='H 0 0 0; H 0 0 3.0', basis='sto-3g', verbose=0)
+        mf_rk0 = scf.RHF(mol_k0)
+        mf_rk0.chkfile = None
+        mf_rk0.kernel()
+        dm_k0 = cp.stack([0.5 * cp.asarray(mf_rk0.make_rdm1())] * 2, axis=0)
+        mf_uk0 = scf.UHF(mol_k0)
+        mf_uk0.chkfile = None
+        cb_k0 = []
+        mf_uk0.check_convergence = lambda env: bool(abs(env['e_tot'] - env['last_hf_e']) < env['conv_tol'] and env['norm_gorb'] < env['conv_tol_grad'])
+        mf_uk0.callback = lambda env: cb_k0.append(env.copy())
+        sv_k0 = scf.ssscf(mf_uk0)
+        sv_k0.line_search_initial_scale = 4.0
+        sv_k0.max_n_line_search_attempt = 0
+        e_k0 = float(sv_k0.kernel(dm0=dm_k0))
+        self.assertFalse(mf_uk0.converged)
+        saddle, kick = cb_k0[-2:]
+        self.assertEqual(kick['cycle'], mf_uk0.cycles - 1)
+        self.assertFalse(kick['scf_conv'])
+        self.assertAlmostEqual(kick['e_tot'], e_k0, places=10)
+        self.assertAlmostEqual(kick['last_hf_e'], saddle['e_tot'], places=10)
+        cp.testing.assert_allclose(kick['dm_last'], saddle['dm'], atol=1e-12)
+        expected_ddm = float(cp.linalg.norm(kick['dm'] - saddle['dm']))
+        self.assertGreater(expected_ddm, 1e-3)
+        self.assertAlmostEqual(kick['norm_ddm'], expected_ddm, places=12)
+
+    def test_pcm_rollback(self):
+        mol_w = gto.M(atom='O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587', basis='sto-3g', verbose=0)
+        mf_pcm = dft.RKS(mol_w, xc='pbe').density_fit().PCM()
+        mf_pcm.chkfile = None
+        scf.ssscf_fast(mf_pcm).kernel()
+        self.assertTrue(mf_pcm.converged)
+        v_saved = cp.asnumpy(mf_pcm.with_solvent.v).copy()
+        orig_veff = mf_pcm.get_veff
+        mf_pcm.get_veff = lambda *a, **kw: (mf_pcm.with_solvent.v.fill(0.0) or (_ for _ in ()).throw(RuntimeError('trial abort')))
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'trial abort'):
+                with ssscf_fast_mod._preserve_mf_state(mf_pcm):
+                    mf_pcm.get_veff()
+        finally:
+            mf_pcm.__dict__.pop('get_veff', None)
+        self.assertIs(mf_pcm.get_veff.__func__, orig_veff.__func__)
+        np.testing.assert_allclose(cp.asnumpy(mf_pcm.with_solvent.v), v_saved, atol=1e-14)
+
+
+class TestSSSCFE2E(unittest.TestCase):
+    """Representative E2E tests for SSSCF (<= 5 molecules)."""
+
+    def test_ssscf_saddle_escape_and_benign_early_exit(self):
+        mol_h2 = gto.M(atom='H 0 0 0; H 0 0 3.0', basis='sto-3g', verbose=0)
+        mf_r = scf.RHF(mol_h2)
+        mf_r.chkfile = None
+        e_rhf = float(mf_r.kernel())
+        dm_sym = cp.asarray(mf_r.make_rdm1()) * 0.5
+        dm_sym = cp.stack([dm_sym, dm_sym], axis=0)
+
+        mf_u = scf.UHF(mol_h2)
+        mf_u.chkfile = None
+        sv_u = scf.ssscf(mf_u)
+        e_u = float(sv_u.kernel(dm0=dm_sym))
+        self.assertTrue(mf_u.converged)
+        self.assertLess(e_u, e_rhf - 0.15)
+        self.assertGreaterEqual(sv_u.n_probes, 1)
+
+        mol_eq = gto.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
+        mf_eq = scf.RHF(mol_eq)
+        mf_eq.chkfile = None
+        sv_eq = scf.ssscf(mf_eq)
+        sv_eq.kernel()
+        self.assertTrue(mf_eq.converged)
+        self.assertEqual(sv_eq.probe_evals, 1)
+
+        built = [0]
+        orig_minao = ssscf_mod._build_minao_dual_projector_fast
+        ssscf_mod._build_minao_dual_projector_fast = lambda *a, **kw: (built.__setitem__(0, built[0] + 1) or orig_minao(*a, **kw))
+        try:
+            mf_lz = scf.RHF(mol_eq)
+            mf_lz.chkfile = None
+            sv_lz = scf.ssscf(mf_lz)
+            sv_lz.max_probe_evals = 0
+            sv_lz.kernel()
+            self.assertEqual(built[0], 0)
+        finally:
+            ssscf_mod._build_minao_dual_projector_fast = orig_minao
+
+    def test_ssscf_li2_symmetric_probe_and_o3_biradical(self):
+        mol_li2 = gto.M(atom='Li 0 0 0; Li 0 0 2.5', basis='cc-pvdz', verbose=0)
+        mf_li = scf.UHF(mol_li2)
+        mf_li.chkfile = None
+        sv_li = scf.ssscf(mf_li)
+        e_li = float(sv_li.kernel())
+        self.assertTrue(mf_li.converged)
+        self.assertLess(e_li, -14.868)
+        self.assertGreater(mf_li.spin_square()[0], 0.1)
+
+        mol_o3 = gto.M(atom='O 0 0 0; O 0 1.08 0.67; O 0 -1.08 0.67', basis='6-31g', verbose=0)
+        mf_o3 = dft.UKS(mol_o3, xc='b3lyp')
+        mf_o3.chkfile = None
+        conv_flags = []
+        mf_o3.callback = lambda env: conv_flags.append(bool(env['scf_conv']))
+        sv_o3 = scf.ssscf(mf_o3)
+        sv_o3.kernel()
+        self.assertTrue(mf_o3.converged)
+        self.assertEqual(sum(conv_flags), 1)
+        self.assertTrue(conv_flags[-1])
+        self.assertGreater(mf_o3.spin_square()[0], 0.05)
+
+
+if __name__ == '__main__':
+    unittest.main()

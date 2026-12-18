@@ -936,6 +936,8 @@ def get_free_energy(mf, e_tot, mo_occ):
 def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
            conv_tol=1e-10, conv_tol_grad=None, max_cycle=50, dump_chk=True,
            callback=None, verbose=logger.NOTE):
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     log = logger.new_logger(mf, verbose)
     cput0 = log.init_timer()
     energy_label = 'Free energy' if mf.mu0 is None else 'Grand potential'
@@ -1105,6 +1107,8 @@ class _CIAH_SOSCF_FON(_CIAH_SOSCF):
     }
 
     def kernel(self, mo_coeff=None, mo_occ=None, dm0=None):
+        from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+        _validate_direct_odiis_entry(self)
         if mo_coeff is None: mo_coeff = self.mo_coeff
         if mo_occ is None: mo_occ = self.mo_occ
         cput0 = logger.init_timer(self)
