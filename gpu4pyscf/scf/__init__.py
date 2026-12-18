@@ -1,4 +1,4 @@
-# Copyright 2021-2026 The PySCF Developers. All Rights Reserved.
+# Copyright 2021-2024 The PySCF Developers. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,7 +17,7 @@ from .hf_lowmem import RHF as LRHF
 from .uhf import UHF
 from .ghf import GHF
 from .rohf import ROHF
-from .odiis import ODIIS, odiis
+from .odiis import ODIIS, ODIIS_SCF, odiis
 from .ssscf_fast import SSSCF_FAST, ssscf_fast
 from .ssscf import SSSCF, ssscf
 from . import dispersion

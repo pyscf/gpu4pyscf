@@ -15,31 +15,18 @@
 # Author: Jiashu Liang <jsliang25@gmail.com>
 #
 
-"""SSSCF_FAST: First-order hybrid ODIIS -> GDM SCF solver for molecular SCF.
+"""First-order hybrid ODIIS to GDM solver (SSSCF_FAST) for molecular SCF.
 
-Overview (strictly first-order; zero 2nd-order response / stability calls):
-  1. Front-end: ``ODIIS`` (standard Pulay KKT, soft VRAM-capped
-     ``space <= 15``, coupled Cances-Le Bris ODA + BB2 damped Anderson mixing).
-  2. Optional Cycle-1 frontier symmetry-breaking rotation (``0.015 rad``,
-     Lowdin ``S^{1/2} C`` atomic-IPR frontier selection, 0 extra ``get_veff``;
-     disable via ``break_symmetry=False`` or ``symmetry_seed=0.0``).
-  3. Three first-order switching triggers into shared ``gpu4pyscf.scf.gdm``
-     continuation (with quadratic-curvature line-search reset and single-active-
-     spin channel support):
-       a. Cycle ceiling (``step_limit = 30``).
-       b. Orbital-gradient stagnation (``stag_window = 10`` cycles without a 2x drop).
-       c. Finite-history secant curvature estimate ``subh_lam4`` in the
-          Grassmannian tangent space (``m = 4`` history, Grassmann chord-locality
-          guard ``S2 <= 2 * T2``, 0 extra ``get_veff`` mid-run; plus an optional
-          stationary Koopmans-Davidson check (up to 3 steps and 6 extra
-          ``get_veff`` calls including central differences) when corresponding-
-          orbital singlet stripping exposes an exchange-softened chord outside
-          the secant span): when
-          ``norm_gorb <= 0.015``, ``asym_ratio < 0.25``, and ``lam4 < lam_tol``
-          (``-1.5e-4 Ha`` at stationarity, ``-max(2e-3, norm_gorb)`` mid-run),
-          backtracks unitary kicks over ``(kick_angle, 0.20*kick_angle,
-          0.003)`` rad (paired ``(+mag, -mag)`` at
-          stationary saddles, ``+mag`` only when non-stationary) before GDM.
+Combines an ODIIS front-end with an optional Cycle-1 frontier orbital rotation
+(0.015 rad, disabled via ``break_symmetry=False`` or ``symmetry_seed=0.0``)
+and first-order switching into Geometric Direct Minimization (GDM) on step
+limits, gradient stagnation, or negative Grassmannian secant curvature.
+
+References:
+    P. Pulay, J. Comput. Chem. 3, 556 (1982).
+    E. Cances and C. Le Bris, Int. J. Quantum Chem. 79, 82 (2000).
+    T. Van Voorhis and M. Head-Gordon, Mol. Phys. 100, 1713 (2002).
+    S. S. Oren and D. G. Luenberger, Manage. Sci. 20, 845 (1974).
 """
 
 from contextlib import contextmanager
@@ -53,9 +40,9 @@ from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.lib.cupy_helper import (
     asarray, eigh as gpu_eigh, get_avail_mem, tag_array,
 )
-from gpu4pyscf.scf import diis as diis_mod, hf, uhf
-from gpu4pyscf.scf.odiis import _validate_mf
-
+import gpu4pyscf.lib as lib
+from gpu4pyscf.scf import hf, rohf, uhf
+from gpu4pyscf.scf.odiis import ODIIS, _validate_mf
 __all__ = ['SSSCF_FAST', 'ssscf_fast']
 
 # Geometry-only PCM/SMD cavity matrices (O(N_grid^2) dense S, D, K_LU, etc.)
@@ -301,10 +288,19 @@ def _is_native_replacing_solvent(mf):
     from gpu4pyscf.solvent import pcm, smd
     from gpu4pyscf.solvent._attach_solvent import SCFWithSolvent
     return (type(ws) in (pcm.PCM, smd.SMD)
-            and 'kernel' not in vars(ws) and '_get_vind' not in vars(ws)
             and getattr(mf.get_veff, '__func__', None) is SCFWithSolvent.get_veff
             and 'get_fock' not in vars(mf) and 'energy_tot' not in vars(mf))
 
+
+def _is_standard_get_fock(mf):
+    """Return True if ``mf.get_fock`` does not consume ``fock_last`` without damping."""
+    fn = getattr(mf.get_fock, '__func__', None)
+    if fn in (hf.SCF.get_fock, uhf.UHF.get_fock, rohf.ROHF.get_fock):
+        return True
+    if getattr(mf, 'with_solvent', None) is not None and 'get_fock' not in vars(mf):
+        from gpu4pyscf.solvent._attach_solvent import SCFWithSolvent
+        return fn is SCFWithSolvent.get_fock
+    return False
 
 def _snapshot_mf_state(mf, to_host=False, copy_arrays=True):
     """Snapshot mutable ``scf_summary`` and density-dependent implicit-solvent
@@ -408,47 +404,36 @@ def _has_nonzero_level_shift(level_shift):
 
 
 def _init_hybrid_diis(mf, diis_space, x_orth, e_tot, s1e):
-    """Initialize or reuse ODIIS for hybrid SCF kernels.
-
-    WHY: Respects caller-supplied external ODIIS instances (preserving their
-    space and compatible warm-restart history across geometry steps); non-ODIIS
-    mf.diis instances (e.g., CDIIS or custom subclasses) are replaced by an
-    internal ODIIS front-end with owned_diis=True so its buffers can be safely
-    released upon GDM handoff (mf.diis=False disables DIIS).
-    """
+    """Initialize an internal ODIIS object or reuse a caller-supplied one."""
     mf_diis = getattr(mf, 'diis', True)
     if not mf_diis:
         return None, False
-    if isinstance(mf_diis, diis_mod.ODIIS):
+    if isinstance(mf_diis, lib.diis.DIIS):
         hf._refresh_diis_corth(mf_diis, x_orth, s1e)
-        mf_diis.begin_trajectory(float(e_tot))
+        if hasattr(mf_diis, 'begin_trajectory'):
+            mf_diis.begin_trajectory(float(e_tot))
         return mf_diis, False
-    diis_obj = diis_mod.ODIIS(mf, getattr(mf, 'diis_file', None))
+    diis_obj = ODIIS(mf, getattr(mf, 'diis_file', None))
     diis_obj.space = int(diis_space)
     diis_obj._auto_space = (
         (not hf._has_custom_diis_space(mf))
-        and int(diis_space) == int(diis_mod.ODIIS.default_space)
+        and int(diis_space) == int(ODIIS.default_space)
     )
     diis_obj.rollback = getattr(mf, 'diis_space_rollback', False)
     diis_obj.damp = getattr(mf, 'diis_damp', 0)
-    if mf.callback or mf.check_convergence:
-        diis_obj.Corth = x_orth.copy()
-    else:
-        diis_obj.Corth = diis_obj._corth_obj = x_orth
+    isolate = callable(mf.callback) or callable(mf.check_convergence)
+    diis_obj.Corth = cp.array(x_orth, copy=True) if isolate else x_orth
     diis_obj._e0 = float(e_tot)
     return diis_obj, True
 
 
-def _reset_hybrid_diis(diis_obj, owned_diis, x_orth, e_tot):
-    """Restart after an orbital jump without discarding caller-owned Pulay history."""
+def _reset_hybrid_diis(diis_obj, owned_diis, x_orth, e_tot, isolate_corth=False):
+    """Restart ODIIS after an orbital jump while preserving caller-owned history."""
     if owned_diis:
-        diis_obj._clear_history()
-        if diis_obj.Corth is not x_orth:
-            diis_obj.Corth = x_orth.copy()
-    if diis_obj is not None:
+        diis_obj.reset()
+        diis_obj.Corth = cp.array(x_orth, copy=True) if isolate_corth else x_orth
+    if diis_obj is not None and hasattr(diis_obj, 'begin_trajectory'):
         diis_obj.begin_trajectory(float(e_tot))
-
-
 def _release_owned_diis_buffers(diis_obj, owned_diis):
     """Release internal ODIIS AO/MO history buffers before GDM handoff on large
     systems without mutating caller-owned external mf.diis instances."""
@@ -483,10 +468,8 @@ def _try_secant_kick_gpu(
 ):
     """Backtracking unitary kick along a secant negative-curvature direction.
 
-    WHY: Wraps all uncommitted trial get_veff evaluations in snapshot/restore
-    so solvent/scf_summary state never leaks on exception or rejection. Uses
-    ``_build_kick_angles`` so stationary saddles cancel odd cubic asymmetry
-    pairwise while non-stationary kicks backtrack along +mag only.
+    Snapshot and restore mutable ``scf_summary`` and solvent fields around trial
+    ``get_veff`` evaluations so rejected kicks have no side effects.
     """
     copy_arr = not _is_native_replacing_solvent(mf)
     pre_kick_snap = _snapshot_mf_state(mf, copy_arrays=copy_arr)
@@ -598,15 +581,10 @@ def _select_frontier_indices_ipr_gpu(
 ):
     """Select ``(occ_sel, vir_sel)`` frontier indices of size ``(ko, kv)``.
 
-    WHY: In large ligand-wrapped 3d/4f/5f complexes (e.g., metalloporphyrins
-    or macrocycles), delocalized ligand pi orbitals can occupy the immediate
-    HOMO/LUMO window and push active metal-centered orbitals below ``k_front``.
-    Using the strictly non-negative Lowdin atomic Inverse Participation Ratio
-    ``IPR_p = sum_A p_{A,p}^2`` with ``p_{A,p} = sum_{mu in A} |(S^{1/2} C)_{mu,p}|^2``
-    normalized over an extended ``3 * k_front`` window (reusing a single
-    Cycle-1 overlap eigendecomposition across spins when provided, zero extra
-    ``get_veff``, element-agnostic), we keep the innermost ``k_front - 2``
-    orbitals intact and promote the top 2 highest-IPR localized outer orbitals.
+    Keep the innermost ``k_front - 2`` frontier orbitals and promote up to two
+    localized orbitals with the largest Lowdin atomic inverse participation
+    ratios from an extended ``3 * k_front`` window so metal-centered orbitals
+    below delocalized ligand manifolds remain represented.
     """
     ko = min(int(k_front), len(oi))
     kv = min(int(k_front), len(vi))
@@ -626,12 +604,8 @@ def _select_frontier_indices_ipr_gpu(
     vi_ext = vi[:ext_v]
     ext_idx = np.concatenate([oi_ext, vi_ext])
     c_ext = c_gpu[:, cp.asarray(ext_idx)]
-    # WHY: Signed Mulliken populations suffer severe opposite-sign atomic
-    # cancellation on diffuse Rydberg/anion virtuals (even clipped L1 Mulliken
-    # can collapse [+3, -1, -1] to IPR=1.0). Symmetric Lowdin orthogonalization
-    # y_p = S^{1/2} c_p gives strictly non-negative atomic weights
-    # p_{A,p} = sum_{mu in A} |y_{mu,p}|^2 >= 0 summing to 1, guaranteeing
-    # IPR = sum_A p_{A,p}^2 in [1/N_atom, 1] with zero sign cancellation.
+    # Lowdin orthogonalized orbitals y_p = S^{1/2} c_p give non-negative atomic
+    # populations summing to 1 without diffuse-orbital Mulliken sign cancellation.
     if s_half_factors is None:
         s_evals, s_evecs = gpu_eigh(s1e)
         s_sqrt = cp.sqrt(cp.maximum(s_evals, 0.0))
@@ -680,22 +654,13 @@ def _select_frontier_indices_ipr_gpu(
 def _apply_frontier_symmetry_seed_gpu(
     mo_coeff, mo_occ, angle_rad, k_front, mol=None, s1e=None, s_half_factors=None, mf=None, x_orth=None
 ):
-    """Apply a tiny, deterministic, unified RHF/RKS & UHF/UKS unitary rotation
-    in the frontier occ-virt subspace (top-ko occupied <-> bottom-kv virtual).
+    """Apply a small deterministic unitary rotation in the frontier subspace.
 
-    WHY: Initial atomic guesses (e.g., MINAO / MINAO_HS) strictly preserve
-    molecular point-group symmetry (C_s, C_2v, D_2h, D_3d, D_inf_h) and M_s=0
-    spin-exchange symmetry (D_alpha = D_beta). Pulay DIIS is a root-finder for
-    grad(E) = 0 rather than a minimizer, so any trajectory locked inside an
-    invariant symmetry subspace S cannot expose orthogonal unstable eigenmodes
-    v_- in S^perp to the secant curvature screen subh_lam4.
-    Injecting a tiny deterministic seed (0.015 rad) once at Cycle 1 (before
-    make_rdm1, costing 0 extra get_veff) decays rapidly on stable minima (~0
-    extra iterations) while allowing unstable orthogonal modes to enter
-    (dm_hist, f_hist) for automatic subh_lam4 detection and GDM escape.
-
-    The small (ko+kv)x(ko+kv) (<=16x16) matrix exponential is evaluated on host
-    and applied via GPU column gather/GEMM, preserving C^H S C = I.
+    Initial atomic guesses preserve point-group and spin-exchange symmetries,
+    which can trap Pulay DIIS inside a symmetry-invariant saddle subspace.
+    Applying a small Cycle-1 frontier rotation before ``make_rdm1`` exposes
+    symmetry-broken directions to the secant curvature check without extra
+    ``get_veff`` calls while decaying quickly on stable minima.
     """
     if angle_rad <= 0.0 or k_front <= 0:
         return mo_coeff
@@ -733,19 +698,14 @@ def _apply_frontier_symmetry_seed_gpu(
         )
         sub_idx = np.concatenate([occ_sel, vir_sel])
         if ko == 1 and kv == 1:
-            # WHY: With a single active occ-vir pair per spin, equal-magnitude
-            # opposite rotations (+1, -1) cancel the charge component (D_a+D_b)
-            # and flip into pure charge under an independent beta MO sign flip.
-            # Unequal amplitudes (+1.0, -0.5) keep both charge-singlet and
-            # spin-triplet components strictly nonzero under any per-spin sign gauge.
+            # Unequal alpha/beta amplitudes keep both charge-singlet and
+            # spin-triplet components nonzero regardless of MO sign choices.
             R = np.array([[1.0 if sp == 0 else -0.5]], dtype=np.float64)
         else:
             a_idx = np.arange(kv)[:, None]
             i_idx = np.arange(ko)[None, :]
-            # WHY: Irrational-frequency deterministic weights with a +pi/2 quadrature
-            # spin shift (sin(theta + pi/2) = cos(theta)) break all molecular
-            # point-group symmetries across every frontier pair (C2v/D2h/D4h/D8h/D_inf_h)
-            # while activating both charge-singlet and spin-triplet modes.
+            # Incommensurate frequencies with a pi/2 spin phase shift activate
+            # both singlet and triplet components across degenerate frontier pairs.
             R = np.sin(
                 1.7320508075688772 * (a_idx + 1)
                 + 2.23606797749979 * (ko - i_idx)
@@ -820,9 +780,7 @@ def _gram_sinc_rotate_contiguous_gpu(c_gpu, nocc, a_vo_gpu):
         w_half = vec_gpu * hsinc[None, :]
         return m_cos, m_sinc, w_half
 
-    # WHY: Factorize the smaller of A^H A (nocc x nocc) or A A^H (nvir x nvir)
-    # so near-full channels (e.g., nocc >> nvir) avoid O(nocc^3) eigendecomposition
-    # while sharing the exact same _gram_sinc_factors helper.
+    # Diagonalize whichever of A^H A or A A^H has smaller dimension.
     if nocc <= nvir:
         m_oo, m_vo, w_half = _gram_sinc_factors(a_vo.conj().T @ a_vo)
         a_mvo = a_vo @ m_vo
@@ -850,8 +808,7 @@ def apply_unitary_mo_rotation_gpu(mo_coeff, x_neg_blocks, angle_rad):
         nmo = int(C_gpu.shape[1])
         if nocc == 0 or nvir == 0 or angle_rad == 0.0:
             return C_gpu.copy()
-        # WHY: Skip two full-matrix cp.take copies and index H2D uploads on the
-        # standard full-space Aufbau [0..nocc-1, nocc..nmo-1] occupation layout.
+        # Fast path when occupied orbitals already occupy the leading columns.
         if (
             nocc + nvir == nmo
             and np.array_equal(occ_idx, np.arange(nocc))
@@ -889,8 +846,8 @@ def _prepare_stationary_probe_seed(
     """Build the singlet-stripped, Koopmans-preconditioned stationary probe seed
     for two-spin UHF/UKS states in an isolated stack frame so all intermediate MO
     slices (``co_a, cv_a, cv_b``) are freed upon return before trial ``get_veff``."""
-    # WHY: Opposite-spin charge-singlet locking only occurs on two-channel
-    # unrestricted wavefunctions with quasi-paired occupied shells.
+    # Opposite-spin charge-singlet locking applies to two-channel unrestricted
+    # wavefunctions with nearly paired occupied shells.
     if len(channels) != 2:
         return None
     (_spa, oi_a, _via, co_a, cv_a, *_ra), (_spb, oi_b, _vib, _cob, cv_b, _fcb, sco_b, *_rb) = channels
@@ -909,10 +866,8 @@ def _prepare_stationary_probe_seed(
             eo_c = me_c[occ_idx]
             ev_c = me_c[vir_idx]
         else:
-            # WHY: Extract physical orbital energies directly from the converged
-            # unshifted/undamped Fock matrix f_curr in bounded virtual-column
-            # blocks (<= 1024 cols, saving ~460 MB peak VRAM at nao=6000) so DIIS
-            # damping (fock_in) never compresses apparent gaps at convergence.
+            # Evaluate diagonal Fock expectations on the undamped f_curr in
+            # 1024-column virtual blocks to avoid full (nao, nvir) temporaries.
             eo_c = cp.real(cp.diag(f_oo_c))
             nvir_c = int(cv_c.shape[1])
             ev_c = cp.empty(nvir_c, dtype=cp.float64)
@@ -931,10 +886,8 @@ def _prepare_stationary_probe_seed(
     hd_flat = cp.concatenate(hd_parts)
     hd_parts = None
 
-    # WHY: Solve the slot-order-invariant generalized eigenvalue problem
-    # H_sym c = rho D_proj c across the k-chord secant span Q (k <= 4) so
-    # earlier spin-locked frontier chords are not masked by a final symmetric
-    # polishing step, while skipping modes already contained inside Q.
+    # Solve H_sym c = rho D_proj c over the k-chord secant span Q so softened
+    # chords are identified independently of history slot ordering.
     k_u = len(u_list)
     d_gpu = cp.empty((k_u, k_u), dtype=cp.float64)
     for p_i in range(k_u):
@@ -1073,13 +1026,9 @@ def subspace_hessian_ritz_gpu(
                 dD = dj - dm_curr
                 dF = fj - f_curr
             dD_SCo = dD @ SCo
-            # WHY: Associate all products through the narrow occupied width (nao x nocc)
-            # to eliminate three O(nao * nvir) / O(nvir^2) buffers (SCv, FCv, F_vv)
-            # and O(nao^3) DGEMMs on diffuse/large-basis molecules.
+            # Group products through (nao, nocc) to avoid (nvir, nvir) Fock blocks.
             X = (Cv.conj().T @ (s1e @ dD_SCo)) / occ_scale
-            # Grassmann occupied-block defect S2 = -(1/nu) Re Tr(C_o^H S dD S C_o)
-            # = sum_i sin^2(theta_i), whereas ||X||_F^2 = sum_i sin^2(theta_i) cos^2(theta_i).
-            # Zero extra matrix multiplications since dD_SCo is already formed.
+            # S2 = sum_i sin^2(theta_i) vs T2 = ||X||_F^2 = sum_i sin^2(theta_i) cos^2(theta_i).
             s2_tot += -float(cp.real(cp.sum(SCo.conj() * dD_SCo))) / occ_scale
             W = Cv.conj().T @ (fc @ (Cv @ X) + dF @ Co) - X @ F_oo
             u_parts.append(X.ravel())
@@ -1090,16 +1039,8 @@ def subspace_hessian_ritz_gpu(
         u_parts = w_parts = None
         unorm = float(cp.linalg.norm(u_vec))
         t2_tot = unorm * unorm
-        # WHY: Large orbital swaps (e.g., theta > 45-90 deg between initial guess
-        # and converged minimum) flip the sign of X = sin(theta)cos(theta) while
-        # keeping S2 = sin^2(theta) > 0.5, producing spurious negative secant
-        # Rayleigh quotients on strictly positive-definite minima (especially at
-        # k=1 where H_proj is 1x1 and asym_ratio === 0). For a single rotated
-        # mode (r = 1), S2 <= 2*T2 is exact for cos(2*theta) >= 0 (|theta| <= 45 deg),
-        # the monotonicity boundary of X(theta) = 0.5*sin(2*theta); for multi-mode
-        # chords (r > 1), S2 = sum sin^2(theta_i) <= 2 * sum sin^2(theta_i)cos^2(theta_i)
-        # = 2*T2 acts as a trace-weighted aggregate locality guard rejecting
-        # folded large-swap chords.
+        # Reject chords beyond |theta| > 45 deg (S2 > 2*T2), where X = sin(theta)cos(theta)
+        # folds back and can produce spurious negative secant Rayleigh quotients.
         chord_tol = 1.0e-12
         if unorm > chord_tol and s2_tot <= 2.0 * t2_tot + chord_tol:
             u_unit = u_vec / unorm
@@ -1119,9 +1060,7 @@ def subspace_hessian_ritz_gpu(
     if k == 0:
         return None, 1.0, None
 
-    # WHY: Assemble the small (k, k) Gram/Hessian blocks on GPU and perform a
-    # single host readback instead of 2*k^2 serial CUDA synchronizations,
-    # without stacking full tangent vectors (preserving peak VRAM).
+    # Assemble the (k, k) Gram and secant Hessian blocks on GPU before a single readback.
     gh_gpu = cp.empty((2, k, k), dtype=cp.float64)
     for p in range(k):
         up = U_list[p]
@@ -1154,22 +1093,13 @@ def subspace_hessian_ritz_gpu(
 
     ritz_vals, ritz_vecs = np.linalg.eigh(H_sym)
     lam_min = float(ritz_vals[0])
-    # WHY: Skip assembling and normalizing the (nvir, nocc) escape direction
-    # (and 2*n_spin vdot GPU synchronizations) when the minimum Ritz value does
-    # not cross the negative-curvature threshold (99%+ of standard SCF cycles).
     if asym_tol is not None and asym_ratio >= asym_tol:
         return lam_min, asym_ratio, None
     if neg_tol is not None and lam_min >= neg_tol:
-        # WHY: On quasi-spin-paired open-shell saddles (or multi-gap frontier
-        # chords), Pulay DIIS chords can lock a negative spin-polarization mode
-        # together with its stiff +2J charge-singlet / high-gap partner so the
-        # raw secant Ritz value stays weakly positive while strongly softened
-        # relative to the Koopmans orbital-energy gap (< 0.5 * asym_tol * d_u).
-        # Strip the singlet partner via exact O(nao * nocc) corresponding-orbital
-        # projection, apply Koopmans inverse-gap preconditioning, and run a short
-        # (<= 3 step, early-stopping) Koopmans-Davidson refinement only when the
-        # preconditioned trial vector has substantial novelty (>= asym_tol)
-        # outside the already-screened secant span Q.
+        # On quasi-spin-paired open-shell stationary points, DIIS chords can
+        # mix a negative spin-polarization mode with its stiff singlet partner.
+        # Project out the corresponding-orbital singlet component and refine
+        # novel out-of-subspace directions with up to 3 Davidson steps.
         if stationary_probe is not None and asym_tol is not None:
             mo_energy_p, mdh_p, eval_hvec_fn = stationary_probe
             stationary_probe = None
@@ -1181,9 +1111,7 @@ def subspace_hessian_ritz_gpu(
             if seed_pack is not None:
                 q_cur, hd_flat, ch_meta, g_vo_0_list, d_u, mdh_safe = seed_pack
                 seed_pack = None
-                # WHY: Release local secant tangent/response buffers and MO
-                # channel views in this frame before invoking trial get_veff
-                # (caller state retains bounded outer history).
+                # Release secant buffers and MO views before trial get_veff calls.
                 U_list = W_list = U_blocks = channels = None
                 dm_curr = f_curr = dm_hist = f_hist = None
 
@@ -1219,12 +1147,8 @@ def subspace_hessian_ritz_gpu(
                     nb = len(q_basis)
                     ev_r, ec_r = _subspace_eig(q_basis, w_basis)
                     lam_r = float(ev_r[0])
-                    # WHY: Forward finite difference (g(+eps*q) - g(0))/eps has an
-                    # O(eps) cubic truncation bias that flips sign under q -> -q.
-                    # Only inside the narrow threshold band |lam_r - neg_tol| <= eps,
-                    # upgrade uncentered basis vectors via 0.5*(w(+q) - w(-q)) so
-                    # shallow saddles near neg_tol are strictly sign-invariant at
-                    # zero cost on normal minima or deep saddles.
+                    # Upgrade vectors inside |lam_r - neg_tol| <= eps_fd to central
+                    # differences so shallow saddles near neg_tol are sign-symmetric.
                     cd_band = float(getattr(eval_hvec_fn, 'eps_fd', 3.0 * abs(float(neg_tol))))
                     if neg_tol is not None and abs(lam_r - neg_tol) <= cd_band:
                         did_center = False
@@ -1290,68 +1214,11 @@ def subspace_hessian_ritz_gpu(
     return lam_min, asym_ratio, x_neg_gpu
 
 
-def _prepare_ordered_gdm_state_zero_jit(mo_coeff, mo_energy, mo_occ):
-    """Ensure occupied columns precede virtual columns before ``GDM`` handoff,
-    tolerating empty (``nocc == 0``) or full (``nocc == nmo``) spin channels."""
-    occ_np = np.asarray(cp.asnumpy(mo_occ), dtype=np.float64)
-    nmo_full = int(occ_np.shape[-1])
-    if occ_np.ndim == 1:
-        oi = np.where(occ_np > 0.5)[0]
-        vi = np.where(occ_np <= 0.5)[0]
-        nocc, nvir = len(oi), len(vi)
-        assert nocc + nvir == nmo_full
-        if nocc > 0:
-            assert np.max(np.abs(occ_np[oi] - np.round(occ_np[oi]))) < 1e-12
-        if nocc == 0 or nvir == 0 or (oi[-1] == nocc - 1 and vi[0] == nocc):
-            return cp.asarray(mo_coeff).copy(), cp.asarray(mo_energy).copy(), cp.asarray(mo_occ).copy()
-        perm = np.concatenate([oi, vi])
-        c_np = cp.asnumpy(mo_coeff)[:, perm]
-        e_np = cp.asnumpy(mo_energy)[perm]
-        o_np = occ_np[perm]
-        return (
-            asarray(np.ascontiguousarray(c_np)),
-            asarray(np.ascontiguousarray(e_np)),
-            asarray(np.ascontiguousarray(o_np)),
-        )
-
-    assert occ_np.ndim == 2 and occ_np.shape[0] == 2
-    already_ordered = True
-    perms = []
-    for s in range(2):
-        oi = np.where(occ_np[s] > 0.5)[0]
-        vi = np.where(occ_np[s] <= 0.5)[0]
-        nocc, nvir = len(oi), len(vi)
-        assert nocc + nvir == nmo_full
-        if nocc > 0:
-            assert np.max(np.abs(occ_np[s, oi] - np.round(occ_np[s, oi]))) < 1e-12
-        if nocc > 0 and nvir > 0 and not (oi[-1] == nocc - 1 and vi[0] == nocc):
-            already_ordered = False
-        perms.append(np.concatenate([oi, vi]))
-    if already_ordered:
-        return cp.asarray(mo_coeff).copy(), cp.asarray(mo_energy).copy(), cp.asarray(mo_occ).copy()
-    c_np = cp.asnumpy(mo_coeff).copy()
-    e_np = cp.asnumpy(mo_energy).copy()
-    o_np = occ_np.copy()
-    for s in range(2):
-        p = perms[s]
-        c_np[s] = c_np[s][:, p]
-        e_np[s] = e_np[s][p]
-        o_np[s] = o_np[s][p]
-    return (
-        asarray(np.ascontiguousarray(c_np)),
-        asarray(np.ascontiguousarray(e_np)),
-        asarray(np.ascontiguousarray(o_np)),
-    )
-
-
 def _continue_with_gdm(
     mf,
-    mo_coeff,
-    mo_energy,
-    mo_occ,
+    entry,
     h1e,
     s1e,
-    fock,
     e_tot,
     remaining_cycles,
     conv_tol,
@@ -1368,22 +1235,30 @@ def _continue_with_gdm(
     cycle_offset=0,
     dump_chk=False,
     *,
-    vhf=None,
     x_orth=None,
     mf_diis=None,
-    fock_last=None,
     t0=None,
     defer_conv_emit=False,
     return_details=False,
     solver_tag='SSSCF_FAST',
     final_chk_box=None,
     prev_e_entry=None,
-    prev_dm_entry=None,
 ):
-    """Continue SCF from an existing idempotent orbital state using
-    ``gpu4pyscf.scf.gdm`` primitives while preserving tagged ``vhf`` and
-    upstream ``hf._kernel`` callback/convergence hook keys."""
+    """Continue SCF from an idempotent orbital state using ``gpu4pyscf.scf.gdm``.
+
+    ``entry`` is a mutable dict whose array references are consumed immediately
+    so callers do not retain stale MO/Fock/vhf buffers across GDM iterations.
+    """
     from gpu4pyscf.scf import gdm as gdm_mod
+    mo_coeff = entry.pop('mo_coeff')
+    mo_energy = entry.pop('mo_energy')
+    mo_occ = entry.pop('mo_occ')
+    fock = entry.pop('fock')
+    vhf = entry.pop('vhf', None)
+    fock_last = entry.pop('fock_last', None)
+    prev_dm_entry = entry.pop('prev_dm_entry', None)
+    entry.clear()
+
     if int(min_n_lbfgs_record) < 1:
         raise ValueError(f'min_n_lbfgs_record must be >= 1, got {min_n_lbfgs_record}')
     if remaining_cycles <= 0:
@@ -1394,61 +1269,26 @@ def _continue_with_gdm(
     if t0 is None:
         t0 = log.init_timer()
 
-    # WHY: Native gdm.py pseudo-canonicalizes energies in float64 and asserts
-    # mo_coeff.dtype == kappa.dtype; keep working dtype at float64/complex128.
-    # If a custom mf.eig supplied low-precision (e.g., float32/complex64) MOs,
-    # restore S-orthonormality and matching Fock/energy once at GDM handoff so
-    # electron count Tr(SD) cannot drift (zero overhead on standard FP64 paths).
-    mo_c_in = cp.asarray(mo_coeff)
+    # Keep working orbitals and Fock in float64 or complex128 to match gdm.py.
+    mo_coeff = cp.asarray(mo_coeff)
     fock = cp.asarray(fock)
-    low_prec_mo = mo_c_in.real.dtype.itemsize < 8
-    work_dt = cp.result_type(cp.float64, mo_c_in.dtype, fock.dtype)
-    mo_c_in = mo_c_in.astype(work_dt, copy=False)
+    work_dt = cp.result_type(cp.float64, mo_coeff.dtype, fock.dtype)
+    mo_coeff = mo_coeff.astype(work_dt, copy=False)
     fock = fock.astype(work_dt, copy=False)
-    if low_prec_mo:
-        def _reorth_chan(c_ch):
-            s_mo = c_ch.conj().T @ (s1e @ c_ch)
-            s_mo = 0.5 * (s_mo + s_mo.conj().T)
-            evals_s, evecs_s = gpu_eigh(s_mo)
-            if float(cp.min(evals_s)) <= 1e-12:
-                raise ValueError('Low-precision MO coefficients are numerically singular in S metric.')
-            inv_sqrt_s = (evecs_s / cp.sqrt(evals_s)) @ evecs_s.conj().T
-            return c_ch @ inv_sqrt_s
-
-        if mo_c_in.ndim == 3:
-            mo_c_in = cp.stack([_reorth_chan(mo_c_in[0]), _reorth_chan(mo_c_in[1])], axis=0)
-        else:
-            mo_c_in = _reorth_chan(mo_c_in)
-        mo_occ_gpu = cp.asarray(mo_occ)
-        reorth_snap = _snapshot_mf_state(
-            mf, copy_arrays=not _is_native_replacing_solvent(mf)
-        )
-        try:
-            dm_reorth = mf.make_rdm1(mo_c_in, mo_occ_gpu)
-            vhf = mf.get_veff(mf.mol, dm_reorth)
-            dm_reorth_raw = asarray(dm_reorth)
-            e_tot = float(mf.energy_tot(dm_reorth_raw, h1e, vhf))
-            fock_new = cp.asarray(_get_unshifted_fock(mf, h1e, s1e, vhf, dm_reorth_raw))
-        except Exception:
-            _restore_mf_state(mf, reorth_snap)
-            raise
-        work_dt = cp.result_type(cp.float64, mo_c_in.dtype, fock_new.dtype)
-        mo_c_in = mo_c_in.astype(work_dt, copy=False)
-        fock = fock_new.astype(work_dt, copy=False)
-        dm_reorth = dm_reorth_raw = fock_new = reorth_snap = mo_occ_gpu = None
-    mo_coeff, mo_energy, mo_occ = _prepare_ordered_gdm_state_zero_jit(
-        mo_c_in, cp.asarray(mo_energy), cp.asarray(mo_occ)
-    )
-    mo_c_in = None
-
+    mo_energy = cp.asarray(mo_energy, dtype=cp.float64)
+    mo_occ = cp.asarray(mo_occ, dtype=cp.float64)
     occ_h = np.asarray(cp.asnumpy(mo_occ), dtype=np.float64)
     nmo_full = int(mo_coeff.shape[-1])
     if occ_h.ndim == 1:
         nocc = int(np.sum(occ_h > 0.5))
+        if np.any(occ_h[:nocc] <= 0.5):
+            raise ValueError('GDM requires occupied orbitals in the leading columns')
         active_spins = [0] if 0 < nocc < nmo_full else []
         all_active = len(active_spins) == 1
     else:
         nocc = (int(np.sum(occ_h[0] > 0.5)), int(np.sum(occ_h[1] > 0.5)))
+        if np.any(occ_h[0, :nocc[0]] <= 0.5) or np.any(occ_h[1, :nocc[1]] <= 0.5):
+            raise ValueError('GDM requires occupied orbitals in the leading columns')
         active_spins = [s for s in (0, 1) if 0 < nocc[s] < nmo_full]
         all_active = len(active_spins) == 2
 
@@ -1543,12 +1383,9 @@ def _continue_with_gdm(
         def final_pseudo_canon(fk, mc):
             return gdm_mod.pseudo_canonicalize(fk, mc, nocc, nmo_full, [])
     else:
-        # WHY: Single-active-spin UHF/UKS (e.g., 1-electron H2+ with noccb == 0
-        # or N/STO-3G quartet with nocca == nmo) cannot pass the inactive channel
-        # through upstream gdm.py (which asserts 0 < nocc < nmo on both spins).
-        # Pack L-BFGS state strictly on the active channel and rotate it via
-        # _gram_sinc_rotate_contiguous_gpu while passing the inactive channel
-        # unchanged and canonicalizing it at exit (zero changes to gdm.py).
+        # For single-active-spin UHF/UKS (such as 1-electron ions or full-shell
+        # minimal-basis channels), optimize only the active spin channel while
+        # keeping the inactive channel fixed and canonicalizing it at exit.
         s_act = active_spins[0]
         s_inact = 1 - s_act
         nocc_a = nocc[s_act]
@@ -1777,11 +1614,10 @@ def _continue_with_gdm(
         else:
             sh = cp.sqrt(approx_hess_diag)
             weighted_s_y = [(s_v * sh, y_v / sh) for s_v, y_v in lbfgs_s_y]
-            # WHY: Parameter-free geometric-mean Oren-Luenberger L-BFGS initial
-            # inverse-Hessian scaling gamma = min(1, sqrt(sy/yy)) interpolates
-            # smoothly between native Koopmans scaling (1) and the 2e secant
-            # ratio (sy/yy), damping stiff Coulomb modes without over-damping
-            # moderate modes or introducing an empirical lower floor.
+            # Classical Oren-Luenberger scaling sets H0 = (s^T y)/(y^T y) I
+            # (Manage. Sci. 20, 845 (1974)). Here gamma = min(1, sqrt((s^T y)/(y^T y)))
+            # uses a geometric-mean interpolation between unit Koopmans scaling (1)
+            # and the secant ratio to damp stiff Coulomb modes without over-damping.
             s_last, y_last = weighted_s_y[-1]
             sy_last = float(cp.vdot(s_last, y_last).real)
             yy_last = float(cp.vdot(y_last, y_last).real)
@@ -1852,12 +1688,9 @@ def _continue_with_gdm(
             raise
 
         if not line_search_succeed:
-            # WHY: Unified single SD retry on Armijo failure (replacing the
-            # prior duplicate inner backtracking loop). Clears L-BFGS history;
-            # on genuine high-curvature energy rise above the noise floor,
-            # raises the diagonal preconditioner by the quadratic Lipschitz
-            # estimate L_est; on stale L-BFGS at the noise floor, retries fresh
-            # preconditioned SD within the same cycle without re-firing hooks.
+            # On Armijo failure, clear L-BFGS history. Raise the diagonal
+            # preconditioner by the quadratic curvature estimate when energy
+            # rose above the numerical noise floor, or retry steepest descent.
             eps_noise = max(1.0e-10, 2.0 * float(np.spacing(abs(float(e_tot)))))
             step_nrm_eff = float(cp.linalg.norm(step))
             high_curv = (
@@ -1944,16 +1777,8 @@ def _continue_with_gdm(
     # when exiting directly from loop-top packed_pseudo_canon on active spins.
     if not canon_current:
         mo_energy, mo_coeff, _ = final_pseudo_canon(fock, mo_coeff)
-    # WHY: Refresh mf.scf_summary['gap'] from final orbital energies and
-    # occupations without re-invoking get_occ (zero hook side effects and avoids
-    # negative gaps when UHF alpha channel is empty).
     _refresh_scf_summary_gap(mf, mo_energy, occ_h)
     post_canon = True
-    # Check the final accepted GDM step when remaining_cycles ended right as
-    # energy and gradient met convergence thresholds (no next loop iteration),
-    # or when line search stopped on an already-stationary noise-floor minimum.
-    # Whenever a new confirmation cycle hook is emitted at cycle_offset + gdm_cycles,
-    # count it in gdm_cycles so every callback cycle index stays inside range(mf.cycles).
     if (not converged) and previous_e_tot is not None and gdm_cycles > max(last_hook_step, 0):
         grad_final = _public_grad_norm(mo_coeff, fock, float(cp.linalg.norm(packed_grad(mo_coeff, fock))))
         converged = _eval_gdm_step_hooks(
@@ -1969,8 +1794,6 @@ def _continue_with_gdm(
     elif (not converged) and gdm_cycles == 0 and last_hook_step < 0:
         grad_final = _public_grad_norm(mo_coeff, fock, float(cp.linalg.norm(packed_grad(mo_coeff, fock))))
         if cycle_offset == 0 or prev_e_entry is not None:
-            # With no accepted GDM step, report the kick or rollback itself.
-            # Its previous density and energy must describe the same SCF state.
             last_e_0 = e_tot if prev_e_entry is None else prev_e_entry
             if prev_e_entry is not None:
                 dm_prev_hook = prev_dm_entry
@@ -2028,9 +1851,7 @@ def _continue_with_gdm(
 
     pending_fn = pending_emit_box[0]
     if pending_fn is not None:
-        # WHY: Bind only needed values as default args (passing None for fock/vhf
-        # when callback is unset) so the deferred closure never pins 576 MB AO
-        # potentials across downstream SSSCF stationary probe get_veff calls.
+        # Retain Fock and vhf in the deferred closure only when mf.callback is set.
         def _bound_pending_emit(
             final_conv, _fn=pending_fn, _me=mo_energy, _mc=mo_coeff,
             _fk=(fock if has_cb else None), _vhf=(vhf if has_cb else None), _et=e_tot,
@@ -2100,9 +1921,8 @@ def _should_run_cycle1_warmup(occ_np, mo_energy, mo_coeff, fock_raw, step_limit,
         occ_m = o_s > 0.5
         vir_m = ~occ_m
         if np.any(occ_m) and np.any(vir_m):
-            # INVARIANT: Use unitarily-invariant pseudo-canonical eigenvalues
-            # (never diag(C^H F C), which overestimates gap by Schur-Horn and
-            # drops C12H10O4/C17H21F6O9P/C10H15LiN3O multi-min global hits).
+            # Use subspace eigenvalues of F_oo and F_vv rather than diagonal
+            # elements so the gap test is invariant to intra-block MO rotations.
             c_s = mo_coeff[sp] if sp is not None else mo_coeff
             f_s = fock_raw[sp] if sp is not None else fock_raw
             co_s = c_s[:, occ_m]
@@ -2271,7 +2091,15 @@ def _kernel(
 
         if diis_obj is not None:
             diis_obj._e_curr = float(last_e)
-        keep_fock_last = hf._needs_fock_last(mf, diis_obj)
+        has_diis_damp = diis_obj is not None and abs(getattr(diis_obj, 'damp', 0) or 0) >= 1e-6
+        keep_fock_last = (
+            mf.damp is not None
+            or has_diis_damp
+            or callable(mf.callback)
+            or callable(mf.check_convergence)
+            or (diis_obj is not None and type(diis_obj) is not ODIIS)
+            or not _is_standard_get_fock(mf)
+        )
         fock_in = mf.get_fock(h1e, s1e, state['vhf'], dm_last, diis_step, diis_obj, fock_last=state['fock_last'])
         state['fock_last'] = fock_in if keep_fock_last else None
 
@@ -2351,10 +2179,8 @@ def _kernel(
             else bool(abs(dE) < conv_tol and norm_gorb < grad_tol)
         )
 
-        # WHY: Run the free historical secant screen during local approach
-        # (norm_gorb <= g_local with >= 2 history steps) and on SSSCF_FAST also
-        # immediately upon raw convergence (>= 1 history step) so fast-converging
-        # small-basis saddles cannot slip past early cycles.
+        # Screen historical secant curvature during local convergence and, for
+        # SSSCF_FAST, upon raw convergence even when reached in few cycles.
         curv_tol = -1.5e-4
         eps_fd = 1.0e-3
 
@@ -2380,8 +2206,7 @@ def _kernel(
         if (norm_gorb <= g_local and len(dm_hist) >= 2) or (
             screen_subh_on_raw_conv and raw_conv_hit and len(dm_hist) >= 1
         ):
-            # INVARIANT: Keep mid-trajectory secant floor at 2e-3 Ha (loosening
-            # to 5e-3 misses ct_I_O3 FAST saddle) and -1.5e-4 Ha at stationarity.
+            # Use a -2e-3 Ha noise margin mid-trajectory and -1.5e-4 Ha at stationarity.
             lam_tol = curv_tol if raw_conv_hit else -max(2.0e-3, norm_gorb)
             stat_probe = (
                 (None, minimal_diagonal_hessian, _eval_stationary_dir_curv)
@@ -2512,15 +2337,9 @@ def _kernel(
             _emit_step(True)
             break
 
-        # WHY: Non-idempotent promolecular guesses often raise energy on Cycle 1
-        # (dE > 0) for benign wide-gap molecules (gap0 >= 0.10 Ha) or systems
-        # with deep bulk/core-valence level inversions (-gap1 >= 0.80 * ||F_ov||_2),
-        # where the exact 2x2 orbital swap angle is already large (>= 0.975 rad,
-        # approaching pi/2 near the 2-step <= 1.0 rad GDM trust-region ceiling)
-        # and can strand the density on a halfway saddle ridge after ODIIS reset.
-        # Gate Cycle-1 GDM warmup on the
-        # dimensionless, scale- and unitarily-invariant coupling-dominance ratio
-        # 0 < -gap1_s < 0.80 * ||F_ov,s||_2 (size-intensive across molecular scales).
+        # Run a 2-step GDM warmup on Cycle 1 only when a narrow frontier
+        # inversion satisfies 0 < -gap1_s < 0.80 * ||F_ov,s||_2; benign wide-gap
+        # ortho-rises and deep core/bulk swaps stay in ODIIS.
         rem_warm = max_cycle - (state['diis_cycles'] + state['gdm_cycles'])
         if (
             (not warmup_done)
@@ -2531,25 +2350,24 @@ def _kernel(
         ):
             warmup_done = True
             _emit_step(False)
-            # WHY: Release Cycle-1 density and pass MO/Fock/vhf via pop before
-            # entering 2-step GDM warmup (with best_state deferred past warmup)
-            # so four full AO matrices are freed during warmup get_veff calls.
             dm_last = dm_tagged = fock_in = cb_env = dm = None
             state['dm'] = None
-            w_in = [mo_coeff, mo_energy, mo_occ, fock_raw, vhf, state['fock_last']]
+            gdm_entry = {
+                'mo_coeff': mo_coeff, 'mo_energy': mo_energy, 'mo_occ': mo_occ,
+                'fock': fock_raw, 'vhf': vhf, 'fock_last': state['fock_last'],
+            }
             mo_coeff = mo_energy = mo_occ = fock_raw = vhf = None
             state['mo_coeff'] = state['mo_energy'] = state['mo_occ'] = None
             state['fock_raw'] = state['vhf'] = state['fock_last'] = None
             state['final_chk_dumped'][0] = False
             g_conv, g_etot, g_me, g_mc, g_mo, gc, fk_g, vhf_g, pending_gdm = _continue_with_gdm(
-                mf, w_in.pop(0), w_in.pop(0), w_in.pop(0), h1e, s1e, w_in.pop(0), e_tot,
+                mf, gdm_entry, h1e, s1e, e_tot,
                 2, conv_tol, grad_tol,
                 minimal_diagonal_hessian, min_n_lbfgs_record, max_n_lbfgs_record,
                 max_step_norm, line_search_c, line_search_tau,
                 max_n_line_search_attempt, line_search_initial_scale, log,
                 cycle_offset=state['diis_cycles'] + state['gdm_cycles'],
-                dump_chk=dump_chk, vhf=w_in.pop(0), x_orth=x_orth,
-                mf_diis=diis_obj, fock_last=w_in.pop(0), t0=cput0,
+                dump_chk=dump_chk, x_orth=x_orth, mf_diis=diis_obj, t0=cput0,
                 defer_conv_emit=bool(has_probe_guard), return_details=True,
                 solver_tag=solver_tag, final_chk_box=state['final_chk_dumped'],
             )
@@ -2568,9 +2386,9 @@ def _kernel(
                     if not has_cb:
                         state['dm'] = None
                         state['vhf'] = None
-                    fk_box = [fk_g]
-                    g_me = g_mc = g_mo = fk_g = vhf_g = state['fock_raw'] = None
-                    act = guard_fn(fk_box.pop(0), on_step_verdict=pending_gdm, from_gdm=True)
+                    g_me = g_mc = g_mo = vhf_g = state['fock_raw'] = None
+                    act = guard_fn(fk_g, on_step_verdict=pending_gdm, from_gdm=True)
+                    fk_g = None
                     if act == 'continue_diis':
                         state['final_chk_dumped'][0] = False
                         dm_hist.clear()
@@ -2582,13 +2400,13 @@ def _kernel(
                 state['scf_conv'] = True
                 break
             state['dm'] = asarray(mf.make_rdm1(g_mc, g_mo))
-            # WHY: Reset solver-owned ODIIS cleanly on the warm-started idempotent
-            # manifold with fock_last=None so neither pre-warmup nor intermediate
-            # warmup Fock matrices can pull ODIIS back across the basin boundary.
+            # Restart solver-owned ODIIS on the warm-started idempotent density.
             if (state['diis_cycles'] + state['gdm_cycles']) < max_cycle:
                 state['final_chk_dumped'][0] = False
-            _reset_hybrid_diis(diis_obj, owned_diis, x_orth, g_etot)
-            state['fock_last'] = None
+            _reset_hybrid_diis(
+                diis_obj, owned_diis, x_orth, g_etot,
+                isolate_corth=bool(has_cb or callable(mf.check_convergence)),
+            )
             dm_hist.clear()
             f_hist.clear()
             g_anchor = np.inf
@@ -2671,19 +2489,20 @@ def _kernel(
                 state['mo_energy'] = None
                 state['mo_occ'] = None
             _release_owned_diis_buffers(diis_obj, owned_diis)
-            # INVARIANT: Keep 1e-4 on Cycle-1 warmup (raising globally destroys
-            # anisotropic 1/gap multi-min basin selection); apply 0.02 floor only here.
+            # Keep 1e-4 on Cycle-1 warmup to preserve 1/gap anisotropy; raise the
+            # diagonal Hessian floor to 0.02 only on post-DIIS GDM continuation.
             mdh_handoff = max(float(minimal_diagonal_hessian), 0.02)
-            gdm_in = [mc_s, me_s, mo_s, fk_s, vhf_s, fock_last_gdm, prev_dm_entry]
+            gdm_entry = {
+                'mo_coeff': mc_s, 'mo_energy': me_s, 'mo_occ': mo_s,
+                'fock': fk_s, 'vhf': vhf_s, 'fock_last': fock_last_gdm,
+                'prev_dm_entry': prev_dm_entry,
+            }
             mc_s = me_s = mo_s = fk_s = vhf_s = fock_last_gdm = prev_dm_entry = None
             g_conv, g_etot, g_me, g_mc, g_mo, gdm_cyc, fk_g, vhf_g, pending_emit = _continue_with_gdm(
                 mf,
-                gdm_in.pop(0),
-                gdm_in.pop(0),
-                gdm_in.pop(0),
+                gdm_entry,
                 h1e,
                 s1e,
-                gdm_in.pop(0),
                 e_s,
                 rem,
                 conv_tol,
@@ -2699,17 +2518,14 @@ def _kernel(
                 log,
                 cycle_offset=state['diis_cycles'] + state['gdm_cycles'],
                 dump_chk=dump_chk,
-                vhf=gdm_in.pop(0),
                 x_orth=x_orth,
                 mf_diis=diis_obj,
-                fock_last=gdm_in.pop(0),
                 t0=cput0,
                 defer_conv_emit=defer_gdm_emit,
                 return_details=True,
                 solver_tag=solver_tag,
                 final_chk_box=state['final_chk_dumped'],
                 prev_e_entry=e_unresolved_ref if entry_changed_gdm else None,
-                prev_dm_entry=gdm_in.pop(0),
             )
             state['scf_conv'] = bool(g_conv)
             state['e_tot'] = float(g_etot)
@@ -2726,9 +2542,9 @@ def _kernel(
                 if not has_cb:
                     state['dm'] = None
                     state['vhf'] = None
-                fk_box = [fk_g]
-                vhf_g = fk_g = g_mc = g_me = g_mo = state['fock_raw'] = None
-                act = guard_fn(fk_box.pop(0), on_step_verdict=pending_emit, from_gdm=True)
+                vhf_g = g_mc = g_me = g_mo = state['fock_raw'] = None
+                act = guard_fn(fk_g, on_step_verdict=pending_emit, from_gdm=True)
+                fk_g = None
                 if act == 'continue_diis':
                     state['final_chk_dumped'][0] = False
                     dm_hist.clear()
@@ -2737,11 +2553,9 @@ def _kernel(
                     stag_count = 0
                     continue
             else:
-                # WHY: Historical secant curvature can be negative even when the
-                # final converged state is a strict local minimum (non-convex
-                # trajectory chord). Before vetoing convergence, verify the actual
-                # local directional curvature at the final stationary point via
-                # central finite-difference along the suspect secant direction.
+                # Historical secant curvature can be negative along a curved
+                # path to a true minimum; check local central-difference curvature
+                # at the final stationary point before vetoing convergence.
                 if (
                     state['scf_conv']
                     and subh_unresolved
@@ -2787,19 +2601,9 @@ def _kernel(
                                     em, fk_m, _ = _eval_state_efv(mc_m, g_mo)
                                     gm = _dir_grad(mc_m, fk_m)
                                 return 0.5 * (gp - gm) / eps_cd, min(float(ep), float(em)) - float(state['e_tot'])
-                            # WHY: Coarse steps (+/-1e-3 .. +/-1e-5) can all straddle
-                            # a narrow negative-curvature basin and agree spuriously.
-                            # In this rare conflict branch (historical negative secant
-                            # with zero GDM energy descent), verify down to fine scale
-                            # eps = 1e-6 rad while checking direct trial energy descent
-                            # (< -conv_tol) at zero extra get_veff cost; basins narrower
-                            # than 1e-6 rad lie below first-order FD noise resolution.
-                            # WHY: Use a tight 2-ULP float64 energy noise floor
-                            # (2 * np.spacing(|E|)) so 1-ULP rounding jitter on
-                            # large-energy heavy-atom true minima (|E|=2e4 Ha,
-                            # conv_tol=1e-12) is suppressed without swallowing
-                            # genuine >100-ULP trial descents under a constant
-                            # energy shift.
+                            # Refine step size down to 1e-6 rad when coarse steps
+                            # do not resolve curvature, using a 2-ULP float64 energy
+                            # floor to ignore rounding jitter on deep core energies.
                             de_desc_tol = max(conv_tol, 2.0 * float(np.spacing(abs(float(state['e_tot'])))))
                             eps_cd = 1.0e-3
                             curv_prev, min_de = _local_curv_cd(eps_cd)
@@ -2845,8 +2649,7 @@ def _kernel(
         if (state['diis_cycles'] + state['gdm_cycles']) >= max_cycle:
             break
         offload_hist = _should_offload_to_host()
-        # WHY: Snapshot best_state only when continuing DIIS (skipping wasted
-        # 1.7 GB copies on exhausted max_cycle or immediate GDM handoff steps).
+        # Snapshot the lowest-energy iterate only when continuing DIIS.
         if e_tot < state['best_e']:
             state['best_e'] = e_tot
             state['best_state'] = None
@@ -2899,14 +2702,23 @@ class _HybridSCFBase:
     hybrid ODIIS->GDM attributes and lifecycle hooks without coupling their
     public types."""
 
-    _keys = {}
+    _COMMON_KERNEL_ATTRS = (
+        'diis_space', 'step_limit', 'stag_window', 'g_local', 'asym_max',
+        'kick_angle', 'subspace_size', 'minimal_diagonal_hessian',
+        'min_n_lbfgs_record', 'max_n_lbfgs_record', 'max_step_norm',
+        'line_search_c', 'line_search_tau', 'max_n_line_search_attempt',
+        'line_search_initial_scale',
+    )
+    _keys = set(_COMMON_KERNEL_ATTRS) | {
+        'mf', 'switched_to_gdm', 'n_diis_cycles', 'n_gdm_cycles',
+    }
     _solver_name = 'SSSCF_FAST'
     _undo_method_name = 'undo_ssscf_fast'
 
     def __init__(self, mf):
         _validate_mf(mf, self._solver_name)
         self.mf = mf
-        self.diis_space = int(mf.diis_space) if hf._has_custom_diis_space(mf) else diis_mod.ODIIS.default_space
+        self.diis_space = int(mf.diis_space) if hf._has_custom_diis_space(mf) else ODIIS.default_space
         self.step_limit = 30
         self.stag_window = 10
         self.g_local = 0.015
@@ -2953,31 +2765,51 @@ class _HybridSCFBase:
     Hessian = _error_undo_first
 
     def _common_kernel_kwargs(self):
-        return {
-            'diis_space': self.diis_space,
-            'step_limit': self.step_limit,
-            'stag_window': self.stag_window,
-            'g_local': self.g_local,
-            'asym_max': self.asym_max,
-            'kick_angle': self.kick_angle,
-            'subspace_size': self.subspace_size,
-            'minimal_diagonal_hessian': self.minimal_diagonal_hessian,
-            'min_n_lbfgs_record': self.min_n_lbfgs_record,
-            'max_n_lbfgs_record': self.max_n_lbfgs_record,
-            'max_step_norm': self.max_step_norm,
-            'line_search_c': self.line_search_c,
-            'line_search_tau': self.line_search_tau,
-            'max_n_line_search_attempt': self.max_n_line_search_attempt,
-            'line_search_initial_scale': self.line_search_initial_scale,
-        }
-
+        return {k: getattr(self, k) for k in self._COMMON_KERNEL_ATTRS}
 
 class SSSCF_FAST(_HybridSCFBase):
-    """Wrapper around a molecular GPU4PySCF SCF object running ``ODIIS`` with
-    symmetry-seeded Grassmannian subspace-Hessian screening and stagnation/step
-    handoff to native GDM.
+    """First-order hybrid ODIIS to GDM solver for molecular RHF/RKS and UHF/UKS.
+
+    Convergence tolerances (``conv_tol``, ``conv_tol_grad``), ``max_cycle``,
+    ``diis_damp``, ``level_shift``, ``chkfile``, and ``callback`` are read from
+    ``self.mf``. Call ``undo_ssscf_fast()`` to recover ``self.mf`` before
+    invoking ``Gradients()`` or ``Hessian()``.
+
+    Attributes:
+        mf : gpu4pyscf.scf.hf.SCF
+            Underlying molecular RHF/RKS or UHF/UKS object.
+        break_symmetry : bool
+            Apply a Cycle-1 frontier orbital rotation when True (default True).
+            Set False or ``symmetry_seed=0.0`` to preserve initial symmetry.
+        symmetry_seed : float
+            Cycle-1 frontier rotation angle in radians (default 0.015).
+        symmetry_seed_k : int
+            Number of frontier occupied and virtual orbitals per spin (default 8).
+        diis_space : int
+            Maximum ODIIS subspace size (default 15 unless set on ``mf``).
+        step_limit : int
+            Maximum DIIS cycles before switching to GDM (default 30).
+        stag_window : int
+            DIIS cycles without a 2x gradient reduction before switching (default 10).
+        g_local : float
+            Orbital-gradient norm threshold in a.u. enabling secant curvature
+            screening during DIIS approach (default 0.015).
+        asym_max : float
+            Maximum antisymmetry ratio accepted for secant Hessian estimates (default 0.25).
+        kick_angle : float
+            Maximum unitary saddle-escape rotation angle in radians (default 0.35;
+            set ``<= 0`` to disable kicks).
+        subspace_size : int
+            Number of recent steps retained for secant curvature estimates (default 4).
+        switched_to_gdm : bool
+            Whether the last ``kernel()`` call switched from ODIIS into GDM.
+        n_diis_cycles : int
+            Number of ODIIS cycles executed in the last ``kernel()`` call.
+        n_gdm_cycles : int
+            Number of GDM cycles executed in the last ``kernel()`` call.
     """
 
+    _keys = _HybridSCFBase._keys | {'break_symmetry', 'symmetry_seed', 'symmetry_seed_k'}
     _solver_name = 'SSSCF_FAST'
     _undo_method_name = 'undo_ssscf_fast'
 
@@ -2985,8 +2817,6 @@ class SSSCF_FAST(_HybridSCFBase):
         super().__init__(mf)
         if (not math.isfinite(float(symmetry_seed))) or float(symmetry_seed) < 0.0:
             raise ValueError(f'symmetry_seed must be finite and non-negative, got {symmetry_seed}')
-        # Explicit user-controllable symmetry-breaking seed (default enabled;
-        # set break_symmetry=False or symmetry_seed=0.0 to strictly preserve symmetry).
         self.break_symmetry = bool(break_symmetry)
         self.symmetry_seed = float(symmetry_seed)
         self.symmetry_seed_k = int(symmetry_seed_k)
@@ -2995,12 +2825,10 @@ class SSSCF_FAST(_HybridSCFBase):
         return self.mf
 
     def kernel(self, dm0=None, dump_chk=True):
-        """Run SCF from an optional AO density and return the energy in Hartree."""
-        dm0_box = [dm0]
-        dm0 = None
+        """Run SCF from an optional AO density and return the total energy in Hartree."""
         e_tot, stats = _kernel(
             self.mf,
-            dm0_box.pop(),
+            dm0,
             dump_chk=dump_chk,
             **self._common_kernel_kwargs(),
             break_symmetry=self.break_symmetry,
@@ -3014,19 +2842,19 @@ class SSSCF_FAST(_HybridSCFBase):
 
 
 def ssscf_fast(mf, break_symmetry=True, symmetry_seed=0.015, symmetry_seed_k=8):
-    """Wrap a molecular RHF/RKS or UHF/UKS object in ``SSSCF_FAST`` (mirrors ``gdm(mf)``).
+    """Wrap a molecular RHF/RKS or UHF/UKS object in ``SSSCF_FAST``.
 
     Args:
         mf: Molecular GPU4PySCF RHF/RKS or UHF/UKS object.
-        break_symmetry: If True (default), apply a deterministic Cycle-1
-            frontier orbital rotation of angle ``symmetry_seed`` rad (at 0 extra
-            Cycle-1 ``get_veff``) so symmetry-locked saddle points are exposed to
-            ``subh_lam4`` screening (0 extra ``get_veff`` mid-run, with targeted
-            stationary refinement when singlet-locked: up to 3 Davidson steps,
-            or 6 extra ``get_veff`` calls including central differences). Set
-            False (or ``symmetry_seed=0.0``) to strictly preserve initial symmetry.
+        break_symmetry: Apply a Cycle-1 frontier orbital rotation of angle
+            ``symmetry_seed`` rad when True (default True). Set False or
+            ``symmetry_seed=0.0`` to preserve initial point-group and spin symmetry.
         symmetry_seed: Frontier rotation angle in radians (default 0.015).
-        symmetry_seed_k: Number of frontier occ/virt orbitals per side (default 8).
+        symmetry_seed_k: Number of frontier occupied/virtual orbitals per spin (default 8).
+
+    Returns:
+        ``SSSCF_FAST`` solver wrapper. Call ``solver.undo_ssscf_fast()`` before
+        invoking ``Gradients()`` or ``Hessian()``.
     """
     if (not math.isfinite(float(symmetry_seed))) or float(symmetry_seed) < 0.0:
         raise ValueError(f'symmetry_seed must be finite and non-negative, got {symmetry_seed}')

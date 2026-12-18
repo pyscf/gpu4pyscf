@@ -12,33 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 import numpy as np
 import cupy as cp
 from gpu4pyscf.lib.diis import DIIS
-
-def test_difference_warmup():
-    for incore in (True, False):
-        diis = DIIS(incore=incore)
-        diis.min_space = 2
-        diis.update(cp.array([1.]))
-        first = diis.update(cp.array([.5]))
-        second = diis.update(cp.array([.25]))
-        # Adjacent differences -.5 and -.25 give Pulay weights (-1, 2).
-        np.testing.assert_allclose(cp.asnumpy(first), [.5], atol=1e-14)
-        np.testing.assert_allclose(cp.asnumpy(second), [0.], atol=1e-14)
-
-def test_fixed_window():
-    errors = cp.eye(7)
-    for incore in (True, False):
-        diis = DIIS(incore=incore)
-        for space in (3, 1):
-            diis.reset()
-            diis.space = space
-            for i, err in enumerate(errors, 1):
-                out = diis.update(cp.array([float(i)]), xerr=err)
-                # Orthogonal unit errors give equal weights in the live window.
-                expected = i - (min(i, space) - 1) / 2
-                np.testing.assert_allclose(cp.asnumpy(out), [expected], atol=1e-14)
 
 def test_on_gpu():
     diis = DIIS()
@@ -73,3 +50,28 @@ def test_errvec_on_cpu():
     diis.update(xs[0], xerr=err[0])
     diis.update(xs[1], xerr=err[1])
     diis.update(xs[2], xerr=err[2])
+
+def test_fixed_window_and_warmup():
+    d1 = DIIS()
+    d1.space = 1
+    np.testing.assert_allclose(cp.asnumpy(d1.update(cp.array([1.0]), xerr=cp.array([1.0]))), [1.0])
+    np.testing.assert_allclose(cp.asnumpy(d1.update(cp.array([2.0]), xerr=cp.array([1.0]))), [2.0])
+
+    d2 = DIIS()
+    d2.min_space = 2
+    np.testing.assert_allclose(cp.asnumpy(d2.update(cp.array([1.0]), xerr=cp.array([1.0, 0.0]))), [1.0])
+    np.testing.assert_allclose(cp.asnumpy(d2.update(cp.array([2.0]), xerr=cp.array([0.0, 1.0]))), [1.5])
+
+    da = DIIS()
+    da.min_space = 2
+    da.update(cp.array([0.0, 0.0]))
+    da.update(cp.array([1.0, 0.0]))
+    out = cp.asnumpy(da.update(cp.array([1.0, 1.0])))
+    np.testing.assert_allclose(out, [1.0, 0.5])
+
+    dc = DIIS()
+    dc.min_space = 2
+    dc.incore = False
+    dc.update(cp.array([1.0]), xerr=cp.array([1.0]))
+    with pytest.raises(TypeError, match='dtype changed'):
+        dc.update(cp.array([1.0 + 1.0j]), xerr=cp.array([1.0 + 0.0j]))

@@ -33,16 +33,13 @@ __all__ = [
 
 def kernel(mf, dm0=None, conv_tol=1e-10, conv_tol_grad=None,
           dump_chk=True, callback=None, conv_check=True, **kwargs):
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     mol = mf.mol
     verbose = mf.verbose
     log = logger.new_logger(mol, verbose)
     cput0 = cput1 = log.init_timer()
 
-    # Low-memory SCF packs h1e/vhf as 1D arrays and omits energy hooks;
-    # fail fast when a DIIS implementation declares lowmem unsupported.
-    diis_cls = type(mf.diis) if isinstance(mf.diis, DIIS) else (mf.DIIS if mf.diis else None)
-    if diis_cls is not None and not getattr(diis_cls, 'supports_lowmem', True):
-        raise NotImplementedError(f'{diis_cls.__name__} is not supported for low-memory SCF')
     mf.dump_flags()
     mf.build(mf.mol)
     if log.verbose >= logger.DEBUG1:
@@ -101,8 +98,6 @@ def kernel(mf, dm0=None, conv_tol=1e-10, conv_tol_grad=None,
         # the input matrices. The input can be overwritten so as to reduce GPU
         # memory footprint.
         mf_diis.Corth = x_orth
-        if isinstance(mf_diis, diis.CDIIS) and not (callback or mf.check_convergence):
-            mf_diis._corth_obj = x_orth
     else:
         mf_diis = None
 
@@ -351,8 +346,6 @@ class RHF(hf.RHF):
             damp_factor = self.damp
         if damp_factor is not None:
             raise NotImplementedError('SCF damping')
-        if diis is not None and not getattr(diis, 'supports_lowmem', True):
-            raise NotImplementedError(f'{type(diis).__name__} is not supported for low-memory SCF')
         if diis is not None and cycle >= diis_start_cycle:
             f = diis.update(s1e, dm, f, self, h1e, vhf, f_prev=fock_last)
             cp.get_default_memory_pool().free_all_blocks()

@@ -157,61 +157,49 @@ def get_hcore(mol):
         h += get_ecp(mol)
     return h
 
-def _needs_fock_last(mf, mf_diis, callback=None):
-    # ODIIS keeps its own unshifted Fock history. Avoid retaining another
-    # full AO matrix across get_veff unless an SCF hook can use it.
-    if mf.damp is not None or callback or mf.callback or mf.check_convergence:
-        return True
-    if mf_diis is None or type(mf_diis) is diis.ODIIS:
-        return False
-    return type(mf_diis) is not diis.CDIIS or abs(mf_diis.damp or 0) >= 1e-6
-
-
 def _is_s_orthonormal_corth(corth, s1e):
-    """Check an external projection against the current overlap on restart."""
+    """Check whether an external orthogonalizer matches the current overlap."""
     if s1e.ndim not in (2, 3) or corth.shape[:-1] != s1e.shape[:-1]:
         return False
     nao, nmo = corth.shape[-2:]
     if not 0 < nmo <= nao:
         return False
     if s1e.ndim == 2:
-        tol = 3 * np.sqrt(max(np.finfo(corth.dtype).eps, np.finfo(s1e.dtype).eps))
+        tol = min(3 * np.sqrt(max(np.finfo(corth.dtype).eps, np.finfo(s1e.dtype).eps)), 1e-2)
         gram = sandwich_dot(s1e, corth)
-        return bool(cupy.max(cupy.abs(gram - cupy.eye(nmo))) <= tol)
+        err = float(cupy.max(cupy.abs(gram - cupy.eye(nmo))))
+        return bool(err <= tol)
 
-    # stack_with_padding adds trailing zero columns at k-points where
-    # more linearly dependent basis functions have been removed.
     max_nmo = 0
     for ck, sk in zip(corth, s1e):
         nonzero = np.flatnonzero(cupy.asnumpy(cupy.any(cupy.asarray(ck) != 0, axis=0)))
-        if not nonzero.size or not _is_s_orthonormal_corth(ck[:, :nonzero[-1]+1], sk):
+        if not nonzero.size or not _is_s_orthonormal_corth(ck[:, :nonzero[-1] + 1], sk):
             return False
-        max_nmo = max(max_nmo, nonzero[-1]+1)
+        max_nmo = max(max_nmo, int(nonzero[-1] + 1))
     return max_nmo == nmo
 
 
 def _refresh_diis_corth(mf_diis, x_orth, s1e):
-    """Keep a valid user projection, but refresh a driver-provided basis."""
+    """Preserve a valid external orthogonalizer; reset DIIS if the overlap changed."""
     if not isinstance(mf_diis, diis.CDIIS):
         return
-    if isinstance(x_orth, list):
-        x_orth = stack_with_padding(x_orth)
-    c = mf_diis.Corth
-    if c is not None and c is not mf_diis._driver_corth_obj:
-        if _is_s_orthonormal_corth(c, s1e):
+    if mf_diis.Corth is not None:
+        if _is_s_orthonormal_corth(mf_diis.Corth, s1e):
+            if mf_diis._corth_id is not None and id(mf_diis.Corth) != mf_diis._corth_id:
+                mf_diis._on_corth_change()
+                mf_diis._corth_id = id(mf_diis.Corth)
             return
         mf_diis.reset()
-    # The external DIIS object must not alias the eigensolver's basis.
-    mf_diis.Corth = mf_diis._driver_corth_obj = x_orth.copy()
+    x_arr = stack_with_padding(x_orth) if isinstance(x_orth, list) else cupy.array(x_orth, copy=True)
+    mf_diis.Corth = x_arr
+    mf_diis._corth_id = id(x_arr)
 
 
 _ORIG_SCF_DIIS_SPACE = hf_cpu.SCF.diis_space
 
+
 def _has_custom_diis_space(mf):
-    '''Detect explicit diis_space overrides on mf, any subclass above SCF, or
-    PySCF global config (PYSCF_CONFIG_FILE ``scf_hf_SCF_diis_space``) so a
-    DIIS class default_space (e.g., ODIIS.default_space=15) never silently
-    overrides user-configured diis_space.'''
+    """Return True when ``diis_space`` was explicitly configured by the caller."""
     if 'diis_space' in mf.__dict__:
         return True
     from pyscf import __config__ as pyscf_config
@@ -244,8 +232,6 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         diis_start_cycle = mf.diis_start_cycle
     if damp_factor is None:
         damp_factor = mf.damp
-    # Preserve the raw unshifted, undamped Fock matrix for pre-DIIS energy-aware
-    # history recording (e.g., ODIIS ODA slopes) before damping/level-shifting.
     f_raw = f
     if damp_factor is not None and 0 <= cycle < diis_start_cycle-1 and fock_last is not None:
         f = damping(f, fock_last, damp_factor)
@@ -281,14 +267,10 @@ def energy_elec(mf, dm=None, h1e=None, vhf=None):
     return e1+e2, e2
 
 def _normalize_init_dm(mf, dm0):
-    """Keep the orbital tags needed by get_veff and the spin layout of dm_last."""
-    if isinstance(dm0, cupy.ndarray) and dm0.flags.c_contiguous:
-        dm = dm0
-    else:
-        dm = cupy.asarray(dm0, order='C')
+    """Ensure C-contiguous spin layout and preserve orbital tags on ``dm0``."""
+    dm = dm0 if (isinstance(dm0, cupy.ndarray) and dm0.flags.c_contiguous) else cupy.asarray(dm0, order='C')
     split = dm.ndim == 2 and (mf.istype('UHF') or mf.istype('ROHF'))
     if split:
-        # Direct SCF uses dm_last in the next incremental Coulomb update.
         dm = cupy.repeat(dm[None] * .5, 2, axis=0)
     elif dm is dm0:
         return dm
@@ -355,15 +337,16 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
                 mf_diis._auto_space = False
         mf_diis.rollback = mf.diis_space_rollback
         mf_diis.damp = mf.diis_damp
-        mf_diis.Corth = stack_with_padding(x_orth) if isinstance(x_orth, list) else x_orth
-        if callback or mf.check_convergence:
-            mf_diis.Corth = mf_diis.Corth.copy()
-        elif isinstance(mf_diis, diis.CDIIS):
-            mf_diis._corth_obj = mf_diis.Corth
+        # CDIIS just require a C that's orthonormal (C.T@S@C==I), and X satisfies that.
+        if isinstance(x_orth, list): # k point
+            mf_diis.Corth = stack_with_padding(x_orth)
+        elif callable(callback) or callable(mf.check_convergence):
+            mf_diis.Corth = cupy.array(x_orth, copy=True)
+        else:
+            mf_diis.Corth = cupy.asarray(x_orth)
     else:
         mf_diis = None
-    # Initialize per-run energy/secant state on energy-aware DIIS subclasses
-    if isinstance(mf_diis, diis.ODIIS):
+    if hasattr(mf_diis, 'begin_trajectory'):
         mf_diis.begin_trajectory(float(e_tot))
 
     dump_chk = dump_chk and mf.chkfile is not None
@@ -380,15 +363,14 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         dm_last = dm
         last_hf_e = e_tot
 
-        if isinstance(mf_diis, diis.ODIIS):
+        if hasattr(mf_diis, 'begin_trajectory'):
             mf_diis._e_curr = float(e_tot)
         fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis, fock_last=fock_last)
         t1 = log.timer_debug1('DIIS', *t0)
         mo_energy, mo_coeff = mf.eig(fock, s1e, x=x_orth)
-        if _needs_fock_last(mf, mf_diis, callback=callback):
+        if (mf.damp is not None or
+                (mf_diis is not None and abs(getattr(mf_diis, 'damp', 0) or 0) >= 1e-6)):
             fock_last = fock
-        else:
-            fock_last = None
         fock = None
         t1 = log.timer_debug1('eig', *t1)
 
@@ -492,8 +474,6 @@ def energy_tot(mf, dm=None, h1e=None, vhf=None):
     return e_tot
 
 def scf(mf, dm0=None, **kwargs):
-    # WHY: Validate direct mf.DIIS=ODIIS / mf.diis=ODIIS() BEFORE mf.build() so
-    # unsupported periodic KSCF objects never reset prebuilt GDF _cderi caches.
     from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
     _validate_direct_odiis_entry(mf)
     cput0 = logger.init_timer(mf)

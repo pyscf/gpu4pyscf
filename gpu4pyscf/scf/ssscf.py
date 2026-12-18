@@ -15,31 +15,17 @@
 # Author: Jiashu Liang <jsliang25@gmail.com>
 #
 
-"""SSSCF (Saddle-Safe SCF): First-order molecular SCF solver for RHF/RKS and UHF/UKS.
+"""Saddle-Safe SCF (SSSCF): First-order molecular SCF solver for RHF/RKS and UHF/UKS.
 
-Overview (strictly first-order; zero 2nd-order response / stability calls):
-  1. Front-end: ``ODIIS`` (standard Pulay KKT, soft VRAM-capped
-     ``space <= 15``, coupled ODA + BB2) without Cycle-1 symmetry breaking so
-     benign symmetric trajectories stay fast and symmetry-preserving until
-     verified.
-  2. Probe-free switching: trajectory-secant curvature (``subh_lam4``),
-     stagnation, or cycle-limit handoff into shared ``gpu4pyscf.scf.gdm``
-     continuation (preserving ``CPArrayWithTag`` metadata on ``dm``/``vhf`` so
-     density fitting and DFT grids remain on their low-rank ``O(N_ao * N_occ)``
-     paths).
-  3. ``MINAO``-projected first-order Krylov stationary screen: on
-     convergence, builds per-atom ``MINAO/ANO`` two-center cross-overlaps
-     ``intor_cross('int1e_ovlp', mol, pmol)`` on demand and projects onto GPU
-     ``x_orth`` without forming or diagonalizing ``S_mol`` on CPU, then screens
-     frontier orbital curvature via unified RHF/RKS/UHF/UKS finite-difference
-     ``mf.get_veff`` evaluations (1 ``get_veff`` fast early-exit on benign
-     minima; bounded ``max_probe_evals = 8`` Krylov + orthogonal deflation +
-     central-difference cubic cancellation near zero curvature).
-  4. Paired unitary saddle escape: when negative curvature is found, escapes
-     via symmetric ``(+angle, -angle)`` unitary kicks into ``GDM`` and
-     re-screens within the ``max_cycle`` budget. Bounded-Krylov screening is a
-     heuristic frontier check rather than a global second-order certification;
-     call ``mf.stability()`` when strict global certification is required.
+Combines an ODIIS front-end and Grassmannian secant switching into Geometric
+Direct Minimization (GDM) with a bounded MINAO-projected first-order Krylov
+curvature screen at stationary points. Because bounded Krylov probing is a
+frontier heuristic rather than a full Hessian analysis, call ``mf.stability()``
+to check local second-order stability within a chosen perturbation space.
+References:
+    P. Pulay, J. Comput. Chem. 3, 556 (1982).
+    E. Cances and C. Le Bris, Int. J. Quantum Chem. 79, 82 (2000).
+    T. Van Voorhis and M. Head-Gordon, Mol. Phys. 100, 1713 (2002).
 """
 
 import math
@@ -71,29 +57,12 @@ __all__ = ['SSSCF', 'ssscf']
 
 
 def _build_minao_cross_ovlp_cpu(mol):
-    """Build sparse two-center cross-overlap ``S_21 = <AO_mol | AO_ref>`` on CPU
-    across spherical (``mol.cart=False``) and Cartesian (``mol.cart=True``)
-    all-electron and ECP molecules without forming or diagonalizing ``S_mol`` on CPU.
+    """Build two-center cross-overlap ``<AO_mol | AO_ref>`` on CPU.
 
-    WHY:
-    1) Filtering is strictly **per-atom** (never molecule-wide):
-       - On every all-electron atom (`nelec_ecp == 0`), `basis_ano` truncates
-         each angular momentum `l = 0..3` to `ndocc + 1` contractions (valence +
-         1st correlating polarization shell, e.g., O `3d` for open-shell singlet
-         biradical saddles such as `O3` and `[I^- ... O3]`, Cr `4p/4d`, and `np`
-         on alkali/alkaline-earth `Li..Ba`), while excluding higher diffuse /
-         continuum Rydberg shells. All `ndocc + 1` columns on all-electron atoms
-         are kept even when another atom in `mol` carries an ECP.
-       - On ECP atoms (`nelec_ecp > 0`), `basis4ecp` holds the full molecular
-         basis on that atom; `occ4ecp_vec > 0` verifies the occupied overlap
-         determinant against `basis_ano`, while the kept column mask uniformly
-         retains `min(ndocc + 1, nbas_l)` contractions per angular shell `l = 0..3`
-         (matching all-electron atoms so empty valence `np`/`nd` shells on heavy
-         s-block and coinage metals such as Sr/Rb/Cs/Ba/Au are preserved while
-         higher diffuse Rydberg tails remain excluded).
-    2) `pmol.cart = False` (`atm1.cart = atm2.cart = False`) keeps ANO/ECP
-       occupancies in spherical `(2l + 1)` layout while `intor_cross`
-       transparently handles both `mol.cart = False` and `mol.cart = True`.
+    Retains up to ``ndocc + 1`` spherical ANO/ECP shells per angular momentum
+    ``l = 0..3`` on each atom (valence plus first polarization shell) while
+    excluding higher diffuse Rydberg shells. ``intor_cross`` handles both
+    spherical and Cartesian molecular AO bases without forming ``S_mol`` on CPU.
     """
     basis_dict = getattr(mol, '_basis', None) or {}
 
@@ -104,15 +73,13 @@ def _build_minao_cross_ovlp_cpu(mol):
         try:
             basis_add = gto.basis.load('ano', stdsymb)
         except (KeyError, RuntimeError):
-            # Elements beyond Cm (Z > 96) have no built-in ANO reference basis
-            # in PySCF; signal caller to fall back cleanly to unprojected weights.
+            # Elements beyond Cm (Z > 96) lack a built-in ANO basis in PySCF.
             return None, None
         coreshl = gto.ecp.core_configuration(nelec_ecp, atom_symbol=stdsymb)
         occ_parts = []
         basis_ano = []
-        # WHY: Group ANO shells by their actual angular momentum sh[0] == l_ang
-        # rather than list index so segmented multi-shell entries (e.g. Be dual
-        # d-shells [0, 1, 2, 2, 3, 4]) are never misassigned to l + 1.
+        # Group ANO shells by angular momentum sh[0] == l_ang so segmented
+        # multi-shell entries (such as Be dual d shells) keep their true l.
         for l_ang in range(min(4, len(coreshl))):
             shells_l = [sh for sh in basis_add if sh[0] == l_ang]
             if not shells_l:
@@ -255,10 +222,7 @@ def _build_minao_dual_projector_fast(mol, s1e_gpu, x_orth_gpu, orth_tol=1e-6):
     s21_np = _build_minao_cross_ovlp_cpu(mol)
     if s21_np is None or s21_np.shape[1] == 0:
         return None
-    # WHY: Keep full complex dtype (X^H S X = I) so valid complex orthogonalizers
-    # (e.g., i*X) never collapse to zero, and diagonalize the smaller-side
-    # Hermitian Gram matrix (nmo vs n_ref) to avoid oversizing overcomplete ANO
-    # reference Grams on compact AO bases (e.g., def2-SVP).
+    # Preserve complex dtype on x_orth_gpu and diagonalize the smaller Gram side.
     s21_gpu = asarray(s21_np)
     if cp.iscomplexobj(x_orth_gpu) or cp.iscomplexobj(s1e_gpu):
         x_use = x_orth_gpu.astype(cp.complex128, copy=False)
@@ -278,11 +242,7 @@ def _build_minao_dual_projector_fast(mol, s1e_gpu, x_orth_gpu, orth_tol=1e-6):
         if not np.any(keep):
             raise ValueError('MINAO reference projection has zero overlap with the active MO basis.')
         if int(np.sum(keep)) == nmo:
-            # WHY: When every active MO dimension passes orth_tol (common on
-            # compact/medium bases like cc-pVDZ/def2-SVP), Q = S X U spans the
-            # entire active MO space so ||Q^H C_j||^2 == 1 identically (W = 1).
-            # Returning None reuses the existing W = 1 branch, saving O(N^2) H2D
-            # upload, resident Q VRAM, and 3 cubic GEMMs.
+            # When the reference spans the full active MO space, weights equal 1 everywhere.
             return None
         u_orth = asarray(np.ascontiguousarray(evecs_np[:, keep]))
     else:
@@ -303,11 +263,10 @@ def _gram_sinc_rotate_channel_gpu(c_gpu, nocc, x_vo_gpu):
     return _gram_sinc_rotate_contiguous_gpu(c_gpu, nocc, x_vo_gpu)
 
 
-def _semicanonicalize_spin_list(mo_list, fock_list, noccs, s1e_gpu=None):
+def _semicanonicalize_spin_list(mo_list, fock_list, noccs):
     """Diagonalize ``(occ, occ)`` and ``(vir, vir)`` Fock blocks per spin channel."""
     n_spin = len(mo_list)
     mo_semi_list = []
-    mo_np_list = []
     mo_e_np_list = []
 
     for s in range(n_spin):
@@ -335,10 +294,9 @@ def _semicanonicalize_spin_list(mo_list, fock_list, noccs, s1e_gpu=None):
         e_semi_np = np.concatenate(parts_e) if parts_e else np.zeros(0, dtype=np.float64)
 
         mo_semi_list.append(c_semi)
-        mo_np_list.append(None)
         mo_e_np_list.append(e_semi_np)
 
-    return mo_semi_list, mo_np_list, mo_e_np_list
+    return mo_semi_list, mo_e_np_list
 
 
 def _orbital_grad_host(mo_list, noccs, fock_list, is_cplx=False):
@@ -398,13 +356,10 @@ def _spin_list_to_mf_coeff(mo_list, is_restricted):
 
 
 def _build_spatial_multipole_weights_cpu(mol):
-    """Build parameter-free body-fixed oblique principal-frame atomic
-    dipole weights ``w_ao`` via SVD of centered nuclear coordinates.
+    """Build principal-frame atomic dipole weights ``w_ao`` from nuclear coordinates.
 
-    WHY: Combining the two leading right singular vectors ``vt[0] + 0.5 * vt[1]``
-    aligns the dipole axis to the molecule's intrinsic principal-axis frame
-    (up to independent SVD singular-vector sign choices) and breaks C2v/D2h
-    principal-axis symmetry locks without relying on lab-frame axes.
+    Combining the two leading right singular vectors ``vt[0] + 0.5 * vt[1]``
+    aligns the axis to the molecular geometry and breaks principal-axis symmetry.
     """
     coords = np.asarray(mol.atom_coords(), dtype=np.float64)
     rc = coords - coords.mean(axis=0, keepdims=True)
@@ -423,7 +378,6 @@ def _build_spatial_multipole_weights_cpu(mol):
 def _build_valence_weights_and_seed_host(
     mol,
     mo_semi_list,
-    mo_np_list,
     mo_e_np_list,
     noccs,
     s1e_gpu,
@@ -433,16 +387,12 @@ def _build_valence_weights_and_seed_host(
     is_cplx=False,
     return_extra_seeds=False,
 ):
-    """Build Koopmans diagonal, MINAO weights, and a continuous full-space
-    RKS/UKS-unified symmetry-breaking seed.
+    """Build Koopmans diagonal, MINAO valence weights, and full-space probe seed.
 
-    WHY: Using continuous full-space amplitudes ``W_pre_ai / max(h_ai, 0.03)^2``
-    with GPU-computed multipole signs ``M_ai`` across ALL ``(a, i)`` pairs
-    eliminates spectator-truncation blindness (where >12 lower-gap spectator
-    pairs previously zeroed out a localized active bond/metal instability) and
-    automatically promotes low-gap diffuse/cavity modes via ``1/h^2`` while
-    suppressing high-energy Rydberg continuums by ``O(bg^2 * (h_val/h_cont)^4)``
-    without hard top-k cutoffs or discrete low-gap seat patches.
+    Uses ``W_pre_ai / max(h_ai, 0.03)^2`` amplitudes weighted by spatial
+    multipole signs across all occupied-virtual pairs so low-gap localized
+    instabilities are not masked by spectator pairs while diffuse continuum
+    modes are damped.
     """
     n_spin = len(mo_semi_list)
     hdiag_blocks, w_val_blocks, w_pre_blocks, seed_blocks = [], [], [], []
@@ -477,7 +427,6 @@ def _build_valence_weights_and_seed_host(
             W_s = np.ones_like(hd_flat)
             W_pre_s = np.ones_like(hd_flat)
 
-        # Full-space Hermitian symmetrized multipole sign matrix via 2 cuBLAS GEMMs.
         c_o = c[:, :nocc]
         c_v = c[:, nocc:]
         sc_o = s1e_gpu @ c_o
@@ -491,12 +440,8 @@ def _build_valence_weights_and_seed_host(
             1.0,
             -1.0,
         ).ravel()
-        # WHY: When spatial multipole matrix elements m_raw vanish (e.g.,
-        # inversion-symmetric homonuclear dimers like Li2/F2/Al2), fall back to
-        # the O(nao*nocc) dense AO cumsum operator T_skew (with T_sym backup).
-        # SCOPE: Designed for real 3D molecular GTO basis sets (zero full-MO
-        # GPU buffers); does not promise exact phase/permutation invariance on
-        # contrived zero-measure synthetic matrices where both AO operators vanish.
+        # When spatial dipole couplings vanish (such as homonuclear dimers with
+        # zero dipole moment), fall back to an AO cumulative-sum operator.
         m_abs_check = np.abs(m_raw).ravel() if is_cplx else np.abs(m_raw.real).ravel()
         if np.any(m_abs_check <= 1e-12):
             nao_c = int(c.shape[0])
@@ -519,31 +464,21 @@ def _build_valence_weights_and_seed_host(
                 m_fb = np.where(fb_abs > 1e-14, m_fb, m_fb2)
                 fb_abs = np.abs(m_fb)
             del wx_fb, w_fb
-            # WHY: Do NOT multiply AO-covariant m_fb by index-dependent
-            # alt_parity ((-1)^(a+i)): in degenerate virtual manifolds (e.g.
-            # pi_x/pi_y of homonuclear dimers like Li2/Al2), independent alpha/
-            # beta eigensolver column swaps would flip relative spin parity from
-            # triplet to singlet and mask real UHF instabilities.
+            # Keep fallback signs directly from the AO operator without alternating
+            # index parity so degenerate virtual swaps preserve spin parity.
             if is_cplx:
                 fallback_ph = np.where(fb_abs > 1e-14, m_fb / np.where(fb_abs > 1e-14, fb_abs, 1.0), 1.0 + 0.0j)
             else:
                 fallback_ph = np.where(m_fb < 0.0, -1.0, 1.0)
         else:
             fallback_ph = alt_parity.astype(np.complex128) if is_cplx else alt_parity
-        # WHY: A strictly positive quasi-periodic envelope in [0.9, 1.1] breaks
-        # exact orbital degeneracy (e.g., pi_u -> pi_g* in linear dimers)
-        # without inverting coherent multipole signs.
+        # Mildly modulate degenerate orbital pairs without flipping multipole signs.
         phi_mod = 1.0 + 0.10 * np.cos(1.618033988749895 * np.arange(hd_flat.size, dtype=np.float64))
-        # INVARIANT: Keep 1/h^2 valence weighting (1/h^3 over-concentrates on
-        # wrong pairs and causes false early-exits on small-gap TM saddles).
         amp_s = (phi_mod * W_pre_s) / (np.maximum(hd_flat, 0.03) ** 2)
         spin_w = (-1.0) ** s
 
         if is_cplx:
-            # WHY: For complex orbitals, M_ai transforms covariantly under
-            # arbitrary orbital phase gauge C_a -> exp(i*phi_a) C_a, so using
-            # unit complex phase M_ai / |M_ai| preserves phase covariance
-            # instead of discarding imaginary rotation components.
+            # Use the unit complex phase M_ai / |M_ai| to preserve orbital phase covariance.
             m_cplx = np.asarray(m_raw, dtype=np.complex128).ravel()
             m_abs = np.abs(m_cplx)
             signs_cplx = np.where(
@@ -671,13 +606,10 @@ def _stationary_first_order_probe_fast(
         return False, float('nan'), mo_list, None, None, 0.0, 0, is_cplx
 
     for s_i, nocc_s in enumerate(noccs):
-        if int(np.sum(occ_2d[s_i, :nocc_s] <= 0.5)) > 0:
-            order_o = np.argsort(-occ_2d[s_i], kind='mergesort')
-            mo_list[s_i] = asarray(np.ascontiguousarray(cp.asnumpy(mo_list[s_i])[:, order_o]))
+        if np.any(occ_2d[s_i, :nocc_s] <= 0.5):
+            raise ValueError('SSSCF stationary probe requires occupied orbitals in leading columns')
 
-    mo_semi_list, mo_np_list, mo_e_np_list = _semicanonicalize_spin_list(
-        mo_list, fock_list, noccs, s1e_gpu=s1e
-    )
+    mo_semi_list, mo_e_np_list = _semicanonicalize_spin_list(mo_list, fock_list, noccs)
     mo_list = None
 
     if sum(nocc_s * (nmo - nocc_s) for nocc_s in noccs) == 0:
@@ -698,7 +630,6 @@ def _stationary_first_order_probe_fast(
     hdiag, W_val, _, v_seed, v_orth_2 = _build_valence_weights_and_seed_host(
         mf.mol,
         mo_semi_list,
-        mo_np_list,
         mo_e_np_list,
         noccs,
         s1e,
@@ -708,8 +639,6 @@ def _stationary_first_order_probe_fast(
         return_extra_seeds=True,
     )
     if v_seed.size == 0 or float(np.linalg.norm(v_seed)) < 1e-14:
-        # Rotational degrees of freedom exist (g0_np.size > 0 checked above);
-        # a zero seed cannot certify stability without evaluating any probe.
         return False, float('nan'), mo_semi_list, mo_e_np_list, None, 0.0, 0, is_cplx
 
     n_evals = 0
@@ -718,8 +647,7 @@ def _stationary_first_order_probe_fast(
         nonlocal n_evals
         mo_p_list = _rotate_spin_list_gpu(mo_semi_list, noccs, step_eps * v_u_np, is_cplx=is_cplx)
         mo_p = _spin_list_to_mf_coeff(mo_p_list, is_restricted)
-        # WHY: Slice packed mo_p so separate per-spin copies do not stay live
-        # across mf.get_veff (saves 576 MB on 6000-AO UHF).
+        # View into packed mo_p so separate per-spin copies are freed before get_veff.
         mo_p_list = [mo_p] if is_restricted else [mo_p[0], mo_p[1]]
         dm_p_tagged = mf.make_rdm1(mo_p, mo_occ_ord)
         with _preserve_mf_state(mf):
@@ -805,28 +733,17 @@ def _stationary_first_order_probe_fast(
             v_ritz = v_ritz / vn
         r = (HV_mat @ y0) - theta_0 * v_ritz
 
-        # WHY: Valence-weighted exciton-shifted orbital Hessian diagonal.
-        # Two-electron electron-hole binding scales with valence projection W_val
-        # in [0, 1], preserving the full shift on valence pairs (W_val ~ 1) while
-        # avoiding unphysical negative shifts on diffuse/Rydberg virtuals (W_val ~ 0).
-        # Safety factor 2.5 accounts for off-diagonal 2e couplings in H_perp.
+        # Shift the Koopmans diagonal by the valence-weighted exciton binding
+        # observed along v_ritz without over-shifting diffuse Rydberg pairs.
         emp_shift = max(float(np.dot(v_ritz * v_ritz, hdiag)) - theta_0, 0.0)
         h_eff = hdiag - emp_shift * W_val
-        # WHY: By the Rayleigh-Ritz variational principle (lambda_min <= theta_0),
-        # once theta_0 < cd_lo (= eig_stationary_tol - 6*eps, strictly below the
-        # O(eps) finite-difference bias band) and min_early_evals is met, v_ritz
-        # is already a certified negative-curvature escape direction; continuing
-        # to max_probe_evals wastes Fock builds without changing the saddle verdict.
+        # Once theta_0 lies below the O(eps) forward-difference bias band cd_lo,
+        # v_ritz is already a certified negative-curvature direction.
         if (step_idx + 1) >= min_early_evals and theta_0 < cd_lo:
             screen_resolved = True
             break
-        # INVARIANT: Keep tau_pos_ha margin (and 1/h^2 seed above) on the Schur
-        # PT2 lower bound to preserve saddle safety on small-gap TM systems.
-        # KNOWN LIMITATION: First-order finite-difference probing at fixed step
-        # ``eps`` (default ``probe_eps = 1e-3 rad``) preserves the single-get_veff
-        # fast path on benign minima, so an adversarial curvature well narrower
-        # than ``eps`` along the initial probe direction is below step resolution
-        # unless ``probe_eps`` is lowered by the caller.
+        # Estimate a perturbative Schur lower bound on the minimum eigenvalue;
+        # features narrower than step ``eps`` require lowering ``probe_eps``.
         if (step_idx + 1) >= min_early_evals and float(np.min(h_eff)) > 1e-12:
             pt2 = float(np.sum((r * r) / h_eff))
             early_stable = bool((theta_0 - 2.5 * pt2) > tau_pos_ha)
@@ -834,8 +751,6 @@ def _stationary_first_order_probe_fast(
             early_stable = False
 
         if early_stable:
-            # Exact invariant-subspace deflation: probe orthogonal complement
-            # before declaring stability if budget remains.
             if float(np.linalg.norm(r)) < 1e-12 and step_idx < max_probe_evals - 1:
                 u_def = _pop_orthogonal_seed(allow_basis_completion=False)
                 if u_def is not None:
@@ -844,8 +759,6 @@ def _stationary_first_order_probe_fast(
             screen_resolved = True
             break
 
-        # Reserve CD budget for already-sampled band roots (min(k+1, 2*n_band))
-        # so multi-dimensional saddles still reach step 5 under default budget=8.
         next_cd_evals = min(len(V_list) + 1, 2 * max(1, int(np.sum(evals_sub <= cd_hi))))
         if (
             (step_idx + 1) >= min_early_evals
@@ -856,10 +769,8 @@ def _stationary_first_order_probe_fast(
         if step_idx == max_probe_evals - 1:
             break
 
-        # WHY: For complex orbitals, explicitly evaluate the orthogonal
-        # quadrature direction i*v_seed as the 2nd Krylov basis vector so
-        # span{v_seed, i*v_seed} is strictly U(1) phase-covariant before any
-        # Davidson residual expansion or early stability exit.
+        # For complex orbitals, include i*v_seed as the second basis vector so
+        # span{v_seed, i*v_seed} is covariant under orbital phase rotations.
         if is_cplx and step_idx == 0 and pending_orth:
             u_im = _pop_orthogonal_seed(allow_basis_completion=False)
             if u_im is not None:
@@ -949,10 +860,8 @@ def _stationary_first_order_probe_fast(
                 cd_confirmed_unstable = True
                 break
         if cd_unverified and (not cd_confirmed_unstable):
-            # WHY: Never fall back to an unverified one-sided forward theta_0
-            # inside [cd_lo, cd_hi] when CD budget was exhausted before
-            # confirming an instability (e.g. a true minimum with negative
-            # O(eps) cubic forward bias and 0 remaining CD evaluations).
+            # Do not trust an unverified one-sided Ritz value inside [cd_lo, cd_hi]
+            # if the evaluation budget ended before central-difference confirmation.
             return False, float('nan'), mo_semi_list, mo_e_np_list, None, 0.0, n_evals, is_cplx
         if np.isfinite(best_theta):
             theta_0 = best_theta
@@ -1016,9 +925,7 @@ def _kernel(
         cput0 = ctx['cput0']
         is_restricted = not mf.istype('UHF')
 
-        # WHY: Defer MINAO dual-projector construction until the first actual
-        # stationary probe with positive evaluation budget (true on-demand
-        # behavior, avoiding unused O(N_ao^3) Gram memory when SCF never probes).
+        # Build the MINAO dual projector lazily on the first stationary probe.
         q_minao_gpu = None
         q_minao_built = False
         stat_probes_run = 0
@@ -1026,12 +933,12 @@ def _kernel(
         escapes_done = 0
 
         def _stationary_kick_and_handoff(
-            mo_semi_list, mo_e_np_list, v_unit_np, slope_0, theta_0,
-            is_cplx, on_step_verdict=None,
+            kick_entry, mo_e_np_list, v_unit_np, slope_0, theta_0, is_cplx,
         ):
-            # WHY: Check remaining iteration budget BEFORE running the escape
-            # line search so exhausting max_cycle never replaces the already-
-            # emitted stationary wavefunction or leaves stale mo_energy.
+            mo_semi_list = kick_entry.pop('mo_semi_list')
+            on_step_verdict = kick_entry.pop('on_step_verdict', None)
+            kick_entry.clear()
+            # Check remaining max_cycle budget before modifying the stationary state.
             rem = max_cycle - (state['diis_cycles'] + state['gdm_cycles'])
             if rem <= 0:
                 log.warn(
@@ -1115,7 +1022,7 @@ def _kernel(
             if not _can_handoff_to_gdm(occ_ord_np):
                 fk_kick_list = [fk_kick] if is_restricted else [fk_kick[0], fk_kick[1]]
                 bm_list = [best_mo] if is_restricted else [best_mo[0], best_mo[1]]
-                bm_semi, _, bm_e_np = _semicanonicalize_spin_list(bm_list, fk_kick_list, noccs, s1e_gpu=s1e)
+                bm_semi, bm_e_np = _semicanonicalize_spin_list(bm_list, fk_kick_list, noccs)
                 state['dm'] = best_dm
                 state['vhf'] = best_vhf
                 state['e_tot'] = best_e_k
@@ -1128,18 +1035,20 @@ def _kernel(
                 state['fock_raw'] = fk_kick
                 state['fock_last'] = fk_kick
                 state['final_chk_dumped'][0] = False
-                _reset_hybrid_diis(diis_obj, owned_diis, x_orth, best_e_k)
+                _reset_hybrid_diis(
+                    diis_obj, owned_diis, x_orth, best_e_k,
+                    isolate_corth=bool(callable(mf.callback) or callable(mf.check_convergence)),
+                )
                 return 'continue_diis', None
 
             state['final_chk_dumped'][0] = False
 
-            # Release saddle & intermediate kick AO buffers before post-escape GDM.
+            # Release saddle and intermediate kick AO buffers before post-escape GDM.
             state['dm_hist'].clear()
             state['f_hist'].clear()
             state['best_state'] = None
             prev_dm_entry = None
             if callable(mf.check_convergence) or callable(mf.callback):
-                # The stationary probe may have released the pre-kick density.
                 prev_dm_entry = state['dm']
                 if prev_dm_entry is None:
                     prev_dm_entry = asarray(mf.make_rdm1(state['mo_coeff'], state['mo_occ']))
@@ -1155,18 +1064,18 @@ def _kernel(
             pre_snap = None
             best_snap = None
             on_step_verdict = None
-            _release_owned_diis_buffers(diis_obj, owned_diis)
-            gdm_in = [best_mo, mo_e_semi, mo_occ_ord, fk_kick, best_vhf, prev_dm_entry]
             mo_t_list = mo_t = dm_t_tagged = dm_t = vhf_t = None
+            _release_owned_diis_buffers(diis_obj, owned_diis)
+            gdm_entry = {
+                'mo_coeff': best_mo, 'mo_energy': mo_e_semi, 'mo_occ': mo_occ_ord,
+                'fock': fk_kick, 'vhf': best_vhf, 'prev_dm_entry': prev_dm_entry,
+            }
             best_mo = mo_e_semi = mo_occ_ord = fk_kick = best_vhf = prev_dm_entry = None
             g_conv, g_etot, g_me, g_mc, g_mo, gc, fk_g, vhf_g, pending_gdm = _continue_with_gdm(
                 mf,
-                gdm_in.pop(0),
-                gdm_in.pop(0),
-                gdm_in.pop(0),
+                gdm_entry,
                 h1e,
                 s1e,
-                gdm_in.pop(0),
                 best_e_k,
                 rem,
                 conv_tol,
@@ -1182,17 +1091,14 @@ def _kernel(
                 log,
                 cycle_offset=state['diis_cycles'] + state['gdm_cycles'],
                 dump_chk=dump_chk,
-                vhf=gdm_in.pop(0),
                 x_orth=x_orth,
                 mf_diis=diis_obj,
-                fock_last=None,
                 t0=cput0,
                 defer_conv_emit=bool(probe_saddle),
                 return_details=True,
                 solver_tag='SSSCF',
                 final_chk_box=state['final_chk_dumped'],
                 prev_e_entry=float(e_saddle),
-                prev_dm_entry=gdm_in.pop(0),
             )
             state['scf_conv'] = bool(g_conv)
             state['e_tot'] = float(g_etot)
@@ -1234,9 +1140,6 @@ def _kernel(
                         cur_verdict(False)
                     return 'done'
 
-                # Release finished solver-owned trajectory and stationary dm/vhf
-                # buffers not read by hooks BEFORE allocating probe densities
-                # (preserving caller-supplied external mf.diis instances).
                 state['dm_hist'].clear()
                 state['f_hist'].clear()
                 state['best_state'] = None
@@ -1250,8 +1153,6 @@ def _kernel(
                     q_minao_gpu = _build_minao_dual_projector_fast(mol, s1e, x_orth)
                     q_minao_built = True
 
-                fk_in = [cur_fk]
-                cur_fk = None
                 unstable, th0, mo_semi_list, mo_e_np_list, v_unit_np, slope_0, nev, is_cplx = _stationary_first_order_probe_fast(
                     mf,
                     state['mo_coeff'],
@@ -1259,7 +1160,7 @@ def _kernel(
                     h1e,
                     s1e,
                     q_minao_gpu,
-                    fk_in.pop(0),
+                    cur_fk,
                     max_probe_evals=int(max_probe_evals),
                     min_probe_evals=min_probe_evals,
                     tau_pos_ha=tau_pos_ha,
@@ -1267,6 +1168,7 @@ def _kernel(
                     bg_floor=bg_floor,
                     **({'eps': probe_eps} if probe_eps is not None else {}),
                 )
+                cur_fk = None
                 if nev > 0:
                     stat_probes_run += 1
                     total_probe_evals += nev
@@ -1282,9 +1184,8 @@ def _kernel(
                         cur_verdict(False)
                     return 'done'
                 if not unstable:
-                    # WHY: Commit the physical semi-canonical orbitals and spectrum
-                    # already diagonalized on undamped fock_raw during the probe so
-                    # DIIS exits under diis_damp/BB2/ODA never return damped eigenvalues.
+                    # Commit semi-canonical orbitals and eigenvalues computed on
+                    # undamped fock_raw during the probe.
                     if (not cur_from_gdm) and mo_e_np_list is not None:
                         is_rest = not mf.istype('UHF')
                         nmo_s = int(mo_semi_list[0].shape[1])
@@ -1321,13 +1222,10 @@ def _kernel(
                     return 'done'
 
                 escapes_done += 1
-                semi_box = [mo_semi_list]
-                mo_semi_list = None
-                verdict_box = [cur_verdict]
-                cur_verdict = None
+                kick_entry = {'mo_semi_list': mo_semi_list, 'on_step_verdict': cur_verdict}
+                mo_semi_list = cur_verdict = None
                 act, next_pending = _stationary_kick_and_handoff(
-                    semi_box.pop(), mo_e_np_list, v_unit_np, slope_0, th0, is_cplx,
-                    on_step_verdict=verdict_box.pop(),
+                    kick_entry, mo_e_np_list, v_unit_np, slope_0, th0, is_cplx,
                 )
                 if act == 'reprobe_gdm':
                     if not callable(getattr(mf, 'callback', None)):
@@ -1351,11 +1249,9 @@ def _kernel(
 
         return _run_stationary_guard, _guard_stats, bool(probe_saddle)
 
-    dm0_box = [dm0]
-    dm0 = None
     return _shared_hybrid_kernel(
         mf,
-        dm0_box.pop(),
+        dm0,
         **hybrid_kwargs,
         break_symmetry=False,
         symmetry_seed=0.0,
@@ -1369,16 +1265,50 @@ class SSSCF(_HybridSCFBase):
     """First-order Saddle-Safe SCF (``SSSCF``) solver for molecular ``RHF/RKS``
     and ``UHF/UKS``.
 
-    Combines an ``ODIIS`` front-end and trajectory-secant curvature switching
-    (with kick-angle backtracking) into ``GDM``, followed by a ``MINAO``-projected
-    first-order Krylov stationary curvature screen. ``probe_saddle`` performs a
-    bounded ``max_probe_evals``-step Krylov screen with fast positive-curvature
-    early exit (default ``min_probe_evals=1, max_probe_evals=8``) rather than a
-    full-spectrum certification; on difficult open-shell transition-metal cases
-    where hidden negative modes lie orthogonal to the initial Krylov path, users
-    can raise ``min_probe_evals``/``max_probe_evals`` or call ``mf.stability()``.
+    Preserves initial symmetry during the ``ODIIS`` / ``GDM`` trajectory and
+    applies a bounded ``MINAO``-projected first-order Krylov curvature screen at
+    stationary points. Convergence tolerances, ``max_cycle``, ``diis_damp``,
+    ``level_shift``, ``chkfile``, and ``callback`` are read from ``self.mf``.
+    Call ``undo_ssscf()`` to recover ``self.mf`` before invoking ``Gradients()``
+    or ``Hessian()``; call ``mf.stability()`` to check local second-order
+    stability within a chosen perturbation space.
+    Attributes:
+        mf : gpu4pyscf.scf.hf.SCF
+            Underlying molecular RHF/RKS or UHF/UKS object.
+        probe_saddle : bool
+            Run the stationary Krylov curvature screen on convergence (default True).
+        max_probe_evals : int
+            Maximum ``get_veff`` evaluations per stationary screen (default 8).
+        min_probe_evals : int
+            Minimum Krylov directions evaluated before early stability exit (default 1).
+        tau_pos_ha : float
+            Perturbative Schur lower-bound margin in Hartree required for early
+            positive-curvature exit (default 0.020).
+        eig_stationary_tol : float
+            Curvature threshold in Hartree below which a stationary state is
+            treated as a saddle and kicked into GDM (default ``-1.5e-4``).
+        bg_floor : float
+            Background weight in ``(0, 1]`` retained outside the MINAO valence
+            subspace when preconditioning the probe seed (default 0.02).
+        probe_eps : float or None
+            Finite-difference orbital rotation step in radians; ``None`` uses
+            ``1e-3`` rad.
+        n_probes : int
+            Number of stationary curvature screens executed in the last ``kernel()`` call.
+        probe_evals : int
+            Total probe ``get_veff`` evaluations executed in the last ``kernel()`` call.
+        switched_to_gdm : bool
+            Whether the last ``kernel()`` call switched into GDM.
+        n_diis_cycles : int
+            Number of ODIIS cycles executed in the last ``kernel()`` call.
+        n_gdm_cycles : int
+            Number of GDM cycles executed in the last ``kernel()`` call.
     """
 
+    _keys = _HybridSCFBase._keys | {
+        'probe_saddle', 'max_probe_evals', 'min_probe_evals', 'tau_pos_ha',
+        'eig_stationary_tol', 'bg_floor', 'probe_eps', 'n_probes', 'probe_evals',
+    }
     _solver_name = 'SSSCF'
     _undo_method_name = 'undo_ssscf'
 
@@ -1405,12 +1335,10 @@ class SSSCF(_HybridSCFBase):
         return self.mf
 
     def kernel(self, dm0=None, dump_chk=True):
-        """Run SCF from an optional AO density and return the energy in Hartree."""
-        dm0_box = [dm0]
-        dm0 = None
+        """Run SCF from an optional AO density and return the total energy in Hartree."""
         e_tot, stats = _kernel(
             self.mf,
-            dm0_box.pop(),
+            dm0,
             dump_chk=dump_chk,
             **self._common_kernel_kwargs(),
             probe_saddle=self.probe_saddle,
@@ -1430,7 +1358,15 @@ class SSSCF(_HybridSCFBase):
 
 
 def ssscf(mf):
-    """Wrap a molecular ``RHF/RKS`` or ``UHF/UKS`` object in ``SSSCF`` (mirrors ``gdm(mf)``)."""
+    """Wrap a molecular ``RHF/RKS`` or ``UHF/UKS`` object in ``SSSCF``.
+
+    Args:
+        mf: Molecular GPU4PySCF RHF/RKS or UHF/UKS object.
+
+    Returns:
+        ``SSSCF`` solver wrapper. Call ``solver.undo_ssscf()`` before invoking
+        ``Gradients()`` or ``Hessian()``.
+    """
     if isinstance(mf, SSSCF):
         return mf
     return SSSCF(mf)

@@ -283,23 +283,18 @@ class UHF(hf.SCF):
             homo_b = mo_energy[1, e_idx_b[n_b-1]].item() if n_b > 0 else None
             lumo_a = mo_energy[0, e_idx_a[n_a]].item() if n_a < nmo else None
             lumo_b = mo_energy[1, e_idx_b[n_b]].item() if n_b < nmo else None
-            homo = max(h for h in (homo_a, homo_b) if h is not None)
-            lumo = min(l for l in (lumo_a, lumo_b) if l is not None)
+            homo = max(x for x in (homo_a, homo_b) if x is not None)
+            lumo = min(x for x in (lumo_a, lumo_b) if x is not None)
             gap = (lumo - homo) * HARTREE2EV
             self.scf_summary['gap'] = gap
             if self.verbose >= logger.INFO:
-                if homo_a is not None and lumo_a is not None:
-                    logger.info(self, 'alpha HOMO = %.12g  LUMO = %.12g', homo_a, lumo_a)
-                elif homo_a is not None:
-                    logger.info(self, 'alpha HOMO = %.12g  (no LUMO because of small basis) ', homo_a)
-                elif lumo_a is not None:
-                    logger.info(self, 'alpha              LUMO = %.12g', lumo_a)
-                if homo_b is not None and lumo_b is not None:
-                    logger.info(self, 'beta HOMO = %.12g  LUMO = %.12g', homo_b, lumo_b)
-                elif homo_b is not None:
-                    logger.info(self, 'beta HOMO = %.12g  (no LUMO because of small basis) ', homo_b)
-                elif lumo_b is not None:
-                    logger.info(self, 'beta               LUMO = %.12g', lumo_b)
+                for label, h_s, l_s in (('alpha', homo_a, lumo_a), ('beta', homo_b, lumo_b)):
+                    if h_s is not None and l_s is not None:
+                        logger.info(self, '%s HOMO = %.12g  LUMO = %.12g', label, h_s, l_s)
+                    elif h_s is not None:
+                        logger.info(self, '%s HOMO = %.12g  (no LUMO because of small basis) ', label, h_s)
+                    elif l_s is not None:
+                        logger.info(self, '%-5s              LUMO = %.12g', label, l_s)
                 if homo+1e-3 > lumo:
                     logger.warn(self, 'HOMO %.15g >= LUMO %.15g', homo, lumo)
                 else:

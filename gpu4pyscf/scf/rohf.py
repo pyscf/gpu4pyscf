@@ -185,9 +185,7 @@ class ROHF(hf.RHF):
 # To Get orbital energy in get_occ, we saved alpha and beta fock, because
 # Roothaan effective Fock cannot provide correct orbital energy with `eig`
 # TODO, check other treatment  J. Chem. Phys. 133, 141102
-        if isinstance(vhf, (tuple, list)):
-            vhf = cupy.stack(vhf)
-        fock_ab = h1e + vhf
+        fock_ab = h1e + (cupy.stack(vhf) if isinstance(vhf, (tuple, list)) else vhf)
         focka, fockb = fock_ab
         f = get_roothaan_fock((focka, fockb), dm, s1e)
         if cycle < 0 and diis is None:  # Not inside the SCF iteration
@@ -201,12 +199,11 @@ class ROHF(hf.RHF):
         dm_tot = dm[0] + dm[1]
         if damp_factor is not None:
             raise NotImplementedError('ROHF Fock-damping')
-        # The ODA energy derivative uses separate spin Focks, not the
-        # effective Roothaan matrix used by the Pulay extrapolation.
+        # Pass spin-resolved Fock matrices for ODA directional derivatives.
         if diis and cycle >= diis_start_cycle:
-            oda = dict(oda_dm=dm, oda_fock=fock_ab) if isinstance(diis, hf.diis.ODIIS) else {}
+            oda = dict(oda_dm=dm, oda_fock=fock_ab) if getattr(diis, 'needs_spin_fock', False) else {}
             f = diis.update(s1e, dm_tot, f, self, h1e, vhf, f_prev=fock_last, **oda)
-        elif diis and cycle >= 0 and hasattr(diis, 'record_raw_fock'):
+        elif diis and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
             diis.record_raw_fock(dm_tot, f, self, h1e, vhf, oda_dm=dm, oda_fock=fock_ab)
 
         if level_shift_factor is None:
@@ -264,7 +261,6 @@ class ROHF(hf.RHF):
 
 class HF1e(ROHF):
     def kernel(self, *args):
-        # Preserve the caller-selected DIIS instance before rejecting HF1e.
         from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
         _validate_direct_odiis_entry(self)
         logger.info(self, '\n')

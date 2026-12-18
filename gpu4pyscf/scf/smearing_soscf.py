@@ -936,7 +936,6 @@ def get_free_energy(mf, e_tot, mo_occ):
 def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
            conv_tol=1e-10, conv_tol_grad=None, max_cycle=50, dump_chk=True,
            callback=None, verbose=logger.NOTE):
-    # Reject unsupported ODIIS drivers before integral work or checkpoint writes.
     from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
     _validate_direct_odiis_entry(mf)
     log = logger.new_logger(mf, verbose)
@@ -1108,7 +1107,6 @@ class _CIAH_SOSCF_FON(_CIAH_SOSCF):
     }
 
     def kernel(self, mo_coeff=None, mo_occ=None, dm0=None):
-        # Reject unsupported ODIIS drivers before integral work or checkpoint writes.
         from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
         _validate_direct_odiis_entry(self)
         if mo_coeff is None: mo_coeff = self.mo_coeff
