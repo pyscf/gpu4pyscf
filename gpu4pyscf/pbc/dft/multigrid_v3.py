@@ -1549,6 +1549,171 @@ def _density_to_real_space(rhoG, tauG, Gv_bases, xctype, out=None):
     out[0] = ifft_in_place(work).real
     return out.reshape(nvar, -1)
 
+def get_xc_gradient_translational_invariance_error(rhoG_spin_list, tauG_spin_list, vxc_spin_list, Gv_bases, weight):
+    '''Compute max_d |sum_A dE_xc/dR_{A,d}| in G-space using O(ni.mesh) memory.'''
+    Gx, Gy, Gz = Gv_bases
+    assert len(rhoG_spin_list) == len(tauG_spin_list) == len(vxc_spin_list)
+    n_spin = len(rhoG_spin_list)
+    assert n_spin in (1,2)
+    ngrids = rhoG_spin_list[0].size
+
+    total_gradient_error = cp.zeros(3, dtype=np.float64)
+    for s in range(n_spin):
+        rhoG = rhoG_spin_list[s]
+        tauG = tauG_spin_list[s]
+        vxc = vxc_spin_list[s]
+        if isinstance(vxc, tuple):
+            vrhoG, vtauG = vxc
+        else:
+            vrhoG, vtauG = vxc, None
+
+        real_minus_i_rhoG_vrhoG = (vrhoG.conj() * rhoG).imag
+        total_gradient_error += Gx @ real_minus_i_rhoG_vrhoG.sum(axis=(1, 2)) + Gy @ real_minus_i_rhoG_vrhoG.sum(axis=(0, 2)) + Gz @ real_minus_i_rhoG_vrhoG.sum(axis=(0, 1))
+
+        if tauG is not None and vtauG is not None:
+            real_minus_i_tauG_vtauG = (vtauG.conj() * tauG).imag
+            total_gradient_error += Gx @ real_minus_i_tauG_vtauG.sum(axis=(1, 2)) + Gy @ real_minus_i_tauG_vtauG.sum(axis=(0, 2)) + Gz @ real_minus_i_tauG_vtauG.sum(axis=(0, 1))
+
+    total_gradient_error = cp.max(cp.abs(total_gradient_error)).get()
+    # The factor of 1/ngrids coming from unnormalized FFT factor
+    # The factor of 1/weight coming from the fact that both rhoG and vrhoG are scaled by weight already
+    total_gradient_error *= 1.0 / (ngrids * weight)
+    return float(total_gradient_error)
+
+def eval_xc_on_shifted_subgrids(ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+                                Gv_bases, weight, oversample_factor, with_stress=False):
+    '''
+    Evaluate XC energy, potential (in G-space), and optional stress on
+    oversample_factor^3 phase-shifted copies of ni.mesh. Mathematically identical to
+    an oversampled uniform XC grid, using only O(ni.mesh) memory.
+    '''
+    n_dm = len(rhoG_spin_list)
+    assert spin in (0,1)
+    assert n_dm == spin + 1
+    mesh = rhoG_spin_list[0].shape
+    ngrids = int(np.prod(mesh))
+    nvar = _xc_var_length(xctype)
+    oversampled_weight = weight / (oversample_factor ** 3)
+
+    gx = cp.fft.fftfreq(mesh[0], 1. / mesh[0])
+    gy = cp.fft.fftfreq(mesh[1], 1. / mesh[1])
+    gz = cp.fft.fftfreq(mesh[2], 1. / mesh[2])
+
+    density = cp.empty((n_dm, nvar, ngrids), dtype=np.float64)
+    rho_sf = cp.empty(ngrids, dtype=np.float64)
+    shifted_rho = cp.empty(mesh, dtype=np.complex128)
+    shifted_tau = cp.empty(mesh, dtype=np.complex128) if xctype == 'MGGA' else None
+    workspace_vxc = cp.empty(mesh, dtype=np.complex128)
+    phase = cp.empty(mesh, dtype=np.complex128)
+    vrhoG_accumulated = [cp.zeros(mesh, dtype=np.complex128) for _ in range(n_dm)]
+    vtauG_accumulated = [cp.zeros(mesh, dtype=np.complex128) for _ in range(n_dm)] if xctype == 'MGGA' else None
+
+    xc_energy_sum = 0.0
+    sigma = cp.zeros((3, 3), dtype=np.float64) if with_stress else None
+
+    for i_x in range(oversample_factor):
+        phase_x = cp.exp((2j * np.pi * i_x / (oversample_factor * mesh[0])) * gx)
+        for i_y in range(oversample_factor):
+            phase_y = cp.exp((2j * np.pi * i_y / (oversample_factor * mesh[1])) * gy)
+            phase_xy = phase_x[:, None] * phase_y[None, :]
+            for i_z in range(oversample_factor):
+                phase_z = cp.exp((2j * np.pi * i_z / (oversample_factor * mesh[2])) * gz)
+                cp.multiply(phase_xy[:, :, None], phase_z[None, None, :], out=phase)
+
+                for s in range(n_dm):
+                    cp.multiply(rhoG_spin_list[s], phase, out=shifted_rho)
+                    if xctype == 'MGGA':
+                        cp.multiply(tauG_spin_list[s], phase, out=shifted_tau)
+                    _density_to_real_space(shifted_rho, shifted_tau, Gv_bases, xctype, out=density[s])
+
+                density *= 1.0 / weight
+                rho_sf[:] = density[0,0].real
+                if n_dm == 2:
+                    rho_sf[:] += density[1,0].real
+
+                exc, vxc = ni.eval_xc_eff(
+                    xc_code, density if n_dm == 2 else density[0],
+                    deriv=1, xctype=xctype, spin=spin, inplace=not with_stress
+                )[:2]
+                xc_energy_sub = float(vec_dot(rho_sf, exc.ravel()).get()) * oversampled_weight
+                xc_energy_sum += xc_energy_sub
+                vxc *= oversampled_weight
+
+                if with_stress:
+                    sigma += xc_energy_sub * cp.eye(3)
+
+                    if xctype == 'GGA' or xctype == 'MGGA':
+                        # The response of grids wrt the lattice vectors introduces an
+                        # extra term r_t in the Vxc integral:
+                        #     integrate[(\nabla_s rho) Vxc[r] r_t] .
+                        # When applying _vxc_to_reciprocal_space to Vxc, the Fourier
+                        # transform also needs to be performed on r_t, leading to an
+                        # additional term in the integral:
+                        #     sigma_st ~ \sum_i (nabla_s rho) Vxc[r]_i \nabla_i r_t
+                        #                 = (nabla_s rho) Vxc[r]_t
+                        vxc = vxc.reshape(n_dm, nvar, ngrids)
+                        for s in range(n_dm):
+                            sigma -= cp.einsum('xg,yg->xy', density[s,1:4], vxc[s,1:4])
+
+                vxc = vxc.reshape(n_dm, nvar, *mesh)
+                cp.conj(phase, out=phase)
+                for s in range(n_dm):
+                    workspace_vxc.fill(0)
+                    vxc_sub = _vxc_to_reciprocal_space(vxc[s], workspace_vxc, Gv_bases, work=shifted_tau)
+                    if xctype == 'MGGA':
+                        vrhoG_accumulated[s] += vxc_sub[0] * phase
+                        vtauG_accumulated[s] += vxc_sub[1] * phase
+                    else:
+                        vrhoG_accumulated[s] += vxc_sub * phase
+
+    if xctype == 'MGGA':
+        vxc_out = [(vrhoG_accumulated[s], vtauG_accumulated[s]) for s in range(n_dm)]
+    else:
+        vxc_out = vrhoG_accumulated
+    return xc_energy_sum, vxc_out, sigma
+
+def eval_xc_on_adaptive_grid(ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+                             Gv_bases, weight, with_stress=False, log=None):
+    '''
+    Adaptively choose the phase-shifted sub-grid oversample factor using the exact
+    G-space translational-invariance residual, keeping O(ni.mesh) GPU memory.
+    '''
+    if not ni.adaptive_xc_oversample:
+        return eval_xc_on_shifted_subgrids(
+            ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+            Gv_bases, weight, 1, with_stress=with_stress
+        )
+
+    translational_invariance_threshold = ni.cell.precision
+
+    max_oversample_factor = max(1, int(ni.max_xc_oversample_factor))
+    start_oversample_factor = min(max(1, int(getattr(ni, '_adaptive_xc_oversample_factor', 1))), max_oversample_factor)
+
+    success = False
+    for oversample_factor in range(start_oversample_factor, max_oversample_factor + 1):
+        xc_energy_sum, vxc_spin_list, sigma = eval_xc_on_shifted_subgrids(
+            ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+            Gv_bases, weight, oversample_factor, with_stress=with_stress
+        )
+        translational_invariance_error = get_xc_gradient_translational_invariance_error(
+            rhoG_spin_list, tauG_spin_list, vxc_spin_list, Gv_bases, weight
+        )
+        if log is not None:
+            log.debug('Adaptive XC subgrid: factor=%d, translational_invariance_error=%.3e (tol=%.3e)',
+                      oversample_factor, translational_invariance_error, translational_invariance_threshold)
+        ni._adaptive_xc_oversample_factor = oversample_factor
+        if translational_invariance_error <= translational_invariance_threshold:
+            success = True
+            break
+
+    if not success:
+        raise RuntimeError(
+            f'Adaptive XC oversampling reached max_xc_oversample_factor={max_oversample_factor} '
+            f'with translational_invariance_error={translational_invariance_error:.3e} > '
+            f'threshold={translational_invariance_threshold:.3e}'
+        )
+    return xc_energy_sum, vxc_spin_list, sigma
+
 def _vxc_to_reciprocal_space(vxc, out, Gv_bases=None, work=None):
     '''
     Perform
@@ -1834,26 +1999,11 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         if (nvar+4)*ngrids*10 > get_avail_mem():
             dm_sc = None
 
-        density = cp.empty((nvar, ngrids))
-        _density_to_real_space(rhoG, tauG, Gv_bases, xctype, out=density)
-        # *(1./weight) because rhoR is scaled by weight in _eval_density. If
-        # computing rhoR with IFFT, the weight factor is not needed.
-        density *= 1/weight
-
-        if dm_sc is None:
-            tauG = None
-        rho_sf = ndarray(ngrids, dtype=np.float64, buffer=tauG)
-        rho_sf[:] = density[0].real
-        t0 = log.timer_debug1("density", *t0)
-
-        # eval_xc_eff supports float64 only
-        xc_for_energy, xc_for_fock = ni.eval_xc_eff(
-            xc_code, density, deriv=1, xctype=xctype, spin=0, inplace=True)[:2]
-
-        xc_for_fock = xc_for_fock.reshape(nvar, *mesh)
-
-        xc_energy_sum = float(vec_dot(rho_sf, xc_for_energy).get()) * weight
-        xc_for_energy = density = rho_sf = None
+        xc_energy_sum, vxc_spin_list, _ = eval_xc_on_adaptive_grid(
+            ni, xc_code, xctype, 0, [rhoG], [tauG],
+            Gv_bases, weight, with_stress=False, log=log)
+        xc_for_fock = vxc_spin_list[0]
+        tauG = None
         log.debug("Multigrid exc %s  nelec %s", xc_energy_sum, n_electrons)
         t0 = log.timer_debug1("eval_xc_eff", *t0)
 
@@ -1861,17 +2011,14 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
             ecoul, coulomb_on_g_mesh = _get_coulomb_in_place(cell, rhoG, Gv_bases)
             ecoul = (.5 / vol) * float(ecoul.get())
             log.debug('Multigrid Coulomb energy %s', ecoul)
+            if isinstance(xc_for_fock, tuple): # rho and tau
+                xc_for_fock[0][:] += coulomb_on_g_mesh
+            else:
+                xc_for_fock += coulomb_on_g_mesh
+            coulomb_on_g_mesh = None
         else:
             ecoul = None
-            coulomb_on_g_mesh = rhoG
-            coulomb_on_g_mesh.fill(0)
         rhoG = None
-
-        xc_for_fock *= weight
-        # Now xc_for_fock represents xc on G space
-        xc_for_fock = _vxc_to_reciprocal_space(
-            xc_for_fock, coulomb_on_g_mesh, Gv_bases, work=tauG)
-        coulomb_on_g_mesh = tauG = None
 
     if kpts_band is None:
         veff = _eval_xc_mat(ni, xc_for_fock, out=dm_sc)
@@ -1957,53 +2104,28 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     if (2*nvar+4)*ngrids*10 > get_avail_mem():
         dm_sc = [None, None]
 
-    density = cp.empty((2, nvar, ngrids))
-    _density_to_real_space(rhoG , tauG , Gv_bases, xctype, out=density[0])
-    _density_to_real_space(rhoGb, tauGb, Gv_bases, xctype, out=density[1])
-    rhoG += rhoGb # rhoG now stores the spin-free density
-    # release tauG's memory, keep rhoG. rhoG will be used as the workspace for
-    # _get_coulomb_in_place
-    tauG = tauGb = None
-
-    # *(1./weight) because rhoR is scaled by weight in _eval_density. If
-    # computing rhoR with IFFT, the weight factor is not needed.
-    density *= 1./weight
-
-    rho_sf = ndarray(ngrids, dtype=np.float64, buffer=rhoGb)
-    rho_sf[:] = density[0,0].real
-    rho_sf[:] += density[1,0].real
-    t0 = log.timer_debug1("density", *t0)
-
-    # eval_xc_eff supports float64 only
-    xc_for_energy, xc_for_fock = ni.eval_xc_eff(
-        xc_code, density, deriv=1, xctype=xctype, spin=1, inplace=True)[:2]
-
-    xc_for_fock = xc_for_fock.reshape(2, nvar, *mesh)
-
-    xc_energy_sum = float(vec_dot(rho_sf, xc_for_energy).get()) * weight
-    xc_for_energy = density = rho_sf = None
+    xc_energy_sum, (vxc_a, vxc_b), _ = eval_xc_on_adaptive_grid(
+        ni, xc_code, xctype, 1, [rhoG, rhoGb], [tauG, tauGb],
+        Gv_bases, weight, with_stress=False, log=log)
+    rhoG += rhoGb
+    rhoGb = tauG = tauGb = None
     log.debug("Multigrid exc %s  nelec %s", xc_energy_sum, n_electrons)
     t0 = log.timer_debug1("eval_xc_eff", *t0)
 
-    xc_for_fock *= weight
-    coulomb_a, coulomb_b = rhoG, rhoGb
     if with_j:
         ecoul, coulomb_a = _get_coulomb_in_place(cell, rhoG, Gv_bases)
         ecoul = (.5 / vol) * float(ecoul.get())
         log.debug('Multigrid Coulomb energy %s', ecoul)
-        coulomb_b[:] = coulomb_a
+        if isinstance(vxc_a, tuple): # rho and tau
+            vxc_a[0][:] += coulomb_a
+            vxc_b[0][:] += coulomb_a
+        else:
+            vxc_a += coulomb_a
+            vxc_b += coulomb_a
+        coulomb_a = None
     else:
         ecoul = None
-        coulomb_a.fill(0)
-        coulomb_b.fill(0)
-    rhoG = rhoGb = None
-
-    # maximum memory usage = (2,nvar,ngrids) float64s + 3(or 4 for MGGA)*ngrids complex128s
-    # The 3*ngrids complex128s consist of coulomb_a, coulomb_b and the
-    # workspace required by _vxc_to_reciprocal_space.
-    vxc_a = _vxc_to_reciprocal_space(xc_for_fock[0], coulomb_a, Gv_bases)
-    vxc_b = _vxc_to_reciprocal_space(xc_for_fock[1], coulomb_b, Gv_bases)
-    xc_for_fock = coulomb_a = coulomb_b = None # release memory
+    rhoG = None
 
     if kpts_band is None:
         # dm_sc and the output have the shape shape. Reuse its memory.
@@ -2081,6 +2203,12 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
     #   optimization to avoid discontinuities in the computed forces and stress.
     allow_mesh_reduction = False
 
+    # Adaptively oversample the real-space XC evaluation via phase-shifted
+    # sub-grids when the G-space translational-invariance residual exceeds
+    # cell.precision. Disabled by default to match standard uniform-grid behavior.
+    adaptive_xc_oversample = False
+    max_xc_oversample_factor = 4
+
     def __init__(self, cell):
         self.reset(cell)
         self._mesh = None
@@ -2106,6 +2234,7 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         self._wrap_Ls = None
         self._lattice_vectors = None
         self._reciprocal_lattice_vectors = None
+        self._adaptive_xc_oversample_factor = 1
         return self
 
     def build(self, bvkmesh=None, xctype='MGGA'):
@@ -2474,6 +2603,7 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
 
         Gv_bases = _get_Gv_bases(mesh, cell.reciprocal_vectors())
 
+        vxc_spin_list = None
         grad_sigma = cp.zeros([cell.natm+3, 3])
         sigma = grad_sigma[-3:]
         if xctype == 'HF':
@@ -2482,61 +2612,29 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
                 dm_sc = dm_sc[0] + dm_sc[1]
                 n_dm = 1
             rhoG, tauG = _eval_density(self, dm_sc)
-            vxc = cp.zeros(ngrids)
-
-        elif n_dm == 1: # RHF
-            assert spin is None or spin == 0
-            rhoG, tauG = _eval_density(self, dm_sc, with_tau=xctype=='MGGA')
-            density = _density_to_real_space(rhoG, tauG, Gv_bases, xctype)
-            spin = 0
-
-            density *= 1/weight
-            rho_sf = ndarray(ngrids, dtype=np.float64, buffer=tauG)
-            rho_sf[:] = density[0].real
-
-        else: # UHF
-            assert spin is None or spin == 1
-            rhoG , tauG  = _eval_density(self, dm_sc[0], with_tau=xctype=='MGGA')
-            rhoGb, tauGb = _eval_density(self, dm_sc[1], with_tau=xctype=='MGGA')
-            density = cp.empty((2, nvar, ngrids))
-            _density_to_real_space(rhoG , tauG , Gv_bases, xctype, out=density[0])
-            _density_to_real_space(rhoGb, tauGb, Gv_bases, xctype, out=density[1])
-            rhoG += rhoGb
-            rhoGb = tauGb = None
-            spin = 1
-
-            density *= 1/weight
-            rho_sf = ndarray(ngrids, dtype=np.float64, buffer=tauG)
-            rho_sf[:] = density[0,0].real
-            rho_sf[:] += density[1,0].real
-        t0 = log.timer_debug1("density", *t0)
-
-        if xctype != 'HF':
-            exc, vxc = self.eval_xc_eff(
-                xc_code, density, deriv=1, xctype=xctype, spin=spin)[:2]
-            vxc *= weight
+            vxc = cp.zeros((1, 1, *mesh))
+        else:
+            if n_dm == 1:
+                assert spin is None or spin == 0
+                rhoG, tauG = _eval_density(self, dm_sc, with_tau=xctype=='MGGA')
+                spin = 0
+                _, vxc_spin_list, sigma_xc = eval_xc_on_adaptive_grid(
+                    self, xc_code, xctype, spin, [rhoG], [tauG],
+                    Gv_bases, weight, with_stress=True, log=log
+                )
+            else:
+                assert spin is None or spin == 1
+                rhoG , tauG  = _eval_density(self, dm_sc[0], with_tau=xctype=='MGGA')
+                rhoGb, tauGb = _eval_density(self, dm_sc[1], with_tau=xctype=='MGGA')
+                spin = 1
+                _, vxc_spin_list, sigma_xc = eval_xc_on_adaptive_grid(
+                    self, xc_code, xctype, spin, [rhoG, rhoGb], [tauG, tauGb],
+                    Gv_bases, weight, with_stress=True, log=log
+                )
+                rhoG += rhoGb
+                rhoGb = tauGb = None
+            sigma += sigma_xc
             t0 = log.timer_debug1("eval_xc_eff", *t0)
-
-            # grid weight response
-            sigma += vec_dot(rho_sf, exc.ravel()) * weight * cp.eye(3)
-
-        if xctype == 'GGA' or xctype == 'MGGA':
-            # The response of grids wrt the lattice vectors introduces an
-            # extra term r_t in the Vxc integral:
-            #     integrate[(\nabla_s rho) Vxc[r] r_t] .
-            # When applying _vxc_to_reciprocal_space to Vxc, the Fourier
-            # transform also needs to be performed on r_t, leading to an
-            # additional term in the integral:
-            #     sigma_st ~ \sum_i (nabla_s rho) Vxc[r]_i \nabla_i r_t
-            #                 = (nabla_s rho) Vxc[r]_t
-            vxc = vxc.reshape(n_dm, nvar, ngrids)
-            density = density.reshape(n_dm, nvar, ngrids)
-            for s in range(n_dm):
-                sigma -= cp.einsum('xg,yg->xy', density[s,1:4], vxc[s,1:4])
-
-        vxc = vxc.reshape(n_dm, nvar, *mesh)
-
-        density = exc = rho_sf = None
 
         coulomb_on_g_mesh = cp.zeros_like(rhoG)
         if with_nuc:
@@ -2578,7 +2676,27 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
             fft_buckets = _partition_ke_for_fft(
                 self, bas_ij_idx, init_ke, self.ke_cutoff, precision, xctype, log)
 
-        if n_dm == 1: # RHF
+        if vxc_spin_list is not None:
+            if n_dm == 1:
+                vxc = vxc_spin_list[0]
+                if isinstance(vxc, tuple): # rho and tau
+                    vxc[0][:] += coulomb_on_g_mesh
+                else:
+                    vxc += coulomb_on_g_mesh
+                coulomb_on_g_mesh = None
+                grad_sigma += _eval_gradients(self, dm_sc, vxc, fft_buckets)
+            else:
+                vxc_a, vxc_b = vxc_spin_list
+                if isinstance(vxc_a, tuple): # rho and tau
+                    vxc_a[0][:] += coulomb_on_g_mesh
+                    vxc_b[0][:] += coulomb_on_g_mesh
+                else:
+                    vxc_a += coulomb_on_g_mesh
+                    vxc_b += coulomb_on_g_mesh
+                coulomb_on_g_mesh = None
+                grad_sigma += _eval_gradients(self, dm_sc[0], vxc_a, fft_buckets)
+                grad_sigma += _eval_gradients(self, dm_sc[1], vxc_b, fft_buckets)
+        elif n_dm == 1: # RHF
             vxc = _vxc_to_reciprocal_space(vxc[0], coulomb_on_g_mesh, Gv_bases)
             grad_sigma += _eval_gradients(self, dm_sc, vxc, fft_buckets)
         else:
