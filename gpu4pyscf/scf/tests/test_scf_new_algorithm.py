@@ -711,6 +711,9 @@ class TestSSSCFFastE2E(unittest.TestCase):
         mol_h2m = gto.M(atom='H 0 0 0; H 0 0 1.5', basis='6-31g', charge=1, spin=-1, verbose=0)
         mf_od = scf.UHF(mol_h2m)
         mf_od.chkfile = None
+        # The orbital-energy gap is first order in orbital rotation, so the implicit
+        # grad gate sqrt(conv_tol) must be tight enough to resolve 6 decimals in eV.
+        mf_od.conv_tol = 1e-12
         scf.odiis(mf_od).kernel()
         me_od = cp.asnumpy(mf_od.mo_energy)
         occ_od = cp.asnumpy(mf_od.mo_occ)
@@ -721,15 +724,17 @@ class TestSSSCFFastE2E(unittest.TestCase):
 
         mf_d = scf.UHF(mol_h2m)
         mf_d.chkfile = None
+        mf_d.conv_tol = 1e-12
         cb_gaps = []
         mf_d.callback = lambda env: cb_gaps.append(float(env['mf'].scf_summary['gap']))
         scf.ssscf_fast(mf_d).kernel()
         self.assertTrue(mf_d.converged)
         self.assertTrue(cb_gaps and all(g >= 0.0 for g in cb_gaps) and cb_gaps[-1] > 10.0)
-        self.assertAlmostEqual(mf_d.scf_summary['gap'], exp_gap_od, places=5)
+        self.assertAlmostEqual(mf_d.scf_summary['gap'], exp_gap_od, places=6)
 
         mf_g = scf.UHF(mol_h2m)
         mf_g.chkfile = None
+        mf_g.conv_tol = 1e-12
         sv_g = scf.ssscf_fast(mf_g)
         sv_g.step_limit = 1
         sv_g.kernel()
