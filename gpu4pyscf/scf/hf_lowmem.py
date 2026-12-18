@@ -101,9 +101,8 @@ def kernel(mf, dm0=None, conv_tol=1e-10, conv_tol_grad=None,
         # the input matrices. The input can be overwritten so as to reduce GPU
         # memory footprint.
         mf_diis.Corth = x_orth
-        if hf._can_own_diis_corth(mf, mf_diis, callback=callback):
-            mf_diis._corth_driver_owned = True
-            mf_diis._corth_obj = mf_diis.Corth
+        if isinstance(mf_diis, diis.CDIIS) and not (callback or mf.check_convergence):
+            mf_diis._corth_obj = x_orth
     else:
         mf_diis = None
 

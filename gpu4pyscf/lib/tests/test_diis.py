@@ -12,10 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import unittest
 import numpy as np
 import cupy as cp
 from gpu4pyscf.lib.diis import DIIS
+
+def test_difference_warmup():
+    for incore in (True, False):
+        diis = DIIS(incore=incore)
+        diis.min_space = 2
+        diis.update(cp.array([1.]))
+        first = diis.update(cp.array([.5]))
+        second = diis.update(cp.array([.25]))
+        # Adjacent differences -.5 and -.25 give Pulay weights (-1, 2).
+        np.testing.assert_allclose(cp.asnumpy(first), [.5], atol=1e-14)
+        np.testing.assert_allclose(cp.asnumpy(second), [0.], atol=1e-14)
+
+def test_fixed_window():
+    errors = cp.eye(7)
+    for incore in (True, False):
+        diis = DIIS(incore=incore)
+        for space in (3, 1):
+            diis.reset()
+            diis.space = space
+            for i, err in enumerate(errors, 1):
+                out = diis.update(cp.array([float(i)]), xerr=err)
+                # Orthogonal unit errors give equal weights in the live window.
+                expected = i - (min(i, space) - 1) / 2
+                np.testing.assert_allclose(cp.asnumpy(out), [expected], atol=1e-14)
 
 def test_on_gpu():
     diis = DIIS()

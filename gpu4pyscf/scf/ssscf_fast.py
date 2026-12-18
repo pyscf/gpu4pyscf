@@ -43,7 +43,6 @@ Overview (strictly first-order; zero 2nd-order response / stability calls):
 """
 
 from contextlib import contextmanager
-import inspect
 import math
 import numpy as np
 from scipy.linalg import expm
@@ -52,9 +51,10 @@ from pyscf.data.nist import HARTREE2EV
 from pyscf.scf import chkfile
 from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.lib.cupy_helper import (
-    CPArrayWithTag, asarray, eigh as gpu_eigh, get_avail_mem, tag_array,
+    asarray, eigh as gpu_eigh, get_avail_mem, tag_array,
 )
-from gpu4pyscf.scf import diis as diis_mod
+from gpu4pyscf.scf import diis as diis_mod, hf, uhf
+from gpu4pyscf.scf.odiis import _validate_mf
 
 __all__ = ['SSSCF_FAST', 'ssscf_fast']
 
@@ -203,7 +203,7 @@ def _restore_vhf_to_gpu(vhf, _shared=None):
 
 
 def _snapshot_best_state(mf, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot, to_host=False):
-    copy_solv = True if to_host else (not _is_native_replacing_solvent(getattr(mf, 'with_solvent', None), mf=mf))
+    copy_solv = to_host or not _is_native_replacing_solvent(mf)
     mf_snap = _snapshot_mf_state(mf, to_host=to_host, copy_arrays=copy_solv)
     # Share the single copied solvent potential when vhf.v_solvent aliases
     # mf.with_solvent.v (native PCM/SMD contract), saving 288 MB copy/D2H.
@@ -232,10 +232,6 @@ def _offload_best_state_to_host(best_state):
     mc_b, me_b, mo_b, fk_b, vhf_b, e_b, snap_b = best_state
     shared = None
     if isinstance(snap_b, dict):
-        fixed_keys = globals().get(
-            '_FIXED_SOLVENT_INTERMEDIATES',
-            ('S', 'D', 'A', 'K_LU', 'K_LU_pivot', 'f_epsilon'),
-        )
         new_snap = dict(snap_b)
         off_keys = set(new_snap.get('_host_gpu_keys', ()))
         off_inter = set(new_snap.get('_host_gpu_inter_keys', ()))
@@ -251,7 +247,7 @@ def _offload_best_state_to_host(best_state):
         if isinstance(inter, dict):
             new_inter = {}
             for k, v in inter.items():
-                if (k not in fixed_keys) and isinstance(v, cp.ndarray):
+                if k not in _FIXED_SOLVENT_INTERMEDIATES and isinstance(v, cp.ndarray):
                     new_inter[k] = _copy_array_for_storage(v, to_host=True)
                     off_inter.add(k)
                 else:
@@ -297,161 +293,17 @@ def _restore_best_state(mf, best_state):
     )
 
 
-def _is_unmodified_builtin_func(fn, mod_name, qualname):
-    return diis_mod._is_unmodified_builtin_func(fn, mod_name, qualname)
-
-
-def _is_native_get_grad(mf):
-    """Return True iff ``mf.get_grad`` resolves to unmodified built-in RHF/UHF ``get_grad``."""
-    if 'get_grad' in getattr(mf, '__dict__', {}):
-        return False
-    for cls in type(mf).__mro__:
-        if 'get_grad' in cls.__dict__:
-            raw = cls.__dict__['get_grad']
-            fn = raw.__func__ if isinstance(raw, staticmethod) else raw
-            if mf.istype('UHF'):
-                return _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.uhf', 'UHF.get_grad')
-            return _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.hf', 'get_grad')
-    return False
-
-
-def _is_native_replacing_solvent(ws, mf=None):
-    """Return True only when ``ws`` is an unmodified built-in GPU PCM/SMD object
-    whose ``kernel``/``_get_vind`` strictly replace ``e``, ``v``, and
-    ``_intermediates`` entries by assignment, AND (when ``mf`` is provided)
-    ``mf`` uses unmodified built-in SCF/2e/energy hooks that cannot mutate
-    ``ws`` buffers in place during trial evaluations."""
+def _is_native_replacing_solvent(mf):
+    """PCM and SMD replace the reaction field rather than modifying it in place."""
+    ws = getattr(mf, 'with_solvent', None)
     if ws is None:
         return False
-    import sys
-    pcm_mod = sys.modules.get('gpu4pyscf.solvent.pcm')
-    smd_mod = sys.modules.get('gpu4pyscf.solvent.smd')
-    pcm_cls = getattr(pcm_mod, 'PCM', None) if pcm_mod is not None else None
-    smd_cls = getattr(smd_mod, 'SMD', None) if smd_mod is not None else None
-    ws_cls = type(ws)
-    if ws_cls is None or (ws_cls is not pcm_cls and ws_cls is not smd_cls):
-        return False
-    ws_dict = getattr(ws, '__dict__', {})
-    if 'kernel' in ws_dict or '_get_vind' in ws_dict:
-        return False
-    if not (
-        _is_unmodified_builtin_func(getattr(ws_cls, 'kernel', None), 'gpu4pyscf.solvent.pcm', 'PCM.kernel')
-        and _is_unmodified_builtin_func(getattr(ws_cls, '_get_vind', None), 'gpu4pyscf.solvent.pcm', 'PCM._get_vind')
-    ):
-        return False
-    if mf is None:
-        return True
-    mf_dict = getattr(mf, '__dict__', {})
-    if any(
-        k in mf_dict
-        for k in ('get_veff', 'get_fock', 'get_j', 'get_k', 'get_jk', 'energy_elec', 'energy_tot', 'energy_nuc', 'make_rdm1')
-    ):
-        return False
-    wdf = getattr(mf, 'with_df', None)
-    if wdf is not None:
-        if 'get_jk' in getattr(wdf, '__dict__', {}) or not (
-            _is_unmodified_builtin_func(getattr(type(wdf), 'get_jk', None), 'gpu4pyscf.df.df', 'DF.get_jk')
-            or _is_unmodified_builtin_func(getattr(type(wdf), 'get_jk', None), 'pyscf.df.df', 'DF.get_jk')
-        ):
-            return False
-    from gpu4pyscf.scf.hf import _is_native_get_fock
-    if not _is_native_get_fock(mf):
-        return False
-    for attr_nm, specs_attr in (
-        ('energy_tot', (('gpu4pyscf.scf.hf', 'energy_tot'), ('pyscf.scf.hf', 'energy_tot'))),
-        ('energy_nuc', (('gpu4pyscf.scf.hf', 'SCF.energy_nuc'), ('pyscf.scf.hf', 'SCF.energy_nuc'))),
-        (
-            'make_rdm1',
-            (
-                ('gpu4pyscf.scf.hf', 'SCF.make_rdm1'),
-                ('gpu4pyscf.scf.uhf', 'UHF.make_rdm1'),
-                ('gpu4pyscf.scf.rohf', 'ROHF.make_rdm1'),
-                ('pyscf.scf.hf', 'SCF.make_rdm1'),
-                ('pyscf.scf.uhf', 'UHF.make_rdm1'),
-                ('pyscf.scf.rohf', 'ROHF.make_rdm1'),
-            ),
-        ),
-        (
-            'get_j',
-            (
-                ('gpu4pyscf.df.df_jk', '_DFHF.get_j'),
-                ('gpu4pyscf.scf.hf', 'SCF.get_j'),
-                ('pyscf.df.df_jk', '_DFHF.get_j'),
-                ('pyscf.scf.hf', 'SCF.get_j'),
-            ),
-        ),
-        (
-            'get_k',
-            (
-                ('gpu4pyscf.df.df_jk', '_DFHF.get_k'),
-                ('gpu4pyscf.scf.hf', 'SCF.get_k'),
-                ('pyscf.df.df_jk', '_DFHF.get_k'),
-                ('pyscf.scf.hf', 'SCF.get_k'),
-            ),
-        ),
-        (
-            'get_jk',
-            (
-                ('gpu4pyscf.df.df_jk', '_DFHF.get_jk'),
-                ('gpu4pyscf.scf.hf', 'SCF.get_jk'),
-                ('gpu4pyscf.scf.rohf', 'ROHF.get_jk'),
-                ('pyscf.df.df_jk', '_DFHF.get_jk'),
-                ('pyscf.scf.hf', 'SCF.get_jk'),
-                ('pyscf.scf.rohf', 'ROHF.get_jk'),
-            ),
-        ),
-    ):
-        for cls in type(mf).__mro__:
-            if attr_nm in cls.__dict__:
-                fn_a = cls.__dict__[attr_nm]
-                if not any(_is_unmodified_builtin_func(fn_a, m, q) for m, q in specs_attr):
-                    return False
-                break
-    veff_specs = (
-        ('gpu4pyscf.df.df_jk', '_DFHF.get_veff'),
-        ('gpu4pyscf.dft.rks', 'get_veff'),
-        ('gpu4pyscf.dft.uks', 'get_veff'),
-        ('gpu4pyscf.dft.roks', 'ROKS.get_veff'),
-        ('gpu4pyscf.dft.rkspu', 'get_veff'),
-        ('gpu4pyscf.dft.ukspu', 'get_veff'),
-        ('gpu4pyscf.scf.hf', 'get_veff'),
-        ('gpu4pyscf.scf.uhf', 'UHF.get_veff'),
-        ('gpu4pyscf.scf.rohf', 'ROHF.get_veff'),
-    )
-    saw_solv_veff = False
-    base_veff_ok = False
-    for cls in type(mf).__mro__:
-        if 'get_veff' in cls.__dict__:
-            fn = cls.__dict__['get_veff']
-            if not saw_solv_veff and _is_unmodified_builtin_func(
-                fn, 'gpu4pyscf.solvent._attach_solvent', 'SCFWithSolvent.get_veff'
-            ):
-                saw_solv_veff = True
-                continue
-            base_veff_ok = saw_solv_veff and any(_is_unmodified_builtin_func(fn, m, q) for m, q in veff_specs)
-            break
-    if not base_veff_ok:
-        return False
-    eelec_specs = (
-        ('gpu4pyscf.dft.rks', 'energy_elec'),
-        ('gpu4pyscf.dft.uks', 'energy_elec'),
-        ('gpu4pyscf.dft.rkspu', 'energy_elec'),
-        ('gpu4pyscf.dft.ukspu', 'energy_elec'),
-        ('gpu4pyscf.scf.hf', 'energy_elec'),
-        ('gpu4pyscf.scf.uhf', 'energy_elec'),
-        ('gpu4pyscf.scf.rohf', 'ROHF.energy_elec'),
-    )
-    saw_solv_ee = False
-    for cls in type(mf).__mro__:
-        if 'energy_elec' in cls.__dict__:
-            fn = cls.__dict__['energy_elec']
-            if not saw_solv_ee and _is_unmodified_builtin_func(
-                fn, 'gpu4pyscf.solvent._attach_solvent', 'SCFWithSolvent.energy_elec'
-            ):
-                saw_solv_ee = True
-                continue
-            return saw_solv_ee and any(_is_unmodified_builtin_func(fn, m, q) for m, q in eelec_specs)
-    return False
+    from gpu4pyscf.solvent import pcm, smd
+    from gpu4pyscf.solvent._attach_solvent import SCFWithSolvent
+    return (type(ws) in (pcm.PCM, smd.SMD)
+            and 'kernel' not in vars(ws) and '_get_vind' not in vars(ws)
+            and getattr(mf.get_veff, '__func__', None) is SCFWithSolvent.get_veff
+            and 'get_fock' not in vars(mf) and 'energy_tot' not in vars(mf))
 
 
 def _snapshot_mf_state(mf, to_host=False, copy_arrays=True):
@@ -460,10 +312,6 @@ def _snapshot_mf_state(mf, to_host=False, copy_arrays=True):
     fixed cavity matrices. When ``copy_arrays=False`` (safe for native GPU
     PCM/SMD whose ``_get_vind`` strictly replaces attributes/dict entries),
     existing references are preserved without copying AO solvent matrices."""
-    fixed_keys = globals().get(
-        '_FIXED_SOLVENT_INTERMEDIATES',
-        ('S', 'D', 'A', 'K_LU', 'K_LU_pivot', 'f_epsilon'),
-    )
     snap = {}
     if hasattr(mf, 'scf_summary') and isinstance(mf.scf_summary, dict):
         snap['scf_summary'] = dict(mf.scf_summary)
@@ -488,7 +336,7 @@ def _snapshot_mf_state(mf, to_host=False, copy_arrays=True):
             off_inter = set()
             ws_inter = {}
             for k, v in inter.items():
-                if k in fixed_keys:
+                if k in _FIXED_SOLVENT_INTERMEDIATES:
                     ws_inter[k] = v
                 elif to_host and isinstance(v, cp.ndarray):
                     ws_inter[k] = _copy_array_for_storage(v, to_host=True)
@@ -528,7 +376,7 @@ def _restore_mf_state(mf, snap):
 
 @contextmanager
 def _preserve_mf_state(mf):
-    copy_arr = not _is_native_replacing_solvent(getattr(mf, 'with_solvent', None), mf=mf)
+    copy_arr = not _is_native_replacing_solvent(mf)
     snap = _snapshot_mf_state(mf, copy_arrays=copy_arr)
     try:
         yield
@@ -559,7 +407,7 @@ def _has_nonzero_level_shift(level_shift):
     return float(level_shift) != 0.0
 
 
-def _init_hybrid_diis(mf, diis_space, x_orth, e_tot, s1e=None):
+def _init_hybrid_diis(mf, diis_space, x_orth, e_tot, s1e):
     """Initialize or reuse ODIIS for hybrid SCF kernels.
 
     WHY: Respects caller-supplied external ODIIS instances (preserving their
@@ -572,25 +420,21 @@ def _init_hybrid_diis(mf, diis_space, x_orth, e_tot, s1e=None):
     if not mf_diis:
         return None, False
     if isinstance(mf_diis, diis_mod.ODIIS):
-        from gpu4pyscf.scf.hf import _refresh_diis_corth
-        _refresh_diis_corth(mf_diis, x_orth, s1e)
+        hf._refresh_diis_corth(mf_diis, x_orth, s1e)
         mf_diis.begin_trajectory(float(e_tot))
         return mf_diis, False
-    from gpu4pyscf.scf.hf import _has_custom_diis_space
     diis_obj = diis_mod.ODIIS(mf, getattr(mf, 'diis_file', None))
     diis_obj.space = int(diis_space)
     diis_obj._auto_space = (
-        (not _has_custom_diis_space(mf))
+        (not hf._has_custom_diis_space(mf))
         and int(diis_space) == int(diis_mod.ODIIS.default_space)
     )
     diis_obj.rollback = getattr(mf, 'diis_space_rollback', False)
     diis_obj.damp = getattr(mf, 'diis_damp', 0)
-    from gpu4pyscf.scf.hf import _can_own_diis_corth
-    can_own_c = _can_own_diis_corth(mf, diis_obj, callback=getattr(mf, 'callback', None))
-    diis_obj.Corth = x_orth if can_own_c else cp.asarray(x_orth).copy()
-    if can_own_c:
-        diis_obj._corth_driver_owned = True
-        diis_obj._corth_obj = diis_obj.Corth
+    if mf.callback or mf.check_convergence:
+        diis_obj.Corth = x_orth.copy()
+    else:
+        diis_obj.Corth = diis_obj._corth_obj = x_orth
     diis_obj._e0 = float(e_tot)
     return diis_obj, True
 
@@ -598,36 +442,18 @@ def _init_hybrid_diis(mf, diis_space, x_orth, e_tot, s1e=None):
 def _reset_hybrid_diis(diis_obj, owned_diis, x_orth, e_tot):
     """Restart after an orbital jump without discarding caller-owned Pulay history."""
     if owned_diis:
-        diis_obj.reset()
-        # Hooks must not be able to mutate the eigensolver's orthogonalizer.
-        if diis_obj._corth_driver_owned:
-            diis_obj.Corth = diis_obj._corth_obj = x_orth
-        else:
+        diis_obj._clear_history()
+        if diis_obj.Corth is not x_orth:
             diis_obj.Corth = x_orth.copy()
-        diis_obj._e0 = float(e_tot)
-    elif diis_obj is not None:
+    if diis_obj is not None:
         diis_obj.begin_trajectory(float(e_tot))
 
 
 def _release_owned_diis_buffers(diis_obj, owned_diis):
     """Release internal ODIIS AO/MO history buffers before GDM handoff on large
     systems without mutating caller-owned external mf.diis instances."""
-    if (not owned_diis) or diis_obj is None:
-        return
-    if hasattr(diis_obj, '_buffer') and isinstance(diis_obj._buffer, dict):
-        diis_obj._buffer.clear()
-    for attr in (
-        '_xprev', '_corth_ref', '_corth_obj', '_prev_d', '_prev_f_out',
-        '_prev_f_raw', '_prev_oda_f', '_bb_prev_fin', '_bb_prev_res',
-    ):
-        if hasattr(diis_obj, attr):
-            setattr(diis_obj, attr, None)
-    if hasattr(diis_obj, '_bookkeep'):
-        diis_obj._bookkeep = []
-    if hasattr(diis_obj, '_head'):
-        diis_obj._head = 0
-    if hasattr(diis_obj, '_H'):
-        diis_obj._H = None
+    if owned_diis:
+        diis_obj.reset()
 
 
 def _build_kick_angles(kick_angle, at_stationary=True, init_sgn=1.0):
@@ -652,7 +478,7 @@ def _build_kick_angles(kick_angle, at_stationary=True, init_sgn=1.0):
 
 
 def _try_secant_kick_gpu(
-    mf, gdm_mod, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot,
+    mf, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot,
     x_neg_blocks, kick_angle, at_stationary_saddle, rotate_fn, eval_efv_fn
 ):
     """Backtracking unitary kick along a secant negative-curvature direction.
@@ -662,7 +488,7 @@ def _try_secant_kick_gpu(
     ``_build_kick_angles`` so stationary saddles cancel odd cubic asymmetry
     pairwise while non-stationary kicks backtrack along +mag only.
     """
-    copy_arr = not _is_native_replacing_solvent(getattr(mf, 'with_solvent', None), mf=mf)
+    copy_arr = not _is_native_replacing_solvent(mf)
     pre_kick_snap = _snapshot_mf_state(mf, copy_arrays=copy_arr)
     kick_accepted = False
     kick_descended = False
@@ -670,7 +496,7 @@ def _try_secant_kick_gpu(
     try:
         for ang in _build_kick_angles(kick_angle, at_stationary=at_stationary_saddle):
             mc_k = rotate_fn(mo_coeff, x_neg_blocks, angle_rad=ang)
-            e_k, fk_k, vhf_k = eval_efv_fn(gdm_mod, mc_k, mo_occ)
+            e_k, fk_k, vhf_k = eval_efv_fn(mc_k, mo_occ)
             if e_k < e_tot:
                 mc_s, me_s, mo_s, fk_s, vhf_s, e_s = mc_k, mo_energy, mo_occ, fk_k, vhf_k, float(e_k)
                 kick_accepted = True
@@ -685,43 +511,15 @@ def _try_secant_kick_gpu(
     return mc_s, me_s, mo_s, fk_s, vhf_s, e_s, kick_accepted, kick_descended
 
 
-def _eval_mf_efv_tagged(mf, gdm_mod, mc_eval, mo_eval, h1e, s1e):
-    """Evaluate ``(e_tot, fock, vhf)`` while preserving genuine ``CPArrayWithTag``
-    metadata on ``vhf`` both on the native ``gdm`` path and when a caller wraps
-    or instruments ``gdm.get_energy_and_fock`` (including ``@functools.wraps``)."""
-    ge_fn = getattr(gdm_mod, 'get_energy_and_fock', None)
-    if ge_fn is None or _is_unmodified_builtin_func(ge_fn, 'gpu4pyscf.scf.gdm', 'get_energy_and_fock'):
-        dm_t = mf.make_rdm1(mc_eval, mo_eval)
-        vhf_t = mf.get_veff(mf.mol, dm_t)
-        dm_arr = asarray(dm_t)
-        e_t = mf.energy_tot(dm_arr, h1e, vhf_t)
-        fk_t = mf.get_fock(h1e, s1e, vhf_t, dm_arr)
-        return float(e_t), fk_t, vhf_t
-    captured_vhf = [None]
-    had_inst_veff = 'get_veff' in getattr(mf, '__dict__', {})
-    orig_get_veff = mf.get_veff
-
-    def _spy_get_veff(*args, **kwargs):
-        res = orig_get_veff(*args, **kwargs)
-        captured_vhf[0] = res
-        return res
-
-    mf.get_veff = _spy_get_veff
-    try:
-        e_t, fk_t = ge_fn(mf, mc_eval, mo_eval, h1e, s1e)
-    finally:
-        if had_inst_veff:
-            mf.__dict__['get_veff'] = orig_get_veff
-        else:
-            mf.__dict__.pop('get_veff', None)
-    if captured_vhf[0] is not None:
-        return float(e_t), fk_t, captured_vhf[0]
-    vhf_t = (
-        cp.stack([asarray(fk_t[0]) - h1e, asarray(fk_t[1]) - h1e], axis=0)
-        if isinstance(fk_t, (tuple, list))
-        else (fk_t - h1e)
-    )
-    return float(e_t), fk_t, vhf_t
+def _eval_mf_efv_tagged(mf, mo_coeff, mo_occ, h1e, s1e):
+    # gdm.get_energy_and_fock discards the tagged potential needed for
+    # incremental SCF, solvent rollback and callbacks.
+    dm = mf.make_rdm1(mo_coeff, mo_occ)
+    vhf = mf.get_veff(mf.mol, dm)
+    dm = asarray(dm)
+    e_tot = mf.energy_tot(dm, h1e, vhf)
+    fock = mf.get_fock(h1e, s1e, vhf, dm)
+    return float(e_tot), fock, vhf
 
 
 def _build_scf_hook_env(
@@ -770,39 +568,6 @@ def _is_uhf_coeff(mo_coeff):
     return isinstance(mo_coeff, (tuple, list)) or (hasattr(mo_coeff, 'ndim') and mo_coeff.ndim == 3)
 
 
-def _normalize_init_dm_gpu(mf, dm0):
-    """Convert initial density ``dm0`` to GPU while preserving ``CPArrayWithTag``
-    metadata and splitting 2D closed-shell guesses into ``(2, nao, nao)`` spin
-    blocks for UHF/UKS before the first ``mf.get_veff``.
-
-    WHY: ``UHF.get_veff`` and ``UKS.get_veff`` only split a 2D ``dm`` locally;
-    leaving ``dm`` 2D in the outer loop causes direct-SCF ``uhf._trace_ecoul``
-    (``einsum('nij,ji->', dm_last, vj)``) to fail on Cycle 1.
-    """
-    has_mo_tags = hasattr(dm0, 'mo_coeff') and hasattr(dm0, 'mo_occ')
-    dm_gpu = dm0 if isinstance(dm0, cp.ndarray) else asarray(dm0)
-    if mf.istype('UHF') and dm_gpu.ndim == 2:
-        dm_half = 0.5 * asarray(dm_gpu)
-        dm_3d = cp.stack((dm_half, dm_half), axis=0)
-        if has_mo_tags:
-            c0 = asarray(dm0.mo_coeff)
-            o0 = asarray(dm0.mo_occ)
-            if c0.ndim == 2 and o0.ndim == 1:
-                return tag_array(
-                    dm_3d,
-                    mo_coeff=cp.stack((c0, c0), axis=0),
-                    mo_occ=cp.stack((0.5 * o0, 0.5 * o0), axis=0),
-                )
-        return dm_3d
-    if has_mo_tags and not isinstance(dm_gpu, CPArrayWithTag):
-        return tag_array(
-            asarray(dm_gpu),
-            mo_coeff=asarray(dm0.mo_coeff),
-            mo_occ=asarray(dm0.mo_occ),
-        )
-    return dm_gpu
-
-
 def _validate_integer_occ(mo_occ, solver_name='SSSCF_FAST'):
     """Reject fractional occupations (e.g., thermal smearing) because both the
     Grassmannian subspace Hessian and fixed-occupation GDM require idempotent
@@ -822,52 +587,10 @@ def _validate_integer_occ(mo_occ, solver_name='SSSCF_FAST'):
     return occ_np
 
 
-def _gdm_uses_pbc_api(gdm_mod):
-    """Detect whether ``gpu4pyscf.scf.gdm`` uses the multi-k signature with
-    explicit ``nmo`` arguments or the molecular-only signature."""
-    try:
-        return 'nmo' in inspect.signature(gdm_mod.packed_apply_exp_U).parameters
-    except (TypeError, ValueError):
-        return hasattr(gdm_mod, 'get_nmo')
-
-
-def _can_handoff_to_gdm(mo_occ, mo_coeff=None, fock_raw=None):
-    """Check whether ``_continue_with_gdm`` supports the current occupation and dtype.
-
-    Supports any molecular occupation with at least one active spin channel
-    (``0 < nocc_s < nmo``), including partially empty (e.g., 1-electron ``H2+``
-    with ``noccb == 0``) or partially full (e.g., ``N/STO-3G`` quartet with
-    ``nocca == nmo``) UHF/UKS states via single-channel orbital rotations inside
-    ``_continue_with_gdm`` without modifying upstream ``gdm.py``.
-    """
-    occ_np = (
-        np.asarray(cp.asnumpy(mo_occ), dtype=np.float64)
-        if hasattr(mo_occ, 'get')
-        else np.asarray(mo_occ, dtype=np.float64)
-    )
-    nmo = int(occ_np.shape[-1])
-    if occ_np.ndim == 1:
-        nocc = int(np.sum(occ_np > 0.5))
-        occ_ok = 0 < nocc < nmo
-    else:
-        nocca = int(np.sum(occ_np[0] > 0.5))
-        noccb = int(np.sum(occ_np[1] > 0.5))
-        occ_ok = (0 < nocca < nmo) or (0 < noccb < nmo)
-    if not occ_ok:
-        return False
-    fock_cplx = False
-    if fock_raw is not None:
-        fock_cplx = (
-            cp.iscomplexobj(fock_raw[0])
-            if isinstance(fock_raw, (tuple, list))
-            else cp.iscomplexobj(fock_raw)
-        )
-    is_cplx = (mo_coeff is not None and cp.iscomplexobj(mo_coeff)) or fock_cplx
-    if is_cplx:
-        from gpu4pyscf.scf import gdm as gdm_mod
-        if not _gdm_uses_pbc_api(gdm_mod):
-            return False
-    return True
+def _can_handoff_to_gdm(occ):
+    """At least one spin channel must have both occupied and virtual orbitals."""
+    nocc = np.count_nonzero(occ > 0.5, axis=-1)
+    return bool(np.any((nocc > 0) & (nocc < occ.shape[-1])))
 
 
 def _select_frontier_indices_ipr_gpu(
@@ -1698,7 +1421,7 @@ def _continue_with_gdm(
             mo_c_in = _reorth_chan(mo_c_in)
         mo_occ_gpu = cp.asarray(mo_occ)
         reorth_snap = _snapshot_mf_state(
-            mf, copy_arrays=not _is_native_replacing_solvent(getattr(mf, 'with_solvent', None), mf=mf)
+            mf, copy_arrays=not _is_native_replacing_solvent(mf)
         )
         try:
             dm_reorth = mf.make_rdm1(mo_c_in, mo_occ_gpu)
@@ -1804,39 +1527,21 @@ def _continue_with_gdm(
         return conv0, float(e_tot), mo_energy, mo_coeff, mo_occ, gdm_cyc0
 
     if all_active:
-        if _gdm_uses_pbc_api(gdm_mod):
-            nmo = (
-                gdm_mod.get_nmo(mo_coeff, None)
-                if hasattr(gdm_mod, 'get_nmo')
-                else nmo_full
-            )
-            packed_pseudo_canon = lambda fk, mc, pk: gdm_mod.packed_pseudo_canonicalize(
-                fk, mc, nocc, nmo, pk, None, None
-            )
-            packed_grad = lambda mc, fk: gdm_mod.packed_kappa_gradient(
-                mc, nocc, nmo, fk, None, None
-            )
-            packed_hess_diag = lambda me, dE: gdm_mod.packed_approximate_optimal_diagonal_hessian(
-                me, nocc, nmo, dE, minimal_diagonal_hessian, None
-            )
-            packed_exp_u = lambda mc, st: gdm_mod.packed_apply_exp_U(
-                mc, nocc, nmo, st, None, None
-            )
-            final_pseudo_canon = lambda fk, mc: gdm_mod.pseudo_canonicalize(
-                fk, mc, nocc, nmo, [], None, None
-            )
-        else:
-            packed_pseudo_canon = lambda fk, mc, pk: gdm_mod.packed_pseudo_canonicalize(
-                fk, mc, nocc, pk
-            )
-            packed_grad = lambda mc, fk: gdm_mod.packed_kappa_gradient(mc, nocc, fk)
-            packed_hess_diag = lambda me, dE: gdm_mod.packed_approximate_optimal_diagonal_hessian(
-                me, nocc, dE, minimal_diagonal_hessian
-            )
-            packed_exp_u = lambda mc, st: gdm_mod.packed_apply_exp_U(mc, nocc, st)
-            final_pseudo_canon = lambda fk, mc: gdm_mod.pseudo_canonicalize(
-                fk, mc, nocc, []
-            )
+        def packed_pseudo_canon(fk, mc, pk):
+            return gdm_mod.packed_pseudo_canonicalize(fk, mc, nocc, nmo_full, pk)
+
+        def packed_grad(mc, fk):
+            return gdm_mod.packed_kappa_gradient(mc, nocc, nmo_full, fk)
+
+        def packed_hess_diag(me, dE):
+            return gdm_mod.packed_approximate_optimal_diagonal_hessian(
+                me, nocc, nmo_full, dE, minimal_diagonal_hessian)
+
+        def packed_exp_u(mc, st):
+            return gdm_mod.packed_apply_exp_U(mc, nocc, nmo_full, st)
+
+        def final_pseudo_canon(fk, mc):
+            return gdm_mod.pseudo_canonicalize(fk, mc, nocc, nmo_full, [])
     else:
         # WHY: Single-active-spin UHF/UKS (e.g., 1-electron H2+ with noccb == 0
         # or N/STO-3G quartet with nocca == nmo) cannot pass the inactive channel
@@ -1898,7 +1603,7 @@ def _continue_with_gdm(
             return new_me, new_mc, []
 
     def _eval_efv(mc_eval):
-        return _eval_mf_efv_tagged(mf, gdm_mod, mc_eval, mo_occ, h1e, s1e)
+        return _eval_mf_efv_tagged(mf, mc_eval, mo_occ, h1e, s1e)
 
     if vhf is None:
         vhf = (
@@ -1914,7 +1619,8 @@ def _continue_with_gdm(
     # ((F_vo,a, F_vo,b), half of GDM's packed dE/dkappa = 2 * F_vo) at zero
     # extra GPU cost on built-in classes, while honoring custom mf.get_grad overrides.
     gdm_grad_scale = 0.5 if occ_h.ndim == 2 else 1.0
-    is_native_grad = _is_native_get_grad(mf)
+    is_native_grad = (mf.get_grad is hf.get_grad or
+                      getattr(mf.get_grad, '__func__', None) is uhf.UHF.get_grad)
 
     def _public_grad_norm(mc_cur, fk_cur, g_packed_norm):
         if is_native_grad:
@@ -2109,7 +1815,7 @@ def _continue_with_gdm(
         line_search_vhf = vhf
         line_search_step = step
 
-        ls_copy_arr = not _is_native_replacing_solvent(getattr(mf, 'with_solvent', None), mf=mf)
+        ls_copy_arr = not _is_native_replacing_solvent(mf)
         pre_ls_snap = _snapshot_mf_state(mf, copy_arrays=ls_copy_arr)
         last_ls_scale = line_search_scale
         last_ls_energy = float(e_tot)
@@ -2348,83 +2054,6 @@ def _continue_with_gdm(
     return converged, float(e_tot), mo_energy, mo_coeff, mo_occ, gdm_cycles
 
 
-def _validate_mf(mf, solver_name='SSSCF_FAST'):
-    from gpu4pyscf.scf.hf import SCF
-    from gpu4pyscf.scf import hf_lowmem, soscf
-
-    if not isinstance(mf, SCF):
-        raise TypeError(f'{solver_name} requires a gpu4pyscf SCF object, got {type(mf)}')
-    lm_kern = getattr(hf_lowmem, 'kernel', None)
-    is_lowmem = isinstance(mf, hf_lowmem.RHF) or (lm_kern is not None and getattr(type(mf), 'kernel', None) is lm_kern)
-    if not is_lowmem:
-        try:
-            from gpu4pyscf.dft import rks_lowmem
-            is_lowmem = isinstance(mf, rks_lowmem.RKS)
-        except ImportError:
-            pass
-    if is_lowmem or any('lowmem' in cls.__module__ for cls in type(mf).__mro__):
-        raise NotImplementedError(f'{solver_name} is not supported for low-memory SCF')
-    if any(cls.__module__.startswith('gpu4pyscf.sem.') for cls in type(mf).__mro__):
-        raise NotImplementedError(f'{solver_name} does not support semi-empirical SCF objects')
-    if isinstance(mf, soscf._CIAH_SOSCF) or hasattr(mf, 'undo_newton'):
-        raise NotImplementedError(f'{solver_name} does not support second-order Newton/SOSCF objects')
-    # Reject constrained DFT before GDM handoff: CDFT_UKS inherits from UKS,
-    # but default cycle=-1 Fock calls freeze Lagrange multipliers and bare UKS
-    # energies omit quadratic constraint penalties during line search.
-    try:
-        from gpu4pyscf.dft.ucdft import CDFTBaseMixin
-        if isinstance(mf, CDFTBaseMixin):
-            raise NotImplementedError(f'{solver_name} does not support constrained DFT (CDFT)')
-    except ImportError:
-        pass
-    if getattr(mf, 'n_constraints', 0) > 0:
-        raise NotImplementedError(f'{solver_name} does not support constrained DFT (CDFT)')
-    if getattr(mf, 'kpts', None) is not None:
-        raise NotImplementedError(f'{solver_name} does not support k-point / periodic SCF')
-    try:
-        from gpu4pyscf.pbc.scf.hf import RHF as PBC_RHF
-        from gpu4pyscf.pbc.scf.uhf import UHF as PBC_UHF
-        if isinstance(mf, (PBC_RHF, PBC_UHF)):
-            raise NotImplementedError(f'{solver_name} only supports molecular RHF/RKS and UHF/UKS')
-    except ImportError:
-        pass
-    if mf.istype('HF1e'):
-        raise NotImplementedError(f'{solver_name} does not support 1-electron HF1e solvers')
-    if mf.istype('ROHF'):
-        raise NotImplementedError(
-            f'{solver_name} does not support ROHF/ROKS (ROHF/ROKS is only supported by ODIIS)'
-        )
-    if mf.istype('GHF') or mf.istype('RDHF') or mf.istype('DHF') or mf.istype('KGHF'):
-        raise NotImplementedError(f'{solver_name} does not support {type(mf).__name__}')
-    if mf.istype('KRHF') or mf.istype('KUHF'):
-        raise NotImplementedError(f'{solver_name} does not support k-point / periodic SCF')
-    if not (mf.istype('UHF') or mf.istype('RHF')):
-        raise NotImplementedError(
-            f'{solver_name} only supports molecular RHF/RKS and UHF/UKS, got {type(mf).__name__}'
-        )
-    if not _is_native_get_occ(mf):
-        raise NotImplementedError(
-            f'{solver_name} does not support custom get_occ / non-Aufbau root tracking (e.g., MOM)'
-        )
-
-
-def _is_native_get_occ(mf):
-    """Return True only when ``mf.get_occ`` is an unmodified built-in Aufbau
-    occupation rule (``hf.get_occ`` or ``uhf.UHF.get_occ``). Rejecting custom
-    ``get_occ`` hooks (such as PySCF MOM) up front prevents GDM/probe steps from
-    silently collapsing an excited-state root and overwriting its checkpoint."""
-    if 'get_occ' in getattr(mf, '__dict__', {}):
-        return False
-    for cls in type(mf).__mro__:
-        if 'get_occ' in cls.__dict__:
-            fn = cls.__dict__['get_occ']
-            return (
-                _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.hf', 'get_occ')
-                or _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.uhf', 'UHF.get_occ')
-            )
-    return False
-
-
 def _get_unshifted_fock(mf, h1e, s1e, vhf, dm):
     """Evaluate raw unshifted Fock matrix without passing ``level_shift_factor=0``
     to custom 4-argument ``mf.get_fock`` hooks when ``mf.level_shift`` is unset."""
@@ -2438,27 +2067,13 @@ def _native_s_half_factors_from_x_orth(mf, x_orth):
     ``x_orth = v_keep / sqrt(s_keep)`` when ``mf.check_linear_dependency`` is
     the unmodified built-in canonical orthogonalizer (saving an extra ``O(nao^3)``
     ``eigh(S)`` on Cycle 1)."""
-    if x_orth is None or 'check_linear_dependency' in getattr(mf, '__dict__', {}):
+    if x_orth is None or getattr(mf.check_linear_dependency, '__func__', None) is not hf.SCF.check_linear_dependency:
         return None
-    for cls in type(mf).__mro__:
-        if 'check_linear_dependency' in cls.__dict__:
-            fn = cls.__dict__['check_linear_dependency']
-            if not (
-                _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.hf', 'SCF.check_linear_dependency')
-                or _is_unmodified_builtin_func(fn, 'pyscf.scf.hf', 'SCF.check_linear_dependency')
-            ):
-                return None
-            col_sq = (
-                cp.sum(x_orth.real * x_orth.real + x_orth.imag * x_orth.imag, axis=0)
-                if cp.iscomplexobj(x_orth)
-                else cp.sum(x_orth * x_orth, axis=0)
-            )
-            col_nrm = cp.sqrt(col_sq)
-            if bool(cp.any(col_nrm <= 0.0)):
-                return None
-            s_sqrt = 1.0 / col_nrm
-            return (s_sqrt, x_orth * s_sqrt[None, :])
-    return None
+    norms = cp.linalg.norm(x_orth, axis=0)
+    if cp.any(norms <= 0):
+        return None
+    s_sqrt = 1.0 / norms
+    return s_sqrt, x_orth * s_sqrt[None, :]
 
 
 def _should_run_cycle1_warmup(occ_np, mo_energy, mo_coeff, fock_raw, step_limit, rem_warm):
@@ -2536,7 +2151,7 @@ def _kernel(
     stationary_guard_factory=None,
     screen_subh_on_raw_conv=True,
 ):
-    _validate_mf(mf, solver_name=solver_tag)
+    _validate_mf(mf, solver_tag)
     if (not math.isfinite(float(symmetry_seed))) or float(symmetry_seed) < 0.0:
         raise ValueError(f'symmetry_seed must be finite and non-negative, got {symmetry_seed}')
     eff_sym_seed = float(symmetry_seed) if break_symmetry else 0.0
@@ -2565,9 +2180,7 @@ def _kernel(
             dm0 = mf.make_rdm1()
         else:
             dm0 = mf.get_init_guess(mol, mf.init_guess)
-    # Preserve CPArrayWithTag across Cycle-0 get_veff and split 2D closed-shell
-    # dm0 into 3D spin blocks on UHF/UKS before direct-SCF incremental updates.
-    dm_tag0 = _normalize_init_dm_gpu(mf, dm0)
+    dm_tag0 = hf._normalize_init_dm(mf, dm0)
     dm0 = None
     vhf = mf.get_veff(mol, dm_tag0)
     dm = asarray(dm_tag0)
@@ -2626,8 +2239,8 @@ def _kernel(
     stag_count = 0
     warmup_done = False
 
-    def _eval_state_efv(gdm_mod, mc_eval, mo_eval):
-        return _eval_mf_efv_tagged(mf, gdm_mod, mc_eval, mo_eval, h1e, s1e)
+    def _eval_state_efv(mc_eval, mo_eval):
+        return _eval_mf_efv_tagged(mf, mc_eval, mo_eval, h1e, s1e)
 
     guard_fn = None
     guard_stats_fn = None
@@ -2650,7 +2263,6 @@ def _kernel(
         }
         guard_fn, guard_stats_fn, has_probe_guard = stationary_guard_factory(guard_ctx, state)
 
-    from gpu4pyscf.scf.hf import _needs_fock_last
     while (state['diis_cycles'] + state['gdm_cycles']) < max_cycle:
         t0_cyc = log.init_timer()
         dm_last = state['dm']
@@ -2659,7 +2271,7 @@ def _kernel(
 
         if diis_obj is not None:
             diis_obj._e_curr = float(last_e)
-        keep_fock_last = _needs_fock_last(mf, diis_obj)
+        keep_fock_last = hf._needs_fock_last(mf, diis_obj)
         fock_in = mf.get_fock(h1e, s1e, state['vhf'], dm_last, diis_step, diis_obj, fock_last=state['fock_last'])
         state['fock_last'] = fock_in if keep_fock_last else None
 
@@ -2780,7 +2392,7 @@ def _kernel(
                     and kick_angle > 0.0
                     and (not _has_nonzero_level_shift(mf.level_shift))
                     and (state['diis_cycles'] + state['gdm_cycles']) < max_cycle
-                    and _can_handoff_to_gdm(occ_np, mo_coeff, fock_raw)
+                    and _can_handoff_to_gdm(occ_np)
                 )
                 else None
             )
@@ -2843,7 +2455,7 @@ def _kernel(
                 and kick_angle > 0.0
                 and len(dm_hist) >= 1
                 and (state['diis_cycles'] + state['gdm_cycles']) < max_cycle
-                and _can_handoff_to_gdm(occ_np, mo_coeff, fock_raw)
+                and _can_handoff_to_gdm(occ_np)
             ):
                 lam_ls, asym_ls, x_ls = subspace_hessian_ritz_gpu(
                     mo_coeff, mo_occ, s1e, dm, fock_raw, dm_hist, f_hist,
@@ -2915,7 +2527,7 @@ def _kernel(
             and state['diis_cycles'] == 1
             and dE > 0.0
             and _should_run_cycle1_warmup(occ_np, mo_energy, mo_coeff, fock_raw, step_limit, rem_warm)
-            and _can_handoff_to_gdm(occ_np, mo_coeff, fock_raw)
+            and _can_handoff_to_gdm(occ_np)
         ):
             warmup_done = True
             _emit_step(False)
@@ -3001,14 +2613,13 @@ def _kernel(
         if (
             reason is not None
             and (state['diis_cycles'] + state['gdm_cycles']) < max_cycle
-            and _can_handoff_to_gdm(occ_np, mo_coeff, fock_raw)
+            and _can_handoff_to_gdm(occ_np)
         ):
             # Emit current DIIS step hooks BEFORE mutating mf.with_solvent or
             # mf.scf_summary via secant kick or best_state restoration so
             # callback(cb_env) sees a consistent state matching cb_env.
             _emit_step(False)
             state['final_chk_dumped'][0] = False
-            from gpu4pyscf.scf import gdm as gdm_mod
             rem = max_cycle - (state['diis_cycles'] + state['gdm_cycles'])
             kick_descended = False
             if x_neg_blocks is not None and kick_angle > 0.0:
@@ -3017,7 +2628,7 @@ def _kernel(
                     mc_s, me_s, mo_s, fk_s, vhf_s, e_s,
                     _, kick_descended,
                 ) = _try_secant_kick_gpu(
-                    mf, gdm_mod, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot,
+                    mf, mo_coeff, mo_energy, mo_occ, fock_raw, vhf, e_tot,
                     x_neg_blocks, kick_angle, at_stationary_saddle,
                     rot_fn, _eval_state_efv,
                 )
@@ -3170,10 +2781,10 @@ def _kernel(
                                     return val
                                 with _preserve_mf_state(mf):
                                     mc_p = rot_fn(g_mc, x_unit, angle_rad=eps_cd)
-                                    ep, fk_p, _ = _eval_state_efv(gdm_mod, mc_p, g_mo)
+                                    ep, fk_p, _ = _eval_state_efv(mc_p, g_mo)
                                     gp = _dir_grad(mc_p, fk_p)
                                     mc_m = rot_fn(g_mc, x_unit, angle_rad=-eps_cd)
-                                    em, fk_m, _ = _eval_state_efv(gdm_mod, mc_m, g_mo)
+                                    em, fk_m, _ = _eval_state_efv(mc_m, g_mo)
                                     gm = _dir_grad(mc_m, fk_m)
                                 return 0.5 * (gp - gm) / eps_cd, min(float(ep), float(em)) - float(state['e_tot'])
                             # WHY: Coarse steps (+/-1e-3 .. +/-1e-5) can all straddle
@@ -3293,10 +2904,9 @@ class _HybridSCFBase:
     _undo_method_name = 'undo_ssscf_fast'
 
     def __init__(self, mf):
-        _validate_mf(mf, solver_name=self._solver_name)
-        from gpu4pyscf.scf.hf import _has_custom_diis_space
+        _validate_mf(mf, self._solver_name)
         self.mf = mf
-        self.diis_space = int(mf.diis_space) if _has_custom_diis_space(mf) else diis_mod.ODIIS.default_space
+        self.diis_space = int(mf.diis_space) if hf._has_custom_diis_space(mf) else diis_mod.ODIIS.default_space
         self.step_limit = 30
         self.stag_window = 10
         self.g_local = 0.015
@@ -3385,6 +2995,7 @@ class SSSCF_FAST(_HybridSCFBase):
         return self.mf
 
     def kernel(self, dm0=None, dump_chk=True):
+        """Run SCF from an optional AO density and return the energy in Hartree."""
         dm0_box = [dm0]
         dm0 = None
         e_tot, stats = _kernel(

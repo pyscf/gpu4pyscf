@@ -157,361 +157,53 @@ def get_hcore(mol):
         h += get_ecp(mol)
     return h
 
-_NATIVE_CDIIS_UPDATE = diis.CDIIS.update
-_NATIVE_ODIIS_UPDATE = diis.ODIIS.update
-
-
-def _effective_update_signature(upd):
-    '''Return the effective inspect.Signature for a DIIS.update callable.
-
-    WHY: Walk ``__wrapped__`` through standard transparent forwarding
-    decorators (``(*args, **kwargs)``, ``(s, d, f, *a, **kw)``, or
-    ``(s, d, f, mf, h, v, **kw)`` whose explicit positional count does not
-    exceed the wrapped callable's positional capacity) while stopping at any
-    explicit-adapter wrapper that declares strictly more positional arguments
-    than its inner helper (e.g., a 6-arg adapter with ``@functools.wraps``
-    around a 3-arg legacy update). When a single-layer wrapper explicitly
-    declares ``f_prev`` alongside ``*args`` / ``**kw``, synthesize a signature
-    preserving ``f_prev`` while bounding positional and keyword forwarding to
-    the wrapped callable's actual capacity.
-    '''
-    import inspect
-    self_obj = getattr(upd, '__self__', None)
-    cur = upd
-    seen = set()
-    seen_refs = []
-    sig_cur = None
-    while cur is not None:
-        cur_self = getattr(cur, '__self__', None)
-        if cur_self is not None:
-            self_obj = cur_self
-        key = getattr(cur, '__func__', cur)
-        if id(key) in seen:
-            break
-        seen.add(id(key))
-        seen_refs.append(key)
-        try:
-            sig_cur = inspect.signature(cur, follow_wrapped=False)
-        except (TypeError, ValueError):
-            return sig_cur
-        if not hasattr(cur, '__wrapped__'):
-            return sig_cur
-        cur_params = list(sig_cur.parameters.values())
-        cur_has_varpos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in cur_params)
-        cur_has_var = cur_has_varpos or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in cur_params
-        )
-        cur_has_fprev = 'f_prev' in sig_cur.parameters
-        if not cur_has_var:
-            return sig_cur
-        nxt = getattr(cur, '__wrapped__', None)
-        if self_obj is not None and nxt is not None and getattr(nxt, '__self__', None) is None:
-            if hasattr(nxt, '__get__'):
-                nxt = nxt.__get__(self_obj, type(self_obj))
-        if nxt is None:
-            return sig_cur
-        try:
-            sig_nxt = inspect.signature(nxt, follow_wrapped=False)
-        except (TypeError, ValueError):
-            return sig_cur
-        cur_pos_params = [
-            p for p in cur_params
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        nxt_params = list(sig_nxt.parameters.values())
-        nxt_has_varpos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in nxt_params)
-        nxt_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in nxt_params)
-        nxt_pos_params = [
-            p for p in nxt_params
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        # Stop at an adapting outer wrapper that consumes more non-f_prev
-        # positional args than its wrapped non-varpos helper (e.g., 6-arg +
-        # *args wrapping 3-arg), while still letting (s, d, f, f_prev=None, **kw)
-        # bound **kw to the wrapped callable.
-        cur_non_fprev_pos_n = sum(1 for p in cur_pos_params if p.name != 'f_prev')
-        if (not nxt_has_varpos) and cur_non_fprev_pos_n > len(nxt_pos_params):
-            return sig_cur
-        if cur_has_fprev:
-            # WHY: A single-layer @wraps wrapper that explicitly consumes f_prev
-            # while forwarding *args/**kw must keep f_prev while bounding both
-            # positional arity (to avoid stuffing extra args into a 3-arg inner)
-            # and **kw forwarding (so ROHF oda_dm/oda_fock kwargs do not crash a
-            # non-varkw wrapped update).
-            # Reserve all outer parameter names (including KEYWORD_ONLY such as
-            # mf=None) so synthesized wrapped positional slots never collide.
-            used_names = {p.name for p in cur_params}
-            pos_out = list(cur_pos_params)
-            if cur_has_varpos and not nxt_has_varpos:
-                has_prev_default = any(p.default is not inspect.Parameter.empty for p in pos_out)
-                for idx in range(len(cur_pos_params), len(nxt_pos_params)):
-                    np_i = nxt_pos_params[idx]
-                    pname = np_i.name
-                    if pname in used_names or pname == 'f_prev':
-                        pname = f'_pos_{idx}'
-                        while pname in used_names:
-                            pname = f'_{pname}'
-                    used_names.add(pname)
-                    pdef = np_i.default
-                    if has_prev_default and pdef is inspect.Parameter.empty:
-                        pdef = None
-                    if pdef is not inspect.Parameter.empty:
-                        has_prev_default = True
-                    pos_out.append(
-                        inspect.Parameter(
-                            pname,
-                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                            default=pdef,
-                        )
-                    )
-            elif cur_has_varpos:
-                pos_out.extend(p for p in cur_params if p.kind == inspect.Parameter.VAR_POSITIONAL)
-            kw_out = [p for p in cur_params if p.kind == inspect.Parameter.KEYWORD_ONLY]
-            kw_names = used_names | {p.name for p in kw_out}
-            cur_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cur_params)
-            if cur_has_varkw:
-                for np_k in nxt_params:
-                    if np_k.kind == inspect.Parameter.KEYWORD_ONLY and np_k.name not in kw_names:
-                        kw_out.append(np_k)
-                        kw_names.add(np_k.name)
-                if nxt_has_varkw:
-                    kw_out.extend(p for p in cur_params if p.kind == inspect.Parameter.VAR_KEYWORD)
-            return sig_cur.replace(parameters=pos_out + kw_out)
-        cur = nxt
-    return sig_cur
-
-def _is_native_get_fock(mf):
-    '''Identify unmodified built-in gpu4pyscf ``get_fock`` implementations
-    (including ``SCFWithSolvent.get_fock`` chaining to its superclass) without
-    reading mutable class attributes, so runtime class-level monkey-patches or
-    ``@functools.wraps`` overrides are never mistaken for built-ins.'''
-    if 'get_fock' in getattr(mf, '__dict__', {}):
-        return False
-    from gpu4pyscf.scf import diis as _diis_mod
-    check_fn = _diis_mod._is_unmodified_builtin_func
-    specs = (
-        ('gpu4pyscf.scf.hf', 'get_fock'),
-        ('gpu4pyscf.scf.uhf', 'get_fock'),
-        ('gpu4pyscf.scf.rohf', 'ROHF.get_fock'),
-        ('gpu4pyscf.scf.hf_lowmem', 'RHF.get_fock'),
-        ('gpu4pyscf.dft.ucdft', 'CDFT_UKS.get_fock'),
-        ('gpu4pyscf.pbc.scf.khf', 'get_fock'),
-        ('gpu4pyscf.pbc.scf.kuhf', 'get_fock'),
-        ('gpu4pyscf.pbc.scf.ghf', 'GHF.get_fock'),
-        ('gpu4pyscf.pbc.dft.kucdft', 'CDFT_KUKS.get_fock'),
-    )
-    for cls in type(mf).__mro__:
-        if 'get_fock' in cls.__dict__:
-            fn = cls.__dict__['get_fock']
-            if check_fn(fn, 'gpu4pyscf.solvent._attach_solvent', 'SCFWithSolvent.get_fock'):
-                continue
-            return any(check_fn(fn, m, q) for m, q in specs)
-    return False
-
-
-def _can_own_diis_corth(mf, mf_diis, callback=None):
-    '''Return True only when the SCF driver exclusively owns mf_diis and every
-    hook receiving it or the shared x_orth buffer (callback, check_convergence,
-    get_fock, eig/_eigh, DIIS.update) is an unmodified built-in implementation
-    so Corth cannot be mutated in place.'''
-    if callback is not None or getattr(mf, 'callback', None) is not None or getattr(mf, 'check_convergence', None) is not None:
-        return False
-    mf_dict = getattr(mf, '__dict__', {})
-    if 'update' in getattr(mf_diis, '__dict__', {}) or 'eig' in mf_dict or '_eigh' in mf_dict:
-        return False
-    if not _is_native_get_fock(mf):
-        return False
-    import sys
-    from gpu4pyscf.scf import diis as _diis_mod
-    check_fn = _diis_mod._is_unmodified_builtin_func
-    eig_specs = (
-        ('gpu4pyscf.scf.hf', 'SCF.eig'),
-        ('gpu4pyscf.scf.uhf', 'UHF.eig'),
-        ('gpu4pyscf.scf.rohf', 'ROHF.eig'),
-        ('gpu4pyscf.pbc.scf.khf', 'KSCF.eig'),
-        ('gpu4pyscf.pbc.scf.kuhf', 'KUHF.eig'),
-        ('gpu4pyscf.pbc.scf.kghf', 'KGHF.eig'),
-        ('pyscf.scf.hf', 'SCF.eig'),
-        ('pyscf.scf.uhf', 'UHF.eig'),
-        ('pyscf.scf.rohf', 'ROHF.eig'),
-    )
-    for attr_eig in ('eig', '_eigh'):
-        for cls in type(mf).__mro__:
-            if attr_eig in cls.__dict__:
-                fn_e = cls.__dict__[attr_eig]
-                if isinstance(fn_e, staticmethod):
-                    fn_e = fn_e.__func__
-                if not any(check_fn(fn_e, m, q) for m, q in eig_specs):
-                    return False
-                break
-    upd_fn = getattr(getattr(mf_diis, 'update', None), '__func__', None)
-    d_cls = type(mf_diis)
-    if (d_cls is diis.CDIIS and upd_fn is _NATIVE_CDIIS_UPDATE) or (
-        d_cls is diis.ODIIS and upd_fn is _NATIVE_ODIIS_UPDATE
-    ):
-        return True
-    lm_mod = sys.modules.get('gpu4pyscf.scf.hf_lowmem')
-    lm_cdiis = getattr(lm_mod, 'CDIIS', None) if lm_mod is not None else None
-    return bool(
-        lm_cdiis is not None
-        and d_cls is lm_cdiis
-        and check_fn(upd_fn, 'gpu4pyscf.scf.hf_lowmem', 'CDIIS.update')
-    )
-
-
 def _needs_fock_last(mf, mf_diis, callback=None):
-    '''Return True only when the SCF loop genuinely consumes fock_last.
+    # ODIIS keeps its own unshifted Fock history. Avoid retaining another
+    # full AO matrix across get_veff unless an SCF hook can use it.
+    if mf.damp is not None or callback or mf.callback or mf.check_convergence:
+        return True
+    if mf_diis is None or type(mf_diis) is diis.ODIIS:
+        return False
+    return type(mf_diis) is not diis.CDIIS or abs(mf_diis.damp or 0) >= 1e-6
 
-    WHY: Retaining the previous Fock matrix across mf.get_veff holds an
-    extra full AO matrix (e.g., 576 MB for 6000-AO UHF) in GPU VRAM.
-    Unmodified native CDIIS and ODIIS with damp=None, diis_damp < 1e-6, and no
-    user callback/check_convergence never read external f_prev (ODIIS manages
-    its own raw/output Fock history), matching upstream peak-VRAM behavior
-    while preserving fock_last whenever a hook could dynamically enable damping.
-    '''
-    if mf.damp is not None or (not _is_native_get_fock(mf)):
-        return True
-    if (
-        callback is not None
-        or getattr(mf, 'callback', None) is not None
-        or callable(getattr(mf, 'check_convergence', None))
-    ):
-        return True
-    if mf_diis is None:
-        return False
-    upd = getattr(mf_diis, 'update', None)
-    # WHY: Built-in ODIIS manages its own unshifted raw/output Fock history
-    # (including when diis_damp > 0, offloading to host under tight VRAM) and
-    # never reads external f_prev; dropping outer fock_last across mf.get_veff
-    # saves 576-864 MB on large UHF/ROHF systems.
-    if (
-        type(mf_diis) is diis.ODIIS
-        and 'update' not in getattr(mf_diis, '__dict__', {})
-        and 'record_raw_fock' not in getattr(mf_diis, '__dict__', {})
-        and getattr(upd, '__func__', None) is _NATIVE_ODIIS_UPDATE
-    ):
-        return False
-    if abs(getattr(mf_diis, 'damp', 0) or 0) >= 1e-6:
-        return True
-    if (
-        type(mf_diis) is diis.CDIIS
-        and 'update' not in getattr(mf_diis, '__dict__', {})
-        and getattr(upd, '__func__', None) is _NATIVE_CDIIS_UPDATE
-    ):
-        return False
-    if callable(upd):
-        import inspect
-        sig = _effective_update_signature(upd)
-        if sig is None:
-            return False
-        for p in sig.parameters.values():
-            if p.name == 'f_prev' or p.kind == inspect.Parameter.VAR_KEYWORD:
-                return True
-    return False
 
 def _is_s_orthonormal_corth(corth, s1e):
-    '''Verify Corth^H @ S @ Corth == I within dtype machine tolerance across
-    2D molecular and 3D k-point (including stack_with_padding) layouts so an
-    external Corth remains valid on the same geometry but resets cleanly when
-    reused across geometry changes.'''
-    if s1e is None:
-        return True
-    c_shape = getattr(corth, 'shape', None)
-    s_shape = getattr(s1e, 'shape', None)
-    if c_shape is None or s_shape is None or len(c_shape) != len(s_shape) or c_shape[:-1] != s_shape[:-1]:
+    """Check an external projection against the current overlap on restart."""
+    if s1e.ndim not in (2, 3) or corth.shape[:-1] != s1e.shape[:-1]:
         return False
-    nmo_c = int(c_shape[-1])
-    nao_c = int(c_shape[-2])
-    if nmo_c <= 0 or nmo_c > nao_c:
+    nao, nmo = corth.shape[-2:]
+    if not 0 < nmo <= nao:
         return False
-    c_eps = float(np.finfo(np.result_type(corth.dtype, np.float32)).eps)
-    s_eps = float(np.finfo(np.result_type(s1e.dtype, np.float32)).eps)
-    orth_tol = 3.0 * float(np.sqrt(max(c_eps, s_eps)))
-    if len(s_shape) == 2:
-        c_gpu = cupy.asarray(corth)
-        s_gpu = cupy.asarray(s1e)
-        gram = sandwich_dot(s_gpu, c_gpu)
-        eye_m = cupy.eye(nmo_c, dtype=gram.dtype)
-        err = float(cupy.max(cupy.abs(gram - eye_m)))
-        return bool(np.isfinite(err) and err <= orth_tol)
-    if len(s_shape[1:]) != 2:
-        return False
-    # WHY: sandwich_dot expects 2D Corth, and k-point stack_with_padding pads
-    # trailing [nmo_k : max_nmo] columns with zeros when linear dependency drops
-    # modes at a subset of k-points; validate each 2D k-point slice in place.
-    max_nmo_seen = 0
-    for k in range(int(s_shape[0])):
-        ck = cupy.asarray(corth[k])
-        sk = cupy.asarray(s1e[k])
-        if not bool(cupy.all(cupy.isfinite(ck))):
-            return False
-        nz = np.flatnonzero(cupy.asnumpy(cupy.any(ck != 0, axis=0)))
-        if len(nz) == 0:
-            return False
-        nmo_k = int(nz[-1]) + 1
-        max_nmo_seen = max(max_nmo_seen, nmo_k)
-        gram_k = sandwich_dot(sk, ck[:, :nmo_k])
-        eye_k = cupy.eye(nmo_k, dtype=gram_k.dtype)
-        err_k = float(cupy.max(cupy.abs(gram_k - eye_k)))
-        if not (np.isfinite(err_k) and err_k <= orth_tol):
-            return False
-    return max_nmo_seen == nmo_c
+    if s1e.ndim == 2:
+        tol = 3 * np.sqrt(max(np.finfo(corth.dtype).eps, np.finfo(s1e.dtype).eps))
+        gram = sandwich_dot(s1e, corth)
+        return bool(cupy.max(cupy.abs(gram - cupy.eye(nmo))) <= tol)
 
-def _refresh_diis_corth(mf_diis, x_orth, s1e=None):
-    '''Refresh driver-managed Corth on a caller-supplied DIIS instance while
-    preserving explicit caller-supplied S-orthonormal Corth projections (e.g.,
-    frozen-core subspaces) on the current geometry.'''
-    if x_orth is None or not hasattr(mf_diis, 'Corth'):
+    # stack_with_padding adds trailing zero columns at k-points where
+    # more linearly dependent basis functions have been removed.
+    max_nmo = 0
+    for ck, sk in zip(corth, s1e):
+        nonzero = np.flatnonzero(cupy.asnumpy(cupy.any(cupy.asarray(ck) != 0, axis=0)))
+        if not nonzero.size or not _is_s_orthonormal_corth(ck[:, :nonzero[-1]+1], sk):
+            return False
+        max_nmo = max(max_nmo, nonzero[-1]+1)
+    return max_nmo == nmo
+
+
+def _refresh_diis_corth(mf_diis, x_orth, s1e):
+    """Keep a valid user projection, but refresh a driver-provided basis."""
+    if not isinstance(mf_diis, diis.CDIIS):
         return
-    if isinstance(x_orth, list):  # k-point
-        new_corth = stack_with_padding(x_orth)
-    else:
-        new_corth = cupy.asarray(x_orth)
-    cur_corth = mf_diis.Corth
-    driver_corth = getattr(mf_diis, '_driver_corth_obj', None)
-    if cur_corth is not None and cur_corth is not driver_corth:
-        cur_shape = getattr(cur_corth, 'shape', None)
-        if (
-            cur_shape is not None
-            and len(cur_shape) == new_corth.ndim
-            and cur_shape[:-1] == new_corth.shape[:-1]
-            and _is_s_orthonormal_corth(cur_corth, s1e)
-        ):
-            mf_diis._driver_corth_obj = None
+    if isinstance(x_orth, list):
+        x_orth = stack_with_padding(x_orth)
+    c = mf_diis.Corth
+    if c is not None and c is not mf_diis._driver_corth_obj:
+        if _is_s_orthonormal_corth(c, s1e):
             return
-        if hasattr(mf_diis, 'reset'):
-            mf_diis.reset()
-    same_gauge = False
-    old_ref = getattr(mf_diis, '_corth_ref', None)
-    old_corth = old_ref if old_ref is not None else cur_corth
-    if old_corth is not None:
-        if hasattr(mf_diis, '_corth_exact_equal'):
-            same_gauge = mf_diis._corth_exact_equal(old_corth, new_corth)
-        else:
-            old_arr = cupy.asarray(old_corth)
-            same_gauge = (
-                old_arr.shape == new_corth.shape
-                and bool(cupy.array_equal(old_arr, new_corth))
-            )
-        if not same_gauge and hasattr(mf_diis, 'reset'):
-            mf_diis.reset()
-    # WHY: Isolate external mf.diis.Corth from driver x_orth so in-place user
-    # hook mutations to diis.Corth cannot corrupt mf.eig(..., x=x_orth).
-    mf_diis.Corth = new_corth.copy()
-    mf_diis._driver_corth_obj = mf_diis.Corth
-    # Only eagerly snapshot when storage placement is already known (incore != None);
-    # otherwise CDIIS/ODIIS.update will place _corth_ref after deciding offload.
-    # Reuse the existing snapshot on compatible warm restarts with matching
-    # host/device residency to avoid a redundant full-matrix D2H/copy.
-    if hasattr(mf_diis, '_snapshot_corth') and getattr(mf_diis, 'incore', None) is not None:
-        want_host = (mf_diis.incore is False) or isinstance(new_corth, np.ndarray)
-        ref_matches_residency = (
-            same_gauge
-            and old_ref is not None
-            and (isinstance(old_ref, np.ndarray) == want_host)
-        )
-        if not ref_matches_residency:
-            mf_diis._corth_ref = mf_diis._snapshot_corth(new_corth)
+        mf_diis.reset()
+    # The external DIIS object must not alias the eigensolver's basis.
+    mf_diis.Corth = mf_diis._driver_corth_obj = x_orth.copy()
+
 
 _ORIG_SCF_DIIS_SPACE = hf_cpu.SCF.diis_space
 
@@ -532,63 +224,6 @@ def _has_custom_diis_space(mf):
             return True
     return False
 
-def _call_diis_update(diis_obj, s1e, dm, f, mf, h1e, vhf, fock_last, **diis_kwargs):
-    '''Forward SCF context (mf, h1e, vhf, f_prev, ...) to CDIIS/ODIIS and
-    PySCF-standard DIIS subclasses while preserving legacy 3-argument
-    ``update(s, d, f)``, keyword-only ``f_prev``, and standard transparent
-    ``@functools.wraps`` decorators. Opaque multi-layer forwarding proxies
-    should expose an accurate ``__signature__``.'''
-    upd = getattr(diis_obj, 'update', None)
-    if callable(upd):
-        import inspect
-        sig = _effective_update_signature(upd)
-        if sig is not None:
-            params = list(sig.parameters.values())
-            pos_names = [
-                p.name for p in params
-                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-            has_conflict_pos4 = (
-                len(pos_names) >= 4
-                and (pos_names[3] == 'f_prev' or pos_names[3] in diis_kwargs)
-            )
-            # Bind candidate signatures inside try/except TypeError, then invoke
-            # upd() once outside the catch so runtime TypeError inside user code
-            # propagates unmodified.
-            candidates = []
-            if not has_conflict_pos4:
-                candidates.append(((s1e, dm, f, mf, h1e, vhf), {'f_prev': fock_last, **diis_kwargs}))
-                if diis_kwargs:
-                    candidates.append(((s1e, dm, f, mf, h1e, vhf), {'f_prev': fock_last}))
-                candidates.append(((s1e, dm, f, mf, h1e, vhf), {}))
-            fprev_param = sig.parameters.get('f_prev')
-            if fprev_param is not None:
-                if fprev_param.kind in (
-                    inspect.Parameter.KEYWORD_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                ):
-                    if diis_kwargs:
-                        candidates.append(((s1e, dm, f), {'f_prev': fock_last, **diis_kwargs}))
-                    candidates.append(((s1e, dm, f), {'f_prev': fock_last}))
-                elif fprev_param.kind == inspect.Parameter.POSITIONAL_ONLY and len(pos_names) >= 4 and pos_names[3] == 'f_prev':
-                    candidates.append(((s1e, dm, f, fock_last), {}))
-            elif has_varkw:
-                if diis_kwargs:
-                    candidates.append(((s1e, dm, f), {'f_prev': fock_last, **diis_kwargs}))
-                candidates.append(((s1e, dm, f), {'f_prev': fock_last}))
-            candidates.append(((s1e, dm, f), {}))
-            call_plan = None
-            for c_args, c_kw in candidates:
-                try:
-                    sig.bind(*c_args, **c_kw)
-                except TypeError:
-                    continue
-                call_plan = (c_args, c_kw)
-                break
-            if call_plan is not None:
-                return upd(*call_plan[0], **call_plan[1])
-    return diis_obj.update(s1e, dm, f)
 
 def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
              diis_start_cycle=None, level_shift_factor=None, damp_factor=None,
@@ -615,7 +250,7 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
     if damp_factor is not None and 0 <= cycle < diis_start_cycle-1 and fock_last is not None:
         f = damping(f, fock_last, damp_factor)
     if diis is not None and cycle >= diis_start_cycle:
-        f = _call_diis_update(diis, s1e, dm, f, mf, h1e, vhf, fock_last)
+        f = diis.update(s1e, dm, f, mf, h1e, vhf, f_prev=fock_last)
     elif diis is not None and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
         diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
     f_raw = None
@@ -645,11 +280,32 @@ def energy_elec(mf, dm=None, h1e=None, vhf=None):
     logger.debug(mf, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s', e1, e2, ecoul, exx)
     return e1+e2, e2
 
+def _normalize_init_dm(mf, dm0):
+    """Keep the orbital tags needed by get_veff and the spin layout of dm_last."""
+    if isinstance(dm0, cupy.ndarray) and dm0.flags.c_contiguous:
+        dm = dm0
+    else:
+        dm = cupy.asarray(dm0, order='C')
+    split = dm.ndim == 2 and (mf.istype('UHF') or mf.istype('ROHF'))
+    if split:
+        # Direct SCF uses dm_last in the next incremental Coulomb update.
+        dm = cupy.repeat(dm[None] * .5, 2, axis=0)
+    elif dm is dm0:
+        return dm
+    if hasattr(dm0, 'mo_coeff') and hasattr(dm0, 'mo_occ'):
+        c = cupy.asarray(dm0.mo_coeff)
+        occ = cupy.asarray(dm0.mo_occ)
+        if split:
+            if c.ndim != 2 or occ.ndim != 1:
+                return dm
+            c = cupy.stack((c, c))
+            occ = cupy.repeat(occ[None] * .5, 2, axis=0)
+        dm = tag_array(dm, mo_coeff=c, mo_occ=occ)
+    return dm
+
+
 def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
            dump_chk=True, dm0=None, callback=None, conv_check=True, **kwargs):
-    # Reject unsupported ODIIS drivers before integral work or checkpoint writes.
-    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
-    _validate_direct_odiis_entry(mf)
     conv_tol = mf.conv_tol
     mol = mf.mol
     verbose = mf.verbose
@@ -663,33 +319,8 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         dm0 = mf.get_init_guess(mol, mf.init_guess)
         t1 = log.timer_debug1('generating initial guess', *t1)
 
-    if hasattr(dm0, 'mo_coeff') and hasattr(dm0, 'mo_occ'):
-        mo_coeff = cupy.asarray(dm0.mo_coeff)
-        mo_occ = cupy.asarray(dm0.mo_occ)
-        dm0 = cupy.asarray(dm0, order='C')
-        if (mf.istype('UHF') or mf.istype('ROHF')) and dm0.ndim == 2:
-            # Split 2D closed-shell dm0 into (2, nao, nao) spin blocks before the
-            # first get_veff so direct-SCF uhf._trace_ecoul (also used by ROHF/ROKS)
-            # receives a 3D dm_last on Cycle 1.
-            dm_half = dm0 * .5
-            dm0 = cupy.stack((dm_half, dm_half), axis=0)
-            del dm_half
-            if mo_coeff.ndim == 2 and mo_occ.ndim == 1:
-                mo_coeff = cupy.stack((mo_coeff, mo_coeff), axis=0)
-                mo_occ = cupy.stack((mo_occ * .5, mo_occ * .5), axis=0)
-                dm0 = tag_array(dm0, mo_occ=mo_occ, mo_coeff=mo_coeff)
-        else:
-            dm0 = tag_array(dm0, mo_occ=mo_occ, mo_coeff=mo_coeff)
-    else:
-        dm0 = cupy.asarray(dm0, order='C')
-        if (mf.istype('UHF') or mf.istype('ROHF')) and dm0.ndim == 2:
-            dm_half = dm0 * .5
-            dm0 = cupy.stack((dm_half, dm_half), axis=0)
-            del dm_half
-
-    assert isinstance(dm0, cupy.ndarray)
-
-    dm, dm0 = dm0, None
+    dm = _normalize_init_dm(mf, dm0)
+    dm0 = None
     # Call get_veff before get_hcore. In PBC, the initialization for
     # two-electron integrals can be reused by get_hcore, avoiding redundant
     # initialization.
@@ -712,10 +343,6 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         return scf_conv, e_tot, mo_energy, mo_coeff, mo_occ
 
     if isinstance(mf.diis, lib.diis.DIIS):
-        # WHY: Preserve caller-supplied DIIS instances and compatible warm
-        # history without blind reset(), matching PySCF warm-start semantics.
-        # Refresh Corth via _refresh_diis_corth so any orthogonalizer shape,
-        # basis, or column-sign gauge change clears stale MO-basis errors.
         mf_diis = mf.diis
         _refresh_diis_corth(mf_diis, x_orth, s1e)
     elif mf.diis:
@@ -728,29 +355,16 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
                 mf_diis._auto_space = False
         mf_diis.rollback = mf.diis_space_rollback
         mf_diis.damp = mf.diis_damp
-        # CDIIS just require a C that's orthonormal (C.T@S@C==I), and X satisfies that.
-        can_own_corth = _can_own_diis_corth(mf, mf_diis, callback=callback)
-        if isinstance(x_orth, list): # k point
-            mf_diis.Corth = stack_with_padding(x_orth)
-        elif can_own_corth:
-            mf_diis.Corth = cupy.asarray(x_orth)
-        else:
-            mf_diis.Corth = cupy.asarray(x_orth).copy()
-        if can_own_corth:
-            mf_diis._corth_driver_owned = True
+        mf_diis.Corth = stack_with_padding(x_orth) if isinstance(x_orth, list) else x_orth
+        if callback or mf.check_convergence:
+            mf_diis.Corth = mf_diis.Corth.copy()
+        elif isinstance(mf_diis, diis.CDIIS):
             mf_diis._corth_obj = mf_diis.Corth
     else:
         mf_diis = None
     # Initialize per-run energy/secant state on energy-aware DIIS subclasses
-    # (e.g., ODIIS) so ODA avoids redundant energy_elec evaluations and warm-
-    # started instances clear stale secant pairs while keeping Pulay vectors.
-    if mf_diis is not None:
-        if hasattr(mf_diis, 'begin_trajectory'):
-            mf_diis.begin_trajectory(float(e_tot))
-        elif hasattr(mf_diis, '_e0') and (
-            (not isinstance(mf.diis, lib.diis.DIIS)) or mf_diis._e0 is None
-        ):
-            mf_diis._e0 = float(e_tot)
+    if isinstance(mf_diis, diis.ODIIS):
+        mf_diis.begin_trajectory(float(e_tot))
 
     dump_chk = dump_chk and mf.chkfile is not None
     if dump_chk:
@@ -766,7 +380,7 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         dm_last = dm
         last_hf_e = e_tot
 
-        if mf_diis is not None and hasattr(mf_diis, '_e_curr'):
+        if isinstance(mf_diis, diis.ODIIS):
             mf_diis._e_curr = float(e_tot)
         fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis, fock_last=fock_last)
         t1 = log.timer_debug1('DIIS', *t0)
@@ -882,8 +496,6 @@ def scf(mf, dm0=None, **kwargs):
     # unsupported periodic KSCF objects never reset prebuilt GDF _cderi caches.
     from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
     _validate_direct_odiis_entry(mf)
-    if getattr(mf, '_odiis_suppress_dump_chk', False):
-        kwargs['dump_chk'] = False
     cput0 = logger.init_timer(mf)
 
     mf.dump_flags()

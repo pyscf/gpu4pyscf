@@ -95,7 +95,7 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         f = cupy.asarray((asarray(damping(f[0], fock_last[0], dampa)),
                           asarray(damping(f[1], fock_last[1], dampb))))
     if diis and cycle >= diis_start_cycle:
-        f = hf._call_diis_update(diis, s1e, dm, f, mf, h1e, vhf, fock_last)
+        f = diis.update(s1e, dm, f, mf, h1e, vhf, f_prev=fock_last)
     elif diis and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
         diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
     f_raw = None

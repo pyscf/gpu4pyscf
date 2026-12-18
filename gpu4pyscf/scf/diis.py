@@ -22,9 +22,6 @@ DIIS
 
 import numpy as np
 import cupy as cp
-import scipy.linalg
-import scipy.optimize
-import pyscf.scf.diis as cpu_diis
 import gpu4pyscf.lib as lib
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
@@ -45,41 +42,12 @@ def _as_fock_array(x):
     return asarray(x)
 
 
-def _is_unmodified_builtin_func(fn, mod_name, qualname):
-    '''Return True only when ``fn`` is the original unmodified Python function
-    defined in ``mod_name`` with ``qualname`` (immune to runtime class/module
-    monkey-patching and ``@functools.wraps`` wrappers).'''
-    if fn is None or hasattr(fn, '__wrapped__'):
-        return False
-    if getattr(fn, '__module__', None) != mod_name:
-        return False
-    code = getattr(fn, '__code__', None)
-    if code is None or code.co_freevars not in ((), ('__class__',)):
-        return False
-    import os
-    import sys
-    mod = sys.modules.get(mod_name)
-    mod_file = getattr(mod, '__file__', None) if mod is not None else None
-    if not mod_file:
-        return False
-    p_fn = os.path.realpath(code.co_filename)
-    p_mod = os.path.realpath(mod_file)
-    if p_fn.endswith(('.pyc', '.pyo')):
-        p_fn = p_fn[:-1]
-    if p_mod.endswith(('.pyc', '.pyo')):
-        p_mod = p_mod[:-1]
-    if p_fn != p_mod:
-        return False
-    if getattr(fn, '__qualname__', None) == qualname:
-        return True
-    func_name = qualname.rsplit('.', 1)[-1]
-    return (not qualname.startswith('SCFWithSolvent.')) and getattr(fn, '__qualname__', None) == func_name
-
-
 # error vector = SDF-FDS
 # error vector = F_ai ~ (S-SDS)*S^{-1}FDS = FDS - SDFDS ~ FDS-SDF in converge
 class CDIIS(lib.diis.DIIS):
     incore = None
+    # Solve the real constrained Pulay problem even for complex orbitals.
+    real_coeff = True
 
     def __init__(self, mf=None, filename=None):
         lib.diis.DIIS.__init__(self, mf, filename)
@@ -87,124 +55,36 @@ class CDIIS(lib.diis.DIIS):
         self.Corth = None
         self._corth_ref = None
         self._corth_obj = None
-        self._corth_driver_owned = False
+        self._driver_corth_obj = None
         self.space = 8
         self.damp = 0
-        # Real Pulay weights keep complex Hermitian Fock diagonals strictly real
-        # after pack_tril/unpack_tril (which conjugates only off-diagonals).
-        self.real_coeff = True
-
-    def _snapshot_corth(self, corth):
-        '''Return an independent copy of Corth kept on host when offloaded
-        (incore=False) or when Corth already resides on host (e.g. hf_lowmem),
-        so caller mutations cannot alter _corth_ref without wasting GPU VRAM
-        or PCIe transfers on a host-resident Corth.'''
-        if isinstance(corth, np.ndarray):
-            return corth.copy()
-        if self.incore is False:
-            arr = asarray(corth)
-            return arr.get() if hasattr(arr, 'get') else np.array(arr, copy=True)
-        return asarray(corth).copy()
-
-    @staticmethod
-    def _corth_exact_equal(prev, curr):
-        '''Exact coordinate equality between a stored Corth snapshot and the
-        current Corth. Avoids default allclose (1e-5) that misses small-angle
-        basis rotations amplified by large Pulay weights, and compares mixed
-        host/device arrays in byte-bounded 2D slices so k-point Corth never
-        triggers a full multi-GB download.'''
-        if prev.shape != curr.shape:
-            return False
-        prev_is_host = isinstance(prev, np.ndarray)
-        curr_is_host = isinstance(curr, np.ndarray)
-        if prev_is_host and curr_is_host:
-            return bool(np.array_equal(prev, curr))
-        if prev_is_host != curr_is_host:
-            host_arr, dev_arr = (prev, curr) if prev_is_host else (curr, prev)
-            # WHY: Slice along leading k-point axes and AO rows directly without
-            # reshaping a non-contiguous 3D device array (which would copy the
-            # entire array first), and bound slice size using actual device
-            # transfer itemsize so mixed host/device dtypes never exceed 8 MiB.
-            chunk_bytes = 8 * (1024 ** 2)
-            item_bytes = max(int(dev_arr.dtype.itemsize), int(host_arr.dtype.itemsize))
-            if dev_arr.ndim <= 1:
-                step = max(1, chunk_bytes // max(item_bytes, 1))
-                n0 = int(dev_arr.shape[0]) if dev_arr.ndim == 1 else 1
-                if dev_arr.ndim == 0:
-                    blk_h = dev_arr.get() if hasattr(dev_arr, 'get') else np.asarray(dev_arr)
-                    return bool(np.array_equal(host_arr, blk_h))
-                for i0 in range(0, n0, step):
-                    i1 = min(i0 + step, n0)
-                    blk = dev_arr[i0:i1]
-                    blk_h = blk.get() if hasattr(blk, 'get') else np.asarray(blk)
-                    if not np.array_equal(host_arr[i0:i1], blk_h):
-                        return False
-                return True
-            ncols = int(dev_arr.shape[-1])
-            nrows = int(dev_arr.shape[-2])
-            row_bytes = max(ncols * item_bytes, 1)
-            step = max(1, chunk_bytes // row_bytes)
-            for prefix in np.ndindex(dev_arr.shape[:-2]):
-                h_plane = host_arr[prefix] if prefix else host_arr
-                d_plane = dev_arr[prefix] if prefix else dev_arr
-                for i0 in range(0, nrows, step):
-                    i1 = min(i0 + step, nrows)
-                    blk = d_plane[i0:i1]
-                    blk_h = blk.get() if hasattr(blk, 'get') else np.asarray(blk)
-                    if not np.array_equal(h_plane[i0:i1], blk_h):
-                        return False
-            return True
-        return bool(cp.array_equal(asarray(prev), asarray(curr)))
 
     def _check_corth_gauge(self):
-        '''Reset stale MO-basis Pulay error history if self.Corth was rebound,
-        regenerated after Corth=None, rotated, or mutated in place.'''
-        corth = self.Corth
-        if corth is None:
+        """Discard errors expressed in a different orthogonal basis."""
+        c = self.Corth
+        if c is self._corth_obj:
             return
-        # WHY: When the SCF driver owns a private DIIS instance with no user
-        # callback, Corth is fixed for the entire SCF loop; skip per-cycle full
-        # Corth D2H downloads (up to 4.6 GB/cycle on large offloaded k-point
-        # runs) and duplicate GPU snapshot VRAM while still verifying any rebind.
-        prev = getattr(self, '_corth_ref', None)
-        if getattr(self, '_corth_driver_owned', False):
-            corth_obj = getattr(self, '_corth_obj', None)
-            if corth is corth_obj:
-                return
-            if corth_obj is None and not self._bookkeep:
-                self._corth_obj = corth
-                return
-            # Corth was rebound to a different array: demote from driver-owned
-            # fast path, release the obsolete _corth_obj reference immediately,
-            # compare against it to reset stale MO-basis Pulay history, and
-            # always establish _corth_ref so later in-place edits are caught.
-            self._corth_driver_owned = False
+        prev = self._corth_ref
+        if self._corth_obj is not None:
+            # The driver basis is immutable. Once rebound, snapshot the new
+            # array even if its current values are identical to the old one.
+            prev = self._corth_obj
             self._corth_obj = None
-            curr_arr = corth if isinstance(corth, np.ndarray) else asarray(corth)
-            if corth_obj is not None and not self._corth_exact_equal(corth_obj, curr_arr) and self._bookkeep:
-                lib.diis.DIIS.reset(self)
-            self._corth_ref = self._snapshot_corth(curr_arr)
-            return
-        # WHY: Keep already-on-host Corth (e.g., low-memory LRHF/LRKS) on CPU so
-        # gauge verification does not upload and re-download the full AO matrix.
-        curr_arr = corth if isinstance(corth, np.ndarray) else asarray(corth)
+        if not self.incore or isinstance(c, np.ndarray):
+            c = cp.asnumpy(c)
+            if isinstance(prev, cp.ndarray):
+                prev = cp.asnumpy(prev)
         if prev is not None:
-            same = self._corth_exact_equal(prev, curr_arr)
-            if not same:
-                if self._bookkeep:
-                    lib.diis.DIIS.reset(self)
-                self._corth_ref = self._snapshot_corth(curr_arr)
+            xp = np if isinstance(c, np.ndarray) else cp
+            if not xp.array_equal(prev, c):
+                self._clear_history()
+            elif self._corth_ref is not None:
                 return
-            if self.incore is False and not isinstance(prev, np.ndarray):
-                self._corth_ref = self._snapshot_corth(curr_arr)
-        else:
-            self._corth_ref = self._snapshot_corth(curr_arr)
+        self._corth_ref = c if c is not self.Corth else c.copy()
 
     def reset(self, mol=None):
-        lib.diis.DIIS.reset(self, mol=mol)
-        self._corth_ref = None
-        self._corth_obj = None
-        self._driver_corth_obj = None
+        super().reset(mol)
+        self._corth_ref = self._corth_obj = self._driver_corth_obj = None
 
     def update(self, s, d, f, *args, **kwargs):
         if cp.iscomplexobj(d) or cp.iscomplexobj(f):
@@ -221,31 +101,26 @@ class CDIIS(lib.diis.DIIS):
         # Check Corth AFTER _sdf_err_vec (catching Corth=None auto-regeneration)
         # and AFTER self.incore is decided (so offloaded snapshots stay on host).
         self._check_corth_gauge()
-        if self.Corth.ndim == 3:
-            nao, nmo = self.Corth.shape[-2:]
-        else:
-            assert self.Corth.ndim == 2
-            nao, nmo = self.Corth.shape
+        assert self.Corth.ndim in (2, 3)
+        nao, nmo = self.Corth.shape[-2:]
         errvec = pack_tril(errvec.reshape(-1,nmo,nmo))
         f_prev = kwargs.get('f_prev', None)
         if not self.damp or abs(self.damp) < 1e-6 or f_prev is None:
             f_in = f
         else:
-            if isinstance(f_prev, (tuple, list)):
-                f_prev = cp.stack([asarray(x) for x in f_prev])
-            else:
-                f_prev = asarray(f_prev)
-            f_in = f * (1 - self.damp) + f_prev * self.damp
+            f_in = f * (1 - self.damp) + _as_fock_array(f_prev) * self.damp
         f_tril = pack_tril(f_in.reshape(-1,nao,nao))
-        # Transfer ownership of freshly packed exclusive buffers when base
-        # DIIS.update is unmodified; otherwise honor base-class @wraps hooks.
-        if lib.diis.DIIS.update is lib.diis._ORIG_DIIS_UPDATE:
-            xnew = lib.diis.DIIS._update_owned(self, f_tril, xerr=errvec, own_x=True, own_xerr=True)
-        else:
-            xnew = asarray(lib.diis.DIIS.update(self, f_tril, xerr=errvec))
+        xnew = super().update(f_tril, xerr=errvec)
         if self.rollback > 0 and len(self._bookkeep) == self.space:
             self._bookkeep = self._bookkeep[-self.rollback:]
         return unpack_tril(xnew).reshape(f.shape)
+
+    def _combine(self, c):
+        # A complex linear combination of Hermitian Fock matrices need not
+        # be Hermitian, even when only the lower triangle is stored.
+        if np.any(c.imag):
+            raise NotImplementedError('SCF DIIS requires real extrapolation coefficients')
+        return super()._combine(c.real)
 
     def get_num_vec(self):
         if self.rollback:
@@ -308,113 +183,58 @@ class CDIIS(lib.diis.DIIS):
 class ODIIS(CDIIS):
     '''Optimal-Damping Accelerated DIIS (ODIIS) for molecular SCF.
 
-    Algorithmic pipeline per SCF cycle (strictly 2D molecular overlap; k-point /
-    3D overlaps, 1-electron ``HF1e``, fractional smearing, and custom ``get_occ``
-    raise ``NotImplementedError``):
-      1. Soft VRAM-aware window sizing: starts at ``default_space = 15`` and
-         automatically caps down toward ``min_auto_space = 8`` if the packed
-         history exceeds ``max_vram_fraction = 5%`` of free GPU memory (never
-         overriding an explicit user ``mf.diis_space``).
-      2. Energy-aware Cances-Le Bris ODA damping on large/uphill early errors
-         (capped at 2 consecutive damped cycles; downhill cycles and Pulay
-         fallbacks reset the streak), preserving the existing Pulay subspace
-         across damped steps so multi-vector extrapolation is retained on
-         oscillating systems.
-      3. Standard Pulay extrapolation (from ``gpu4pyscf.lib.diis``)
-         coupled with Barzilai-Borwein (BB2) damped Anderson mixing
-         ``F_new = (1 - beta) * sum_i c_i F_in^(i) + beta * sum_i c_i F_out^(i)``
-         to damp charge sloshing in the orthogonal complement of the DIIS
-         subspace, turning off (``beta = 1``) once ``err_max <= 5e-4`` to
-         preserve superlinear local convergence.
+    Use ``mf.DIIS = ODIIS`` for first-order molecular SCF with integer
+    Aufbau occupations. The default window is 15, reduced to as few as 8
+    slots to target 5% of free GPU memory. An explicit ``mf.diis_space``
+    overrides this policy. Set the window before building history.
+
+    Uphill steps can use optimal damping without discarding Pulay history.
+    Other steps use Pulay extrapolation with a spectral mixing factor.
+    The thresholds and step limits are specific to this combination.
+
+    ODA: E. Cancès and C. Le Bris, Int. J. Quantum Chem. 79, 82 (2000).
+    Spectral step: J. Barzilai and J. M. Borwein, IMA J. Numer. Anal.
+    8, 141 (1988), Eq. (5), with the negative fixed-point residual.
     '''
 
-    _cpu_unsupported = True
     default_space = 15
     min_auto_space = 8
     max_vram_fraction = 0.05
     # Low-memory SCF packs h1e/vhf as 1D arrays and omits energy hooks.
     supports_lowmem = False
 
-    def to_cpu(self):
+    @staticmethod
+    def to_cpu():
         raise NotImplementedError('ODIIS is not implemented in CPU mode')
 
     def __init__(self, mf=None, filename=None):
-        if mf is not None:
-            from gpu4pyscf.scf.odiis import _validate_mf_odiis
-            _validate_mf_odiis(mf)
-        CDIIS.__init__(self, mf, filename)
+        super().__init__(mf, filename)
         self.space = self.default_space
         self._auto_space = True
         self._init_odiis_state()
 
-    def _adapt_default_space(self, slot_bytes, mem_avail):
-        '''Reduce the automatic default ODIIS window (15 -> down to min_auto_space=8)
-        toward a soft max_vram_fraction (5%) GPU memory target for the 3 packed
-        buffers per slot (AO x, AO xin, MO e). Never overrides an explicit user
-        space; the 8-slot floor may exceed 5% on extreme-AO systems (separate
-        from the automatic incore/host-offload decision).'''
-        if not getattr(self, '_auto_space', False):
-            return
-        if int(self.space) != int(self.default_space):
-            self._auto_space = False
-            return
-        slot_bytes = max(int(slot_bytes), 1)
-        budget_bytes = int(self.max_vram_fraction * max(int(mem_avail), 0))
-        max_slots = budget_bytes // slot_bytes
-        if max_slots < self.space:
-            new_space = max(int(max_slots), int(self.min_auto_space))
-            if new_space < self.space:
-                logger.debug(
-                    self,
-                    'Large system / tight GPU memory: capping default ODIIS '
-                    'space from %d to %d (slot=%.1f MiB, avail=%.1f GiB)',
-                    self.space, new_space, slot_bytes / (1024.0 ** 2),
-                    mem_avail / (1024.0 ** 3),
-                )
-                self.space = new_space
-        self._auto_space = False
-
     def _configure_storage(self, f_tril_nbytes, e_tril_nbytes, aux_full_nbytes):
-        '''Size automatic default space (soft 5% free-VRAM cap within [8, 15])
-        and incore/host storage using BOTH AO Fock buffers and MO error buffers.
-
-        WHY: Each DIIS slot stores 2 packed AO Fock arrays (output ``x`` and
-        input ``xin``, ``2 * f_tril_nbytes``) plus 1 packed MO error array
-        (``e_tril_nbytes``), alongside auxiliary ODA/BB2 history
-        (``aux_full_nbytes + 3 * f_tril_nbytes + corth_bytes``), where
-        ``aux_full_nbytes`` sums the actual resident shapes of ``_prev_d``,
-        ``_prev_f_raw``, and optional ``_prev_oda_f`` (2 AO matrices on RHF,
-        4 on UHF, 5 on ROHF) and ``corth_bytes`` accounts for the independent
-        ``_corth_ref`` gauge snapshot retained on GPU when ``incore=True``.
-        Accounting for all resident AO/MO buffers prevents underestimating
-        VRAM when choosing ``incore``.'''
-        if self.incore is None or getattr(self, '_auto_space', False):
-            mem_avail = get_avail_mem()
-            slot_bytes = 2 * int(f_tril_nbytes) + int(e_tril_nbytes)
-            self._adapt_default_space(slot_bytes, mem_avail)
-            if self.incore is None:
-                # Exact ODIIS resident footprint (space slots + auxiliary ODA/BB2
-                # buffers + independent _corth_ref snapshot when incore=True).
-                corth_bytes = (
-                    0
-                    if getattr(self, '_corth_driver_owned', False)
-                    else (
-                        int(self.Corth.nbytes)
-                        if (self.Corth is not None and hasattr(self.Corth, 'nbytes'))
-                        else 0
-                    )
-                )
-                aux_bytes = int(aux_full_nbytes) + 3 * int(f_tril_nbytes) + corth_bytes
-                est_bytes = slot_bytes * int(self.space) + aux_bytes
-                # WHY: Reserve conservative headroom (mirroring upstream CDIIS) so
-                # ODIIS incore buffers never starve downstream contiguous GPU
-                # allocations such as DF unpack work arrays (nao*nao*blksize*8B),
-                # VXC grid buffers, or CuPy pool fragmentation on tight-VRAM GPUs.
-                safety_margin = max(2 * (1024 ** 3), 2 * est_bytes)
-                self.incore = (est_bytes + safety_margin) < mem_avail
-                if not self.incore:
-                    logger.debug(self, 'Large system detected. ODIIS intermediates '
-                                 'are saved in the host memory')
+        """Choose a fixed window and storage location before the first insertion."""
+        if self.incore is not None and not self._auto_space:
+            return
+        mem_avail = get_avail_mem()
+        # Each slot holds two packed AO Focks and one packed MO error.
+        slot_bytes = 2 * f_tril_nbytes + e_tril_nbytes
+        if self._auto_space and self.space == self.default_space:
+            slots = int(self.max_vram_fraction * mem_avail) // slot_bytes
+            self.space = max(self.min_auto_space, min(slots, self.default_space))
+            if self.space < self.default_space:
+                logger.debug(self, 'Reducing ODIIS space to %d', self.space)
+        self._auto_space = False
+        if self.incore is None:
+            # Include ODA densities and raw Focks, the packed last output,
+            # BB2 pair and basis snapshot. Leave room for DF and VXC work arrays.
+            corth_bytes = 0 if self.Corth is self._corth_obj else self.Corth.nbytes
+            aux_bytes = aux_full_nbytes + 3 * f_tril_nbytes + corth_bytes
+            est_bytes = slot_bytes * self.space + aux_bytes
+            self.incore = est_bytes + max(2 * 1024**3, 2 * est_bytes) < mem_avail
+            if not self.incore:
+                logger.debug(self, 'ODIIS intermediates are saved in host memory')
 
     def _init_odiis_state(self):
         self._e0 = None
@@ -427,6 +247,7 @@ class ODIIS(CDIIS):
         self._bb_prev_fin = None
         self._bb_prev_res = None
         self._damp_streak = 0
+        self._beta = 1.0
 
     def begin_trajectory(self, e0=None):
         '''Reset transient per-run ODA/BB2 secant and damping state at the start
@@ -434,17 +255,13 @@ class ODIIS(CDIIS):
         self._init_odiis_state()
         self._e0 = e0
 
-    def _reset_pulay_subspace(self):
-        # Clear Pulay vectors/Gram matrix when resetting stale or incompatible history.
-        lib.diis.DIIS.reset(self)
-
     def reset(self, mol=None):
         CDIIS.reset(self, mol=mol)
         self.Corth = None
         self._init_odiis_state()
 
     def _store_aux(self, arr):
-        return arr.copy() if self.incore else arr.get()
+        return arr if self.incore else arr.get()
 
     def _resolve_energy(self, d, mf, h1e, vhf):
         # Track total energy e_tot uniformly across hf._kernel, ssscf_fast,
@@ -474,33 +291,25 @@ class ODIIS(CDIIS):
         '''
         d_arr = _as_fock_array(oda_dm if oda_dm is not None else d)
         if d_arr.ndim < 2:
-            return
+            raise ValueError('ODIIS requires an AO density matrix')
         f_arr = _as_fock_array(f_raw)
         oda_f_arr = _as_fock_array(oda_fock) if oda_fock is not None else None
-        nao_tmp = int(f_arr.shape[-1])
-        nmat_tmp = int(f_arr.size // max(nao_tmp * nao_tmp, 1))
-        f_tril_nbytes = nmat_tmp * (nao_tmp * (nao_tmp + 1) // 2) * int(f_arr.dtype.itemsize)
+        nao = f_arr.shape[-1]
+        f_tril = pack_tril(f_arr.reshape(-1, nao, nao))
         aux_full_nbytes = (
             int(d_arr.nbytes) + int(f_arr.nbytes)
             + (int(oda_f_arr.nbytes) if oda_f_arr is not None else 0)
         )
-        self._configure_storage(f_tril_nbytes, f_tril_nbytes, aux_full_nbytes)
+        self._configure_storage(f_tril.nbytes, f_tril.nbytes, aux_full_nbytes)
         e_tot = self._resolve_energy(d_arr, mf, h1e, vhf)
         if e_tot is None and self._e0 is not None and self._prev_e is None:
             e_tot = self._e0
-        nao = int(f_arr.shape[-1])
         self._damp_streak = 0
         self._bb_prev_fin = None
         self._bb_prev_res = None
-        self._prev_d = self._store_aux(d_arr)
-        self._prev_e = e_tot
-        self._prev_f_raw = self._store_aux(f_arr)
-        self._prev_oda_f = (
-            self._store_aux(oda_f_arr) if oda_f_arr is not None else None
-        )
-        self._prev_f_out = self._store_aux(pack_tril(f_arr.reshape(-1, nao, nao)).ravel())
+        self._record_step(d_arr, e_tot, f_arr, oda_f_arr, f_arr, nao, f_tril)
 
-    def _oda_lambda(self, d, f_oda_curr, e_tot, f_oda_prev):
+    def _oda_lambda(self, d, f_oda_curr, f_oda_prev):
         '''Cances-Le Bris optimal damping factor along the secant D_prev -> D.
 
         WHY: Along D(lam) = (1 - lam) D_prev + lam D, the exact directional
@@ -517,27 +326,17 @@ class ODIIS(CDIIS):
         (without an uphill lower clamp). Only damps when total energy rose
         (dE > 0) so downhill steps stay undamped.
         '''
-        if e_tot is None:
+        if f_oda_prev is None:
             return 1.0
-        if self._prev_d is not None and self._prev_e is not None:
-            dE = e_tot - self._prev_e
-            if dE <= 0.0:
-                return 1.0
-            if f_oda_curr is not None and f_oda_prev is not None:
-                prev_d_gpu = cp.asarray(self._prev_d)
-                prev_f_gpu = cp.asarray(f_oda_prev)
-                if d.shape == prev_d_gpu.shape and d.shape == f_oda_curr.shape == prev_f_gpu.shape:
-                    dD_flat = (d - prev_d_gpu).ravel()
-                    # Flatten to 1D and call cuBLAS cp.vdot (= sum(dD.conj() * F)).
-                    s0 = float(cp.vdot(dD_flat, prev_f_gpu.ravel()).real)
-                    s1 = float(cp.vdot(dD_flat, f_oda_curr.ravel()).real)
-                    if s0 < -1e-12 and s1 > 1e-12:
-                        # WHY: On a convex quadratic secant (s0 < 0 < s1), the
-                        # interior minimizer lam* = -s0 / (s1 - s0) strictly
-                        # lowers energy on (0, 2*lam*); enforcing a hard lower
-                        # floor above 2*lam* can turn a descending ODA mix into
-                        # an uphill step. Cap only from above at 0.75.
-                        return float(min(-s0 / (s1 - s0), 0.75))
+        if not (d.shape == self._prev_d.shape == f_oda_curr.shape == f_oda_prev.shape):
+            raise ValueError('ODIIS requires matching density and Fock shapes for ODA')
+        delta = (d - asarray(self._prev_d)).ravel()
+        s0 = float(cp.vdot(delta, asarray(f_oda_prev).ravel()).real)
+        s1 = float(cp.vdot(delta, f_oda_curr.ravel()).real)
+        if s0 < -1e-12 and s1 > 1e-12:
+            # A lower bound above twice the secant minimum can make the
+            # step uphill. Only cap the step from above.
+            return min(-s0 / (s1 - s0), 0.75)
         return 1.0
 
     def _bb_beta(self, f_in_flat, f_out_flat, f_in_host=None):
@@ -567,25 +366,21 @@ class ODIIS(CDIIS):
                     num = -float(cp.vdot(df_in, dr).real)
                     if num > 1e-24:
                         beta = float(np.clip(num / dr2, 0.25, 1.0))
-        # WHY: Reuse the already-resident host buffer when incore=False uploaded
-        # _prev_f_out to GPU, avoiding a redundant full-tril D2H transfer.
-        if (not self.incore) and f_in_host is not None:
-            self._bb_prev_fin = f_in_host.copy()
-        else:
-            self._bb_prev_fin = self._store_aux(f_in_flat)
+        self._bb_prev_fin = f_in_host if f_in_host is not None else self._store_aux(f_in_flat)
         self._bb_prev_res = self._store_aux(res)
         return beta
 
+    def _combine(self, c):
+        f_out = super()._combine(c)
+        if self._beta != 1.0 and len(c) > 1:
+            f_out *= self._beta
+            for i, ci in enumerate((1 - self._beta) * c.real):
+                f_out += ci * self._buffer['xin%d' % i]
+        return f_out
+
     def _seed_single(self, f_in_flat, f_tril, errvec):
-        self._reset_pulay_subspace()
-        if (
-            self._bb_prev_fin is not None
-            and getattr(self._bb_prev_fin, 'shape', None) == f_in_flat.shape
-            and isinstance(self._bb_prev_fin, cp.ndarray) == bool(self.incore)
-        ):
-            self._buffer['xin0'] = self._bb_prev_fin
-        else:
-            self._store('xin0', f_in_flat)
+        self._clear_history()
+        self._store('xin0', f_in_flat)
         lib.diis.DIIS.update(self, f_tril, xerr=errvec)
 
     def _record_step(self, d_oda, e_tot, f_raw, f_oda_curr, f_ret, nao, f_ret_tril=None):
@@ -602,15 +397,14 @@ class ODIIS(CDIIS):
         self._prev_f_out = self._store_aux(f_ret_tril.ravel())
         return f_ret
 
-    def update(self, s, d, f, mf=None, h1e=None, vhf=None, *args, **kwargs):
-        if mf is not None:
-            from gpu4pyscf.scf.odiis import _validate_mf_odiis
-            _validate_mf_odiis(mf)
+    def update(self, s, d, f, mf=None, h1e=None, vhf=None, *, f_prev=None,
+               oda_dm=None, oda_fock=None):
+        """Return the mixed Fock. ROHF supplies separate spin blocks for ODA."""
         if s is None or getattr(s, 'ndim', None) != 2:
             raise NotImplementedError('ODIIS requires a 2D molecular overlap matrix')
-        is_roothaan_only = (
-            getattr(f, 'focka', None) is not None and kwargs.get('oda_dm', None) is None
-        )
+        if (oda_dm is None) != (oda_fock is None):
+            raise ValueError('Supply both oda_dm and oda_fock for spin-resolved ODA')
+        is_roothaan_only = getattr(f, 'focka', None) is not None and oda_dm is None
         if cp.iscomplexobj(d) or cp.iscomplexobj(f):
             s = s.astype(cp.complex128, copy=False)
             d = d.astype(cp.complex128, copy=False)
@@ -620,117 +414,46 @@ class ODIIS(CDIIS):
         nao, nmo = self.Corth.shape[-2:]
         f = _as_fock_array(f)
         d = _as_fock_array(d)
-        nmat_f = int(f.size // max(nao * nao, 1))
-        nmat_e = int(errvec.size // max(nmo * nmo, 1))
-        f_tril_nbytes = nmat_f * (nao * (nao + 1) // 2) * int(f.dtype.itemsize)
-        e_tril_nbytes = nmat_e * (nmo * (nmo + 1) // 2) * int(errvec.dtype.itemsize)
-
-        oda_dm_kw = kwargs.get('oda_dm', None)
-        oda_f_kw = kwargs.get('oda_fock', None)
-        d_oda = _as_fock_array(oda_dm_kw) if oda_dm_kw is not None else d
-        if cp.iscomplexobj(d) or cp.iscomplexobj(f):
-            d_oda = d_oda.astype(cp.complex128, copy=False)
-
-        if is_roothaan_only:
-            f_oda_curr = None
-        elif oda_f_kw is not None:
-            f_oda_curr = _as_fock_array(oda_f_kw)
-            if cp.iscomplexobj(f_oda_curr) or cp.iscomplexobj(d_oda):
-                f_oda_curr = f_oda_curr.astype(cp.complex128, copy=False)
-        else:
-            f_oda_curr = f
-
-        aux_full_nbytes = (
-            int(d_oda.nbytes) + int(f.nbytes)
-            + (int(f_oda_curr.nbytes) if (f_oda_curr is not None and f_oda_curr is not f) else 0)
-        )
-        self._configure_storage(f_tril_nbytes, e_tril_nbytes, aux_full_nbytes)
-        # Check Corth AFTER _sdf_err_vec and _configure_storage so auto-rebuilt
-        # Corth is verified against prior history and offloaded snapshots stay on host.
-        self._check_corth_gauge()
         errvec = pack_tril(errvec.reshape(-1, nmo, nmo))
         f_tril = pack_tril(f.reshape(-1, nao, nao))
+        d_oda = d if oda_dm is None else _as_fock_array(oda_dm)
+        f_oda_curr = f if oda_fock is None else _as_fock_array(oda_fock)
+        aux_bytes = d_oda.nbytes + f.nbytes
+        if oda_fock is not None:
+            aux_bytes += f_oda_curr.nbytes
+        self._configure_storage(f_tril.nbytes, errvec.nbytes, aux_bytes)
+        self._check_corth_gauge()
 
-        err_flat = errvec.ravel()
         f_flat = f_tril.ravel()
-        err_max = float(cp.max(cp.abs(err_flat)))
+        err_max = float(cp.max(cp.abs(errvec)))
         e_tot = self._resolve_energy(d_oda, mf, h1e, vhf)
 
-        # WHY: Defer loading offloaded previous Fock matrices and computing BB2
-        # until residual/damping guards confirm they are needed, avoiding idle
-        # host-to-GPU transfers and vdot syncs during final convergence cycles.
-        oda_thresh = 0.05
         has_damp = bool(self.damp) and abs(self.damp) >= 1e-6
-        ref_e_c1 = self._prev_e if self._prev_e is not None else self._e0
-        need_c1_damp = (
-            self.get_num_vec() == 0
-            and ((ref_e_c1 is None) or (e_tot is None) or (e_tot > ref_e_c1))
-        )
-        # WHY: Gate full offloaded _prev_f_raw / _prev_oda_f H2D uploads on the
-        # exact ODA eligibility conditions (uphill energy, streak < 2, prior
-        # density available, non-Roothaan-only) so downhill large-error cycles
-        # skip 576 MB host-to-GPU uploads on 6000-AO UHF systems.
-        ref_e_oda = self._prev_e
-        need_oda = (
-            err_max > oda_thresh
-            and (not is_roothaan_only)
-            and self._damp_streak < 2
-            and self._prev_d is not None
-            and e_tot is not None
-            and ref_e_oda is not None
-            and e_tot > ref_e_oda
-        )
-        need_bb2 = (err_max > 5e-4)
+        ref_e = self._prev_e if self._prev_e is not None else self._e0
+        need_c1_damp = (self.get_num_vec() == 0 and
+                        (ref_e is None or e_tot is None or e_tot > ref_e))
+        # Use ODA on at most two consecutive uphill steps. Restore full
+        # Pulay mixing near convergence (commutator elements in Hartree).
+        need_oda = (err_max > .05 and not is_roothaan_only and self._damp_streak < 2
+                    and self._prev_d is not None and self._prev_e is not None
+                    and e_tot is not None and e_tot > self._prev_e)
+        need_bb2 = err_max > 5e-4
 
-        f_prev = kwargs.get('f_prev', None)
-        f_raw_kw = kwargs.get('f_raw_prev', None)
-        has_compat_prev_out = (
-            self._prev_f_out is not None
-            and getattr(self._prev_f_out, 'shape', None) == f_flat.shape
-        )
-        def _load_f_prev_raw():
-            if f_raw_kw is not None:
-                return _as_fock_array(f_raw_kw)
-            if self._prev_f_raw is not None:
-                cand_raw = _as_fock_array(self._prev_f_raw)
-                return cand_raw if cand_raw.shape == f.shape else None
-            if f_prev is not None:
-                cand_prev = _as_fock_array(f_prev)
-                return cand_prev if cand_prev.shape == f.shape else None
-            return None
-
-        # WHY: Only load full offloaded _prev_f_raw eagerly when ODA without
-        # separate spin Fock (non-ROHF), Cycle-1 damping, or an explicit damp/
-        # BB2 step lacking compatible packed _prev_f_out actually needs it;
-        # ROHF ODA uploads the Roothaan Fock lazily only if lam < 1.0.
-        need_f_prev_raw = (
-            (need_oda and (oda_f_kw is None or not has_compat_prev_out))
-            or need_c1_damp
-            or (has_damp and not has_compat_prev_out)
-            or (need_bb2 and not has_compat_prev_out)
-        )
-        f_prev_raw = _load_f_prev_raw() if need_f_prev_raw else None
-
-        prev_out_gpu = None
-        prev_out_host = (
-            self._prev_f_out
-            if (has_compat_prev_out and isinstance(self._prev_f_out, np.ndarray))
-            else None
-        )
+        # Keep the full raw Fock on its resident side until an uphill
+        # step actually needs it. BB2 and explicit damping only need the
+        # packed, unshifted output of the previous iteration.
+        prev = self._prev_f_out
+        f_prev_raw = self._prev_f_raw
+        if prev is None and f_prev is not None:
+            f_prev_raw = _as_fock_array(f_prev)
+            prev = pack_tril(f_prev_raw.reshape(-1, nao, nao)).ravel()
         f_in_flat = f_flat
-        if need_oda or need_c1_damp or need_bb2:
-            if has_compat_prev_out:
-                prev_out_gpu = asarray(self._prev_f_out)
-                f_in_flat = prev_out_gpu
-            elif f_prev_raw is not None and f_prev_raw.shape == f.shape:
-                f_in_flat = pack_tril(f_prev_raw.reshape(-1, nao, nao)).ravel()
-            elif f_prev is not None:
-                cand_prev = _as_fock_array(f_prev)
-                if cand_prev.shape == f.shape:
-                    f_in_flat = pack_tril(cand_prev.reshape(-1, nao, nao)).ravel()
+        if prev is not None and (need_bb2 or has_damp or need_c1_damp):
+            f_in_flat = asarray(prev)
 
         if need_bb2:
-            bb_beta = self._bb_beta(f_in_flat, f_flat, f_in_host=prev_out_host)
+            prev_host = prev if isinstance(prev, np.ndarray) else None
+            bb_beta = self._bb_beta(f_in_flat, f_flat, f_in_host=prev_host)
         else:
             bb_beta = 1.0
             # Reset BB2 secant pair while disabled so a later residual rebound
@@ -739,119 +462,41 @@ class ODIIS(CDIIS):
             self._bb_prev_fin = None
             self._bb_prev_res = None
 
-        # 1) Energy-aware ODA damping for large early errors (capped at 2
-        # genuinely executed consecutive damped steps; non-damped downhill
-        # cycles reset _damp_streak to 0 so a subsequent bounce can still damp).
+        # Prefer the ODA secant. On the first uphill step without a usable
+        # secant, take a half step. Keep any existing Pulay subspace.
+        lam = 1.
         if need_oda:
-            f_oda_prev = (
-                (_as_fock_array(self._prev_oda_f) if self._prev_oda_f is not None else None)
-                if oda_f_kw is not None
-                else f_prev_raw
-            )
-            lam = self._oda_lambda(d_oda, f_oda_curr, e_tot, f_oda_prev)
-            if lam < 1.0:
-                if f_prev_raw is None:
-                    f_prev_raw = _load_f_prev_raw()
-                if f_prev_raw is not None:
-                    self._damp_streak += 1
-                    # INVARIANT: Never unconditionally clear Pulay history on ODA
-                    # steps; with streak resets every 3rd cycle, clearing flushes
-                    # multi-vector extrapolation on oscillating systems.
-                    if self.get_num_vec() == 0:
-                        self._seed_single(f_in_flat, f_tril, errvec)
-                    f_damp = lam * f + (1.0 - lam) * f_prev_raw
-                    return self._record_step(d_oda, e_tot, f, f_oda_curr, f_damp, nao)
-            self._damp_streak = 0
-        else:
-            self._damp_streak = 0
-
-        # 2) First-DIIS-cycle moderate-error damping only when the preceding
-        # Roothaan step raised energy relative to the immediately previous cycle
-        # (handles both default diis_start_cycle == 1 and diis_start_cycle > 1).
-        if need_c1_damp and f_prev_raw is not None:
-            ref_e = self._prev_e if self._prev_e is not None else self._e0
-            if (ref_e is None) or (e_tot is None) or (e_tot > ref_e):
-                self._damp_streak += 1
+            if oda_fock is None:
+                f_prev_raw = asarray(f_prev_raw)
+            f_oda_prev = self._prev_oda_f if oda_fock is not None else f_prev_raw
+            lam = self._oda_lambda(d_oda, f_oda_curr, f_oda_prev)
+        if lam == 1. and need_c1_damp and f_prev_raw is not None:
+            lam = .5
+        if lam < 1.:
+            self._damp_streak += 1
+            if self.get_num_vec() == 0:
                 self._seed_single(f_in_flat, f_tril, errvec)
-                f_c1 = 0.5 * f + 0.5 * f_prev_raw
-                return self._record_step(d_oda, e_tot, f, f_oda_curr, f_c1, nao)
+            f_damp = lam * f + (1 - lam) * asarray(f_prev_raw)
+            return self._record_step(d_oda, e_tot, f, f_oda_curr, f_damp, nao)
+        self._damp_streak = 0
 
-        # 3) Pulay extrapolation (honoring self.damp = mf.diis_damp
-        # against the unshifted previous Fock matrix) + BB2 spectral mixing.
-        # Reuse prev_out_gpu when BB2 already uploaded _prev_f_out (1 H2D vs 3).
-        if has_damp and has_compat_prev_out:
-            f_prev_packed = prev_out_gpu if prev_out_gpu is not None else asarray(self._prev_f_out)
-            f_prev_unshifted = unpack_tril(
-                f_prev_packed.reshape(-1, f_tril.shape[-1])
-            ).reshape(f.shape)
-            f_pulay = f * (1.0 - self.damp) + f_prev_unshifted * self.damp
-            f_pulay_tril = pack_tril(f_pulay.reshape(-1, nao, nao))
-        elif has_damp and f_prev_raw is not None:
-            f_pulay = f * (1.0 - self.damp) + f_prev_raw * self.damp
-            f_pulay_tril = pack_tril(f_pulay.reshape(-1, nao, nao))
-        else:
-            f_pulay_tril = f_tril
+        # Apply explicit damping to the Pulay output, not to the raw
+        # Fock used for the ODA derivatives and BB2 residual.
+        f_pulay_tril = f_tril
+        if has_damp and prev is not None:
+            f_pulay_tril = (1 - self.damp) * f_tril + self.damp * f_in_flat.reshape(f_tril.shape)
 
-        # Clear incompatible Pulay history BEFORE writing xin into slot 0 when
-        # a caller reuses an external ODIIS across overlap-rank (nmo) or nao changes.
-        if self._bookkeep:
-            ref_slot = self._bookkeep[-1]
-            x_old = self._buffer.get('x%d' % ref_slot)
-            e_old = self._buffer.get('e%d' % ref_slot)
-            if ((x_old is not None and int(np.size(x_old)) != int(f_pulay_tril.size))
-                    or (e_old is not None and int(np.size(e_old)) != int(errvec.size))):
-                self._reset_pulay_subspace()
-        # WHY: Reconcile any cross-run diis.space expansion/shrink BEFORE
-        # computing slot so xin{slot} stays aligned with _push_vec (and is not
-        # wiped if shrinking space triggers _clear_history).
-        self._sync_space_capacity()
-        slot = self._next_slot()
+        # Use the same fixed ring slot as push_err_vec. Reuse the resident
+        # packed input, including when BB2 is off and history is on the host.
+        slot = self._head % self.space
         if need_bb2:
-            if (
-                self._bb_prev_fin is not None
-                and getattr(self._bb_prev_fin, 'shape', None) == f_in_flat.shape
-                and isinstance(self._bb_prev_fin, cp.ndarray) == bool(self.incore)
-            ):
-                # WHY: Reuse the fresh private buffer just stored in _bb_prev_fin
-                # instead of keeping a duplicate packed Fock copy across get_veff.
-                self._buffer['xin%d' % slot] = self._bb_prev_fin
-            elif (not self.incore) and prev_out_host is not None and self._diisfile is None:
-                self._buffer['xin%d' % slot] = prev_out_host.copy()
-            else:
-                self._store('xin%d' % slot, f_in_flat)
-        elif has_compat_prev_out:
-            # WHY: Keep this slot's true packed input directly in its existing
-            # resident memory space (host when offloaded, 0 H2D upload) so later
-            # residual rebounds can re-enable BB2 once a fresh secant forms.
-            self._buffer['xin%d' % slot] = self._prev_f_out.copy()
+            self._buffer['xin%d' % slot] = self._bb_prev_fin
+        elif self._prev_f_out is not None:
+            self._buffer['xin%d' % slot] = self._prev_f_out
         else:
             self._store('xin%d' % slot, f_flat)
-
-        if lib.diis.DIIS.update is lib.diis._ORIG_DIIS_UPDATE:
-            xnew = lib.diis.DIIS._update_owned(self, f_pulay_tril, xerr=errvec, own_x=True, own_xerr=True)
-        else:
-            xnew = asarray(lib.diis.DIIS.update(self, f_pulay_tril, xerr=errvec))
-
-        # Apply BB2 mixing only when err_max > 5e-4 so asymptotic Pulay
-        # superlinear convergence near the fixed point remains undamped.
-        if (bb_beta < 1.0 and need_bb2
-                and self._last_c is not None and len(self._last_slots) > 1
-                and all(
-                    ('xin%d' % s_i) in self._buffer
-                    and self._buffer['xin%d' % s_i].shape == f_flat.shape
-                    for s_i in self._last_slots
-                )):
-            f_in_mix = 0.0
-            for s_idx, ci in zip(self._last_slots, self._last_c):
-                if abs(ci) > 1e-15:
-                    f_in_mix = f_in_mix + self._buffer['xin%d' % s_idx] * ci
-            if hasattr(f_in_mix, 'dtype') and f_in_mix.dtype != xnew.dtype:
-                if (not np.iscomplexobj(xnew)) and np.iscomplexobj(f_in_mix):
-                    f_in_mix = f_in_mix.real
-                f_in_mix = f_in_mix.astype(xnew.dtype, copy=False)
-            xnew = ((1.0 - bb_beta) * cp.asarray(f_in_mix).reshape(xnew.shape) + bb_beta * xnew).astype(
-                xnew.dtype, copy=False
-            )
+        self._beta = bb_beta
+        xnew = lib.diis.DIIS.update(self, f_pulay_tril, xerr=errvec)
 
         if self.rollback > 0 and len(self._bookkeep) == self.space:
             self._bookkeep = self._bookkeep[-self.rollback:]

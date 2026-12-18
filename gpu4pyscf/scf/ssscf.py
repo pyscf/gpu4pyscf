@@ -431,7 +431,6 @@ def _build_valence_weights_and_seed_host(
     bg_floor,
     *,
     is_cplx=False,
-    amp_floor=None,
     return_extra_seeds=False,
 ):
     """Build Koopmans diagonal, MINAO weights, and a continuous full-space
@@ -445,7 +444,6 @@ def _build_valence_weights_and_seed_host(
     suppressing high-energy Rydberg continuums by ``O(bg^2 * (h_val/h_cont)^4)``
     without hard top-k cutoffs or discrete low-gap seat patches.
     """
-    del amp_floor  # Retained only for backward-compatible test signatures.
     n_spin = len(mo_semi_list)
     hdiag_blocks, w_val_blocks, w_pre_blocks, seed_blocks = [], [], [], []
     orth_blocks = []
@@ -1047,7 +1045,7 @@ def _kernel(
                 return 'escape_failed', None
 
             e_saddle = state['e_tot']
-            copy_arr = not _is_native_replacing_solvent(getattr(mf, 'with_solvent', None), mf=mf)
+            copy_arr = not _is_native_replacing_solvent(mf)
             pre_snap = _snapshot_mf_state(mf, copy_arrays=copy_arr)
             occ_np = state['occ_np']
             noccs = [int(np.sum(occ_np > 0.5))] if is_restricted else [int(np.sum(occ_np[0] > 0.5)), int(np.sum(occ_np[1] > 0.5))]
@@ -1114,7 +1112,7 @@ def _kernel(
                 best_e_k - e_saddle,
             )
 
-            if not _can_handoff_to_gdm(occ_ord_np, best_mo, fk_kick):
+            if not _can_handoff_to_gdm(occ_ord_np):
                 fk_kick_list = [fk_kick] if is_restricted else [fk_kick[0], fk_kick[1]]
                 bm_list = [best_mo] if is_restricted else [best_mo[0], best_mo[1]]
                 bm_semi, _, bm_e_np = _semicanonicalize_spin_list(bm_list, fk_kick_list, noccs, s1e_gpu=s1e)
@@ -1407,6 +1405,7 @@ class SSSCF(_HybridSCFBase):
         return self.mf
 
     def kernel(self, dm0=None, dump_chk=True):
+        """Run SCF from an optional AO density and return the energy in Hartree."""
         dm0_box = [dm0]
         dm0 = None
         e_tot, stats = _kernel(

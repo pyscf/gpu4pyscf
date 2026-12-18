@@ -40,72 +40,35 @@ from gpu4pyscf.scf.diis import ODIIS
 __all__ = ['ODIIS', 'ODIIS_SCF', 'odiis']
 
 
-def _is_native_odiis_get_occ(mf):
-    """Return True only when ``mf.get_occ`` is an unmodified built-in molecular
-    Aufbau occupation rule (``RHF/RKS``, ``UHF/UKS``, ``ROHF/ROKS``, or ``GHF``)."""
-    if 'get_occ' in getattr(mf, '__dict__', {}):
-        return False
-    from gpu4pyscf.scf.diis import _is_unmodified_builtin_func
+def _validate_mf(mf, solver='ODIIS'):
+    """Check supported drivers before integral work or checkpoint writes."""
+    from gpu4pyscf.scf import ghf, hf, hf_lowmem, rohf, smearing, soscf, uhf
+    from gpu4pyscf.dft.ucdft import CDFTBaseMixin
 
-    for cls in type(mf).__mro__:
-        if 'get_occ' in cls.__dict__:
-            fn = cls.__dict__['get_occ']
-            return (
-                _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.hf', 'get_occ')
-                or _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.uhf', 'UHF.get_occ')
-                or _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.rohf', 'ROHF.get_occ')
-                or _is_unmodified_builtin_func(fn, 'gpu4pyscf.scf.ghf', 'GHF.get_occ')
-            )
-    return False
-
-
-def _validate_mf_odiis(mf):
-    """Validate that ``mf`` is a supported molecular GPU4PySCF SCF object for
-    both ``odiis(mf)`` and direct ``mf.DIIS = ODIIS`` / ``mf.diis = ODIIS()``."""
-    from gpu4pyscf.scf.hf import SCF
-    from gpu4pyscf.scf import hf_lowmem, rohf, smearing, soscf
-
-    if not isinstance(mf, SCF):
-        raise TypeError(f'ODIIS requires a gpu4pyscf SCF object, got {type(mf)}')
-    if isinstance(mf, rohf.HF1e) or mf.istype('HF1e'):
-        raise NotImplementedError('ODIIS does not support 1-electron HF1e solvers')
-    lm_kern = getattr(hf_lowmem, 'kernel', None)
-    is_lowmem = isinstance(mf, hf_lowmem.RHF) or (lm_kern is not None and getattr(type(mf), 'kernel', None) is lm_kern)
-    if not is_lowmem:
-        try:
-            from gpu4pyscf.dft import rks_lowmem
-            is_lowmem = isinstance(mf, rks_lowmem.RKS)
-        except ImportError:
-            pass
-    if is_lowmem or any('lowmem' in cls.__module__ for cls in type(mf).__mro__):
-        raise NotImplementedError('ODIIS is not supported for low-memory SCF')
+    if not isinstance(mf, hf.SCF):
+        raise TypeError(f'{solver} requires a gpu4pyscf SCF object, got {type(mf)}')
+    if isinstance(mf, rohf.HF1e):
+        raise NotImplementedError(f'{solver} does not support HF1e')
+    if isinstance(mf, hf_lowmem.RHF) or type(mf).kernel is hf_lowmem.kernel:
+        raise NotImplementedError(f'{solver} does not support low-memory SCF')
     if any(cls.__module__.startswith('gpu4pyscf.sem.') for cls in type(mf).__mro__):
-        raise NotImplementedError('ODIIS does not support semi-empirical SCF objects')
+        raise NotImplementedError(f'{solver} does not support semi-empirical SCF')
     if isinstance(mf, soscf._CIAH_SOSCF) or hasattr(mf, 'undo_newton'):
-        raise NotImplementedError('ODIIS does not support second-order Newton/SOSCF objects')
-    try:
-        from gpu4pyscf.dft.ucdft import CDFTBaseMixin
-        if isinstance(mf, CDFTBaseMixin):
-            raise NotImplementedError('ODIIS does not support constrained DFT (CDFT)')
-    except ImportError:
-        pass
-    if getattr(mf, 'n_constraints', 0) > 0:
-        raise NotImplementedError('ODIIS does not support constrained DFT (CDFT)')
-    if getattr(mf, 'kpts', None) is not None or any(
-        cls.__module__.startswith(('gpu4pyscf.pbc.', 'pyscf.pbc.')) for cls in type(mf).__mro__
-    ):
-        raise NotImplementedError('ODIIS does not support k-point / periodic SCF')
-    if mf.istype('KRHF') or mf.istype('KUHF') or mf.istype('KGHF') or mf.istype('KROHF'):
-        raise NotImplementedError('ODIIS does not support k-point / periodic SCF')
-    smear_cls = getattr(smearing, '_SmearingSCF', ())
-    if (smear_cls and isinstance(mf, smear_cls)) or hasattr(mf, 'smearing_method') or any(
-        '_Smearing' in cls.__name__ for cls in type(mf).__mro__
-    ):
-        raise NotImplementedError('ODIIS does not support fractional-occupation smearing')
-    if not _is_native_odiis_get_occ(mf):
-        raise NotImplementedError(
-            'ODIIS does not support custom get_occ / non-Aufbau root tracking (e.g., MOM)'
-        )
+        raise NotImplementedError(f'{solver} does not support Newton/SOSCF')
+    if isinstance(mf, CDFTBaseMixin) or getattr(mf, 'n_constraints', 0):
+        raise NotImplementedError(f'{solver} does not support constrained DFT')
+    if getattr(mf, 'kpts', None) is not None or hasattr(mf, 'cell'):
+        raise NotImplementedError(f'{solver} does not support periodic SCF')
+    if isinstance(mf, smearing._SmearingSCF) or hasattr(mf, 'smearing_method'):
+        raise NotImplementedError(f'{solver} does not support fractional occupations')
+    if solver != 'ODIIS':
+        if isinstance(mf, rohf.ROHF):
+            raise NotImplementedError(f'{solver} does not support ROHF/ROKS; use ODIIS')
+        if not isinstance(mf, (hf.RHF, uhf.UHF)):
+            raise NotImplementedError(f'{solver} requires molecular RHF/RKS or UHF/UKS')
+    if getattr(mf.get_occ, '__func__', None) not in (
+            hf.get_occ, uhf.UHF.get_occ, rohf.ROHF.get_occ, ghf.GHF.get_occ):
+        raise NotImplementedError(f'{solver} does not support custom get_occ or MOM')
 
 
 def _selects_odiis(mf):
@@ -125,7 +88,7 @@ def _selects_odiis(mf):
 def _validate_direct_odiis_entry(mf):
     """Fail fast before ``get_veff`` or ``chkfile`` writes when ``mf`` selects ``ODIIS``."""
     if _selects_odiis(mf):
-        _validate_mf_odiis(mf)
+        _validate_mf(mf)
 
 
 class ODIIS_SCF:
@@ -135,7 +98,7 @@ class ODIIS_SCF:
     _keys = {}
 
     def __init__(self, mf):
-        _validate_mf_odiis(mf)
+        _validate_mf(mf)
         self.mf = mf
 
     to_gpu = utils.to_gpu
@@ -163,70 +126,17 @@ class ODIIS_SCF:
     Hessian = _error_undo_first
 
     def kernel(self, dm0=None, **kwargs):
-        import inspect
-
-        _validate_mf_odiis(self.mf)
-        has_dump_arg = 'dump_chk' in kwargs
-        dump_chk = kwargs.pop('dump_chk', True)
-        had_cls = 'DIIS' in self.mf.__dict__
-        prev_cls = self.mf.__dict__.get('DIIS')
-        had_inst = 'diis' in self.mf.__dict__
-        prev_inst = self.mf.__dict__.get('diis')
-        had_dump_fn = 'dump_chk' in self.mf.__dict__
-        prev_dump_fn = self.mf.__dict__.get('dump_chk')
-        mutated_dump = False
-        if has_dump_arg:
-            accepts_dump = True
-            try:
-                cur = self.mf.kernel
-                seen = set()
-                while cur is not None and id(cur) not in seen:
-                    seen.add(id(cur))
-                    params = inspect.signature(cur, follow_wrapped=False).parameters
-                    if 'dump_chk' in params:
-                        accepts_dump = True
-                        break
-                    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                        accepts_dump = False
-                        break
-                    nxt = getattr(cur, '__wrapped__', None)
-                    if nxt is None:
-                        accepts_dump = True
-                        break
-                    self_obj = getattr(cur, '__self__', None)
-                    if self_obj is not None and getattr(nxt, '__self__', None) is None and hasattr(nxt, '__get__'):
-                        nxt = nxt.__get__(self_obj, type(self_obj))
-                    cur = nxt
-            except (TypeError, ValueError):
-                accepts_dump = True
-            if accepts_dump:
-                kwargs['dump_chk'] = dump_chk
-            elif not dump_chk:
-                # WHY: Keep self.mf.chkfile intact as a read source for
-                # init_guess='chkfile' while suppressing checkpoint writes.
-                self.mf._odiis_suppress_dump_chk = True
-                self.mf.dump_chk = lambda *a, **kw: None
-                mutated_dump = True
-        self.mf.DIIS = ODIIS
-        if not isinstance(getattr(self.mf, 'diis', True), ODIIS):
-            self.mf.diis = True
+        """Run the molecular SCF driver with ODIIS and return the total energy."""
+        mf = self.mf
+        # Restore instance overrides without shadowing inherited class defaults.
+        saved = {k: mf.__dict__[k] for k in ('DIIS', 'diis') if k in mf.__dict__}
+        mf.DIIS = ODIIS
+        mf.diis = mf.diis if isinstance(mf.diis, ODIIS) else True
         try:
-            return self.mf.kernel(dm0=dm0, **kwargs)
+            return mf.kernel(dm0=dm0, **kwargs)
         finally:
-            if mutated_dump:
-                self.mf.__dict__.pop('_odiis_suppress_dump_chk', None)
-                if had_dump_fn:
-                    self.mf.dump_chk = prev_dump_fn
-                else:
-                    self.mf.__dict__.pop('dump_chk', None)
-            if had_cls:
-                self.mf.DIIS = prev_cls
-            else:
-                self.mf.__dict__.pop('DIIS', None)
-            if had_inst:
-                self.mf.diis = prev_inst
-            else:
-                self.mf.__dict__.pop('diis', None)
+            del mf.DIIS, mf.diis
+            mf.__dict__.update(saved)
 
 
 def odiis(mf):

@@ -92,14 +92,7 @@ def to_cpu(method, out=None):
             continue
         # Convert only the keys that are defined in the corresponding GPU class
         if key in cls_keys:
-            if isinstance(val, type):
-                if getattr(val, '_cpu_unsupported', False):
-                    raise NotImplementedError(f'{val.__name__} is not implemented in CPU mode')
-                if val.__module__.startswith('gpu4pyscf'):
-                    from importlib import import_module
-                    mod_v = import_module(val.__module__.replace('gpu4pyscf', 'pyscf'))
-                    val = getattr(mod_v, val.__name__)
-            elif hasattr(val, 'to_cpu'):
+            if hasattr(val, 'to_cpu'):
                 val = val.to_cpu()
             elif isinstance(val, cupy.ndarray):
                 val = val.get()
