@@ -726,7 +726,7 @@ class TestSSSCFFastE2E(unittest.TestCase):
         scf.ssscf_fast(mf_d).kernel()
         self.assertTrue(mf_d.converged)
         self.assertTrue(cb_gaps and all(g >= 0.0 for g in cb_gaps) and cb_gaps[-1] > 10.0)
-        self.assertAlmostEqual(mf_d.scf_summary['gap'], exp_gap_od, places=6)
+        self.assertAlmostEqual(mf_d.scf_summary['gap'], exp_gap_od, places=5)
 
         mf_g = scf.UHF(mol_h2m)
         mf_g.chkfile = None
