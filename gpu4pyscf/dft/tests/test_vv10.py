@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 import pyscf
 from gpu4pyscf.dft import rks, uks
-from gpu4pyscf.dft.numint import VV10EmulationMode
+from gpu4pyscf import __config__
 from gpu4pyscf.lib.multi_gpu import num_devices
 
 def setUpModule():
@@ -52,7 +52,7 @@ def tearDownModule():
     del mol_unrestricted
 
 
-def run_energy_and_grad(mol_in, emulation_mode, restricted=True, density_fitting=False):
+def run_energy_and_grad(mol_in, restricted=True, density_fitting=False):
     xc = 'wB97M-V'
     if restricted:
         mf = rks.RKS(mol_in, xc=xc)
@@ -64,7 +64,7 @@ def run_energy_and_grad(mol_in, emulation_mode, restricted=True, density_fitting
     mf.direct_scf_tol = 1e-14
     if density_fitting:
         mf = mf.density_fit(auxbasis='def2-universal-jkfit')
-    mf._vv10_emulation_mode = emulation_mode
+    mf._numint.mixed_precision = True
     e_tot = mf.kernel()
     assert mf.converged
 
@@ -79,16 +79,23 @@ class KnownValues(unittest.TestCase):
         e_ref = ref['energy']
         g_ref = ref['gradient']
         cyc_ref = ref['cycles']
-        for mode in (
-            VV10EmulationMode.FFLOAT_CONSERVATIVE,
-        ):
-            e_emul, g_emul, cyc_emul = run_energy_and_grad(
-                mol_in, mode,
-                restricted=restricted, density_fitting=density_fitting,
-            )
-            self.assertLess(abs(e_emul - e_ref), 1e-10)
-            self.assertLessEqual(abs(cyc_emul - cyc_ref), 2)
-            self.assertLess(np.max(np.abs(g_emul - g_ref)), 1e-6)
+        e_emul, g_emul, cyc_emul = run_energy_and_grad(
+            mol_in, restricted=restricted, density_fitting=density_fitting,
+        )
+        self.assertLess(abs(e_emul - e_ref), 1e-10)
+        self.assertLessEqual(abs(cyc_emul - cyc_ref), 2)
+        self.assertLess(np.max(np.abs(g_emul - g_ref)), 1e-6)
+
+    def test_mixed_precision(self):
+        with pyscf.lib.temporary_env(__config__, mixed_precision=True):
+            mf = rks.RKS(mol)
+            other = uks.UKS(mol_unrestricted)
+            other._numint.mixed_precision = False
+            self.assertTrue(__config__.mixed_precision)
+            self.assertFalse(other._numint.mixed_precision)
+            __config__.mixed_precision = False
+            self.assertFalse(rks.RKS(mol)._numint.mixed_precision)
+            self.assertTrue(mf._numint.mixed_precision)
 
     @unittest.skipIf(num_devices > 1, '')
     def test_vv10_emulation_rks(self):

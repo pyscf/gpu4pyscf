@@ -451,9 +451,9 @@ __global__ static void vv10_uppertriangular_eval_farfield(
                     uj += u_ji;
                     wj = fmaf(u_ji, r2, wj);
                 }
-                ej = __shfl_sync(0xFFFFFFFFu, ej, next_tid_in_warp);
-                uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp);
-                wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp);
+                ej = __shfl_sync(0xFFFFFFFFu, ej, next_tid_in_warp, 32);
+                uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp, 32);
+                wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp, 32);
             }
             shared_ej[i_warp][i_half_block * 32 + tid_in_warp] = ej;
             shared_uj[i_warp][i_half_block * 32 + tid_in_warp] = uj;
@@ -630,10 +630,10 @@ __global__ static void vv10_uppertriangular_eval_nearfield(
                     uj += u_ji;
                     wj = fmaf(u_ji, r2.hi, wj);
 
-                    ej.hi = __shfl_sync(0xFFFFFFFFu, ej.hi, next_tid_in_warp);
-                    ej.lo = __shfl_sync(0xFFFFFFFFu, ej.lo, next_tid_in_warp);
-                    uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp);
-                    wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp);
+                    ej.hi = __shfl_sync(0xFFFFFFFFu, ej.hi, next_tid_in_warp, 32);
+                    ej.lo = __shfl_sync(0xFFFFFFFFu, ej.lo, next_tid_in_warp, 32);
+                    uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp, 32);
+                    wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp, 32);
                 }
                 shared_ej[i_warp][i_half_block * 32 + tid_in_warp] = ej;
                 shared_uj[i_warp][i_half_block * 32 + tid_in_warp] = uj;
@@ -753,9 +753,9 @@ __global__ static void vv10_uppertriangular_eval_nearfield(
                         uj += u_ji;
                         wj = fmaf(u_ji, r2, wj);
 
-                        ej = __shfl_sync(0xFFFFFFFFu, ej, next_tid_in_warp);
-                        uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp);
-                        wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp);
+                        ej = __shfl_sync(0xFFFFFFFFu, ej, next_tid_in_warp, 32);
+                        uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp, 32);
+                        wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp, 32);
                     }
                     e_boxb = ffloat_add(e_boxb, ffloat{e_i_fp32, 0.0f});
                     shared_ej[i_warp][i_half_block * 32 + tid_in_warp] = ffloat_add(shared_ej[i_warp][i_half_block * 32 + tid_in_warp], ffloat{ej, 0.0f});
@@ -782,10 +782,10 @@ __global__ static void vv10_uppertriangular_eval_nearfield(
                         uj += u_ji;
                         wj = fmaf(u_ji, r2.hi, wj);
 
-                        ej.hi = __shfl_sync(0xFFFFFFFFu, ej.hi, next_tid_in_warp);
-                        ej.lo = __shfl_sync(0xFFFFFFFFu, ej.lo, next_tid_in_warp);
-                        uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp);
-                        wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp);
+                        ej.hi = __shfl_sync(0xFFFFFFFFu, ej.hi, next_tid_in_warp, 32);
+                        ej.lo = __shfl_sync(0xFFFFFFFFu, ej.lo, next_tid_in_warp, 32);
+                        uj = __shfl_sync(0xFFFFFFFFu, uj, next_tid_in_warp, 32);
+                        wj = __shfl_sync(0xFFFFFFFFu, wj, next_tid_in_warp, 32);
                     }
                     shared_ej[i_warp][i_half_block * 32 + tid_in_warp] = ffloat_add(shared_ej[i_warp][i_half_block * 32 + tid_in_warp], ej);
                     shared_uj[i_warp][i_half_block * 32 + tid_in_warp] += uj; shared_wj[i_warp][i_half_block * 32 + tid_in_warp] += wj;

@@ -558,7 +558,6 @@ class GateFractionalOccupations:
                 occ = np.full_like(energies, 0. if target == 0 else 2., dtype=float)
                 self.entropy = 0.
             else:
-                # Reuse the solver, replacing KRKS's (N+1)//2 by real N/2.
                 mu, occ = smearing._smearing_optimize(
                     f_occ, energies.ravel(), target / 2, sigma)
                 self.entropy = 2 * self._get_entropy(energies.ravel(), occ, mu) / nkpts
