@@ -24,7 +24,7 @@ from pyscf.scf import hf as hf_cpu
 from pyscf.scf import chkfile
 from gpu4pyscf.lib.cupy_helper import asarray, pack_tril, unpack_tril, tag_array
 from gpu4pyscf.lib.diis import DIIS
-from gpu4pyscf.scf import diis, jk, j_engine, hf
+from gpu4pyscf.scf import diis, j_engine, hf
 from gpu4pyscf.lib import logger
 
 __all__ = [
@@ -247,11 +247,7 @@ class RHF(hf.RHF):
             dm_or_wfn = self.make_wfn(self.mo_coeff, self.mo_occ)
 
         omega = mol.omega
-        if omega in self._opt_gpu:
-            vhfopt = self._opt_gpu[omega]
-        else:
-            self._opt_gpu[omega] = vhfopt = jk._VHFOpt(
-                mol, self.direct_scf_tol).build()
+        vhfopt = hf._get_vhfopt(self, mol, omega)
         if omega in self._opt_jengine:
             jopt = self._opt_jengine[omega]
         else:
@@ -266,7 +262,7 @@ class RHF(hf.RHF):
         vhf, vj = vj, None
 
         dm = lambda: self._delta_rdm1(dm_or_wfn, dm_last, vhfopt)
-        vk = vhfopt.get_k(dm, hermi, log, omega, None, None)
+        vk = vhfopt.get_k(dm, hermi, log)
         assert vk.ndim == 3
         vk = vhfopt.apply_coeff_CT_mat_C(vk)
         vk *= -.5

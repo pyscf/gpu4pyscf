@@ -25,6 +25,7 @@ from collections import Counter
 from pyscf.gto import ANG_OF, ATOM_OF, NPRIM_OF, NCTR_OF, PTR_COORD, PTR_COEFF
 from pyscf import lib, gto
 from pyscf.scf import _vhf
+from gpu4pyscf.lib.rys import _get_rys_table, _check_rsh_factors
 from gpu4pyscf.lib.cupy_helper import (
     load_library, condense, transpose_sum, hermi_triu, asarray, ndarray)
 from gpu4pyscf.lib.utils import nearest_power2 as _nearest_power2
@@ -57,6 +58,17 @@ THREADS = 256
 GROUP_SIZE = 256
 Q_COND_MARGIN = 4.
 
+def _resolve_vhfopt(mol, vhfopt, omega, lr_factor, sr_factor):
+    if vhfopt is None:
+        return _VHFOpt(mol, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor).build()
+    if omega is None and lr_factor is None and sr_factor is None:
+        return vhfopt
+    if vhfopt.rsh == _check_rsh_factors(mol, omega, lr_factor, sr_factor):
+        return vhfopt
+    # An explicit operator overrides the supplied optimizer for this call only.
+    return _VHFOpt(mol, vhfopt.direct_scf_tol, vhfopt.tile, omega=omega,
+                   lr_factor=lr_factor, sr_factor=sr_factor).build()
+
 def get_jk(mol, dm, hermi=0, vhfopt=None, with_j=True, with_k=True,
            omega=None, lr_factor=None, sr_factor=None, verbose=None):
     r'''Compute Coulomb (J) and exchange (K) matrices.
@@ -75,7 +87,8 @@ def get_jk(mol, dm, hermi=0, vhfopt=None, with_j=True, with_k=True,
         - ``1``: Hermitian
         - ``2``: anti-Hermitian
     vhfopt : gpu4ypscf.scf.jk._VHFOpt object, optional
-        Handler for JK matrix computation.
+        Optimizer for exchange. Explicit operator arguments override its
+        settings for this call only.
     with_j : bool, optional
         Whether to compute the Coulomb (J) matrix. If ``False``, the returned
         J matrix is ``None``.
@@ -95,8 +108,8 @@ def get_jk(mol, dm, hermi=0, vhfopt=None, with_j=True, with_k=True,
     Notes
     -----
     When omega, lr_factor, and sr_factor parameters are specified, the K matrix
-    is computed using the attenuated Coulomb operator. J matrix is always
-    computed using the standard Coulomb operator 1/r.
+    is computed using the attenuated Coulomb operator. J follows mol.omega
+    and is full range when mol.omega is zero.
 
     Returns
     -------
@@ -112,8 +125,12 @@ def get_jk(mol, dm, hermi=0, vhfopt=None, with_j=True, with_k=True,
     log = logger.new_logger(mol, verbose)
     cput0 = log.init_timer()
 
-    if vhfopt is None:
-        vhfopt = _VHFOpt(mol).build()
+    if not with_k:
+        return get_j(mol, dm, hermi, vhfopt, verbose), None
+    vhfopt = _resolve_vhfopt(mol, vhfopt, omega, lr_factor, sr_factor)
+    if not with_j or vhfopt.rsh != _check_rsh_factors(mol, None, None, None):
+        vj = get_j(mol, dm, hermi, vhfopt, verbose) if with_j else None
+        return vj, get_k(mol, dm, hermi, vhfopt)
 
     dm = cp.asarray(dm, order='C')
     nao_orig = dm.shape[-1]
@@ -122,32 +139,9 @@ def get_jk(mol, dm, hermi=0, vhfopt=None, with_j=True, with_k=True,
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
     dms = cp.asarray(dms, order='C')
 
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
-
-    if omega == 0:
-        vj, vk = vhfopt.get_jk(dms, hermi, log)
-        assert lr_factor == 1
-    else:
-        if with_k:
-            vk = vhfopt.get_k(dms, hermi, log, omega, lr_factor, sr_factor)
-        if with_j:
-            dms = transpose_sum(dms)
-            dms *= .5
-            vj = vhfopt.get_j(dms, log)
-
-    if with_k:
-        #:vk = cp.einsum('pi,npq,qj->nij', vhfopt.coeff, vk, vhfopt.coeff)
-        vk = vhfopt.apply_coeff_CT_mat_C(vk)
-        vk = vk.reshape(dm.shape)
-    else:
-        vk = None
-
-    if with_j:
-        #:vj = cp.einsum('pi,npq,qj->nij', vhfopt.coeff, vj, vhfopt.coeff)
-        vj = vhfopt.apply_coeff_CT_mat_C(vj)
-        vj = vj.reshape(dm.shape)
-    else:
-        vj = None
+    vj, vk = vhfopt.get_jk(dms, hermi, log)
+    vj = vhfopt.apply_coeff_CT_mat_C(vj).reshape(dm.shape)
+    vk = vhfopt.apply_coeff_CT_mat_C(vk).reshape(dm.shape)
     log.timer('vj and vk', *cput0)
     return vj, vk
 
@@ -168,7 +162,8 @@ def get_k(mol, dm, hermi=0, vhfopt=None, omega=None, lr_factor=None, sr_factor=N
         - ``1``: Hermitian
         - ``2``: anti-Hermitian
     vhfopt : gpu4ypscf.scf.jk._VHFOpt object, optional
-        Handler for K matrix computation.
+        Optimizer for exchange. Explicit operator arguments override its
+        settings for this call only.
     omega : float, optional
         Range-separation parameter. Together with ``lr_factor`` and
         ``sr_factor``, defines the range-separated Coulomb operator used in
@@ -188,8 +183,7 @@ def get_k(mol, dm, hermi=0, vhfopt=None, omega=None, lr_factor=None, sr_factor=N
     log = logger.new_logger(mol)
     cput0 = log.init_timer()
 
-    if vhfopt is None:
-        vhfopt = _VHFOpt(mol).build()
+    vhfopt = _resolve_vhfopt(mol, vhfopt, omega, lr_factor, sr_factor)
 
     dm = cp.asarray(dm, order='C')
     nao_orig = dm.shape[-1]
@@ -197,7 +191,7 @@ def get_k(mol, dm, hermi=0, vhfopt=None, omega=None, lr_factor=None, sr_factor=N
     #:dms = cp.einsum('pi,nij,qj->npq', vhfopt.coeff, dms, vhfopt.coeff)
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
 
-    vk = vhfopt.get_k(dms, hermi, log, omega, lr_factor, sr_factor)
+    vk = vhfopt.get_k(dms, hermi, log)
     #:vk = cp.einsum('pi,npq,qj->nij', vhfopt.coeff, vk, vhfopt.coeff)
     vk = vhfopt.apply_coeff_CT_mat_C(vk)
     vk = vk.reshape(dm.shape)
@@ -209,14 +203,11 @@ def get_j(mol, dm, hermi=0, vhfopt=None, verbose=None):
     '''
     log = logger.new_logger(mol, verbose)
     cput0 = log.init_timer()
-    if vhfopt is None:
-        vhfopt = _VHFOpt(mol).build()
+    vhfopt = _resolve_vhfopt(mol, vhfopt, mol.omega, None, None)
 
     dm = cp.asarray(dm, order='C')
     nao_orig = dm.shape[-1]
     dms = dm.reshape(-1,nao_orig,nao_orig)
-    n_dm = dms.shape[0]
-    assert n_dm == 1
     #:dms = cp.einsum('pi,nij,qj->npq', vhfopt.coeff, dms, vhfopt.coeff)
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
     if hermi != 1:
@@ -395,9 +386,18 @@ def apply_coeff_C_mat(right_matrix, mol, sorted_mol, uniq_l_ctr,
 
     return out.reshape(batch_shape + (n_cartesian, n_second))
 
+# Operator selection for _VHFOpt
+#
+# Operator    Schwarz bounds    Integral evaluation
+# FR          FR                FR
+# LR          LR                LR
+# SR          SR                SR
+# Mixed       Mixed             Mixed
 class _VHFOpt:
-    def __init__(self, mol, direct_scf_tol=1e-13, tile=TILE):
+    def __init__(self, mol, direct_scf_tol=1e-13, tile=TILE, *,
+                 omega=None, lr_factor=None, sr_factor=None):
         self.mol = mol
+        self.rsh = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
         self.direct_scf_tol = direct_scf_tol
         self.h_shls = None
         self.tile = tile
@@ -414,8 +414,10 @@ class _VHFOpt:
     def build(self, group_size=None, verbose=None):
         log = logger.new_logger(self.mol, verbose)
         cput0 = log.init_timer()
-        mol = self.sorted_mol = SortedGTO.from_mol(
+        self.sorted_mol = SortedGTO.from_mol(
             self.mol, decontract=True, diffuse_cutoff=0.3)
+        self._rys_envs = {}
+        mol = self.sorted_mol
         l_ctr_counts = mol.l_ctr_counts
 
         # very high angular momentum basis are processed on CPU
@@ -428,7 +430,7 @@ class _VHFOpt:
             self.h_shls = []
 
         self.bas_pair_cache = _cache_q_cond_and_non0pairs(
-            mol, self.rys_envs, self.direct_scf_tol, self.tile)
+            mol, self.rys_envs, self.direct_scf_tol, self.tile, rsh=self.rsh)
         log.timer('Initialize q_cond', *cput0)
         return self
 
@@ -479,6 +481,43 @@ class _VHFOpt:
     @property
     def coeff(self):
         return self.sorted_mol.ctr_coeff
+
+    def _contract_high_l(self, dms, hermi, log, vj=None, vk=None):
+        """Add CPU contributions from quartets with at least one shell above LMAX."""
+        log.debug3('Integrals for %s functions on CPU', lib.param.ANGULAR[LMAX+1])
+        mol = self.sorted_mol
+        scripts = []
+        if vj is not None:
+            scripts.append('ji->s2kl')
+        if vk is not None:
+            scripts.append('jk->s2il' if hermi == 1 else 'jk->s1il')
+        shls_excludes = [0, self.h_shls[0]] * 4
+        omega, lr, sr = self.rsh
+        # A mixed CPU contraction starts with FR and adds the LR correction.
+        cpu_omega = 0. if lr and sr else (omega if sr else abs(omega))
+        with mol.with_range_coulomb(cpu_omega):
+            vs_h = _vhf.direct_mapdm('int2e_cart', 's8', scripts,
+                                     dms, 1, mol._atm, mol._bas, mol._env,
+                                     shls_excludes=shls_excludes)
+        factor = sr if sr else lr
+        if factor != 1:
+            for v in vs_h:
+                v *= factor
+        if omega != 0 and lr and sr:
+            with mol.with_range_coulomb(abs(omega)):
+                vs_lr = _vhf.direct_mapdm('int2e_cart', 's8', scripts,
+                                          dms, 1, mol._atm, mol._bas, mol._env,
+                                          shls_excludes=shls_excludes)
+            for v, v_lr in zip(vs_h, vs_lr):
+                v += (lr - sr) * v_lr
+
+        if vj is not None:
+            vj += hermi_triu(asarray(vs_h[0]))
+        if vk is not None:
+            vk1 = asarray(vs_h[-1])
+            if hermi == 1:
+                vk1 = hermi_triu(vk1)
+            vk += vk1
 
     def get_jk(self, dms, hermi, verbose):
         '''
@@ -533,13 +572,12 @@ class _VHFOpt:
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
             rys_envs = self.rys_envs
+            rys = _get_rys_table(2 * min(LMAX, uniq_l.max()) + 1, *self.rsh)
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
             workers = gpu_specs['multiProcessorCount']
             # An additional integer to count for the proccessed pair_ijs
             pool = cp.empty(workers*QUEUE_DEPTH+3, dtype=np.int32)
-
-            omega, lr_factor, sr_factor = 0., 1., 1.
 
             timing_collection = _TimingCollector(log.timer_debug1)
             kern_counts = 0
@@ -560,10 +598,7 @@ class _VHFOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.c_double(omega),
-                    ctypes.c_double(lr_factor),
-                    ctypes.c_double(sr_factor),
-                    ctypes.byref(rys_envs),
+                    ctypes.byref(rys_envs), ctypes.byref(rys),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
@@ -578,7 +613,7 @@ class _VHFOpt:
                     ctypes.c_float(log_cutoff),
                     ctypes.c_float(dm_penalty),
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
-                    mol._bas.ctypes, mol._env.ctypes,
+                    mol._bas.ctypes,
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError(f'RYS_build_jk kernel for {llll} failed')
@@ -618,25 +653,8 @@ class _VHFOpt:
             log.debug1('kernel launches %d', sum(x[2] for x in results))
             _TimingCollector.summary(log.debug1, (x[3] for x in results))
 
-        h_shls = self.h_shls
-        if h_shls:
-            log.debug3('Integrals for %s functions on CPU',
-                       lib.param.ANGULAR[LMAX+1])
-            scripts = ['ji->s2kl']
-            if hermi == 1:
-                scripts.append('jk->s2il')
-            else:
-                scripts.append('jk->s1il')
-            shls_excludes = [0, h_shls[0]] * 4
-            vs_h = _vhf.direct_mapdm('int2e_cart', 's8', scripts,
-                                     dms, 1, mol._atm, mol._bas, mol._env,
-                                     shls_excludes=shls_excludes)
-            vj1 = asarray(vs_h[0])
-            vk1 = asarray(vs_h[1])
-            if hermi == 1:
-                vk1 = hermi_triu(vk1)
-            vj += hermi_triu(vj1)
-            vk += vk1
+        if self.h_shls:
+            self._contract_high_l(dms, hermi, log, vj=vj, vk=vk)
         return vj, vk
 
     def get_j(self, dms, verbose):
@@ -698,6 +716,7 @@ class _VHFOpt:
                 _atm.data.ptr, _bas.data.ptr, _env.data.ptr,
                 pair_loc_on_gpu.data.ptr,
             )
+            rys = _get_rys_table(2 * min(LMAX, uniq_l.max()) + 1, *self.rsh)
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
@@ -729,7 +748,7 @@ class _VHFOpt:
                     ctypes.cast(vj_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.byref(rys_envs), (ctypes.c_int*3)(*scheme),
+                    ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*3)(*scheme),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -743,7 +762,7 @@ class _VHFOpt:
                     ctypes.c_float(log_cutoff),
                     ctypes.c_float(dm_penalty),
                     ctypes.cast(pool.data.ptr, ctypes.c_void_p),
-                    mol._bas.ctypes, mol._env.ctypes,
+                    mol._bas.ctypes,
                     ctypes.c_int(nao_pairs),
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
@@ -774,20 +793,11 @@ class _VHFOpt:
         vj = transpose_sum(asarray(vj))
         vj *= 2.
 
-        h_shls = self.h_shls
-        if h_shls:
-            log.debug3('Integrals for %s functions on CPU',
-                       lib.param.ANGULAR[LMAX+1])
-            scripts = ['ji->s2kl']
-            shls_excludes = [0, h_shls[0]] * 4
-            vs_h = _vhf.direct_mapdm('int2e_cart', 's8', scripts,
-                                     dms, 1, mol._atm, mol._bas, mol._env,
-                                     shls_excludes=shls_excludes)
-            vj1 = asarray(vs_h[0])
-            vj += hermi_triu(vj1)
+        if self.h_shls:
+            self._contract_high_l(dms, 1, log, vj=vj)
         return vj
 
-    def get_k(self, dms, hermi, verbose, omega, lr_factor, sr_factor):
+    def get_k(self, dms, hermi, verbose):
         '''
         Build K matrix for the sorted_mol. Density matrices dms and the return K
         matrix are all corresponding to the sorted_mol
@@ -815,8 +825,6 @@ class _VHFOpt:
 
         diffuse_exps, diffuse_ctr_coef = extract_pgto_params(mol, 'diffuse')
 
-        omega, lr_factor, sr_factor = _check_rsh_factors(self.mol, omega, lr_factor, sr_factor)
-
         # Share a list iterator: concurrent next() calls can re-enter a generator.
         tasks = iter([(i,j,k,l)
                       for i in range(n_groups)
@@ -841,6 +849,7 @@ class _VHFOpt:
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
                               for k, v in self.bas_pair_cache.items()}
             rys_envs = self.rys_envs
+            rys = _get_rys_table(2 * min(LMAX, uniq_l.max()) + 1, *self.rsh)
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
             workers = gpu_specs['multiProcessorCount']
@@ -864,10 +873,7 @@ class _VHFOpt:
                     ctypes.cast(vk.data.ptr, ctypes.c_void_p),
                     ctypes.cast(dms.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(n_dm), ctypes.c_int(nao),
-                    ctypes.c_double(omega),
-                    ctypes.c_double(lr_factor),
-                    ctypes.c_double(sr_factor),
-                    ctypes.byref(rys_envs),
+                    ctypes.byref(rys_envs), ctypes.byref(rys),
                     (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(SHM_SIZE),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
@@ -916,27 +922,8 @@ class _VHFOpt:
             log.debug1('kernel launches %d', sum(x[1] for x in results))
             _TimingCollector.summary(log.debug1, (x[2] for x in results))
 
-        h_shls = self.h_shls
-        if h_shls:
-            log.debug3('Integrals for %s functions on CPU',
-                       lib.param.ANGULAR[LMAX+1])
-            scripts = []
-            if hermi == 1:
-                scripts.append('jk->s2il')
-            else:
-                scripts.append('jk->s1il')
-            shls_excludes = [0, h_shls[0]] * 4
-            assert (lr_factor == sr_factor == 1 or
-                    (lr_factor, sr_factor) == (0, 1) or
-                    (lr_factor, sr_factor) == (1, 0))
-            with mol.with_range_coulomb(omega):
-                vs_h = _vhf.direct_mapdm('int2e_cart', 's8', scripts,
-                                         dms, 1, mol._atm, mol._bas, mol._env,
-                                         shls_excludes=shls_excludes)
-            vk1 = asarray(vs_h[0])
-            if hermi == 1:
-                vk1 = hermi_triu(vk1)
-            vk += vk1
+        if self.h_shls:
+            self._contract_high_l(dms, hermi, log, vk=vk)
         return vk
 
 def iter_cart_xyz(n):
@@ -987,21 +974,22 @@ def _j_engine_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
         unit += gout_size
         with_gout = True
 
-    if mol.omega < 0:
-        unit += nroots*2
     counts = (shm_size-ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
     return n, gout_stride, with_gout
 
-def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=True):
+def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=True, rsh=None):
     '''A fast routine to estimate the Schwarz inequality condition
     log(sqrt(absmax( (ij|ij) ))).
     Note the high angular momentum bases are excluded.
     '''
     from gpu4pyscf.pbc.scf.rsjk import libpbc, _group_by_split_points
     assert isinstance(mol, SortedMole)
-    omega = mol.omega
+    if rsh is None:
+        rsh = _check_rsh_factors(mol, None, None, None)
+    omega, lr, sr = rsh
+    pure_sr = omega != 0 and lr == 0
     ls = np.arange(LMAX+1)
     li = ls[:,None]
     lj = ls
@@ -1009,8 +997,7 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     nfi = (li + 1) * (li + 2) // 2
     nfj = (lj + 1) * (lj + 2) // 2
     nroots = lij + 1
-    if omega < 0:
-        nroots *= 2
+    rys = _get_rys_table(2 * min(LMAX, mol.uniq_l_ctr[:,0].max()) + 1, *rsh)
 
     SIZEOF_FLOAT = ctypes.sizeof(ctypes.c_float)
     gout_width = 29
@@ -1080,30 +1067,22 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     bas_ij_cum = np.cumsum(bas_ij_counts)
     bas_ij_idx = cp.array(cp.hstack(bas_ij_cache.values()), dtype=np.uint32)
 
-    lr_factor = sr_factor = 1
-    if omega < 0:
-        lr_factor = 0
-    if omega > 0:
-        sr_factor = 0
     nbatches_shl_pair = len(shl_pair_offsets) - 1
     q_out = cp.empty(len(bas_ij_idx), dtype=np.float32)
     libvhf_rys.int2e_qcond_estimator.restype = ctypes.c_int
     err = libvhf_rys.int2e_qcond_estimator(
         ctypes.cast(q_out.data.ptr, ctypes.c_void_p),
-        ctypes.byref(rys_envs),
+        ctypes.byref(rys_envs), ctypes.byref(rys),
         ctypes.c_int(max_shm_size),
         ctypes.c_int(nbatches_shl_pair),
         ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
         ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
         ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
         ctypes.c_void_p(stream.ptr))
     if err != 0:
         raise RuntimeError('int2e_qcond_estimator kernel failed')
 
-    if omega < 0:
+    if pure_sr:
         diffuse_exps, diffuse_ctr_coef = extract_pgto_params(mol, 'diffuse')
         diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
         diffuse_ctr_coef = cp.asarray(diffuse_ctr_coef, dtype=np.float32)
@@ -1124,65 +1103,17 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     split_points = cp.arange(math.log(precision), 2., Q_COND_MARGIN)
     q_cond_cache = {}
     q_cond = cp.split(q_out, bas_ij_cum[:-1])
-    if omega < 0:
+    if pure_sr:
         s_cond = cp.split(s_out, bas_ij_cum[:-1])
     for i, key in enumerate(bas_ij_cache):
         idx = _group_by_split_points(q_cond[i], split_points)
         pair_ij = bas_ij_cache[key][idx]
         q_cond_ij = q_cond[i][idx]
         s_cond_ij = q_cond_ij
-        if omega < 0:
+        if pure_sr:
             s_cond_ij = s_cond[i][idx]
         q_cond_cache[key] = pair_ij, q_cond_ij, s_cond_ij
     return q_cond_cache
-
-def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
-    '''
-    The exchange operator of the range-separation hybrid functional is
-
-        lr_factor * erf(|omega|r12)/r12 + sr_factor * erfc(|omega|r12)/r12.
-
-    This function returns (omega, lr_factor, sr_factor) that are compatible for
-    rys_contract_k CUDA kernel. In this kernel, omega<0 indicates that SR
-    contribution needs to be evaluated, which will allocate 2*nrys roots.
-    '''
-    if omega is None:
-        omega = mol.omega
-
-    if lr_factor is None and sr_factor is None:
-        # This is the convention employed by libcint, which uses the sign of
-        # omega to determine the lr_factor and sr_factor
-        if omega == 0:
-            lr_factor = sr_factor = 1
-        elif omega < 0: # short-range Coulomb
-            lr_factor, sr_factor = 0, 1
-        else: # long-range
-            lr_factor, sr_factor = 1, 0
-    elif lr_factor is None: # short-range
-        if omega == 0:
-            lr_factor = sr_factor
-        else:
-            # omega<0 is allowed, following libcint convention
-            lr_factor = 0
-    elif sr_factor is None: # long-range
-        if omega == 0:
-            sr_factor = lr_factor
-        else:
-            # libcint convention requires omega>0 for long-range
-            assert omega > 0
-            sr_factor = 0
-    else:
-        # When lr_factor and sr_factor are both provided, omega >= 0 is enforced
-        if omega == 0:
-            assert lr_factor == sr_factor
-        elif lr_factor == sr_factor: # identical to full-range
-            omega = 0
-
-    if sr_factor != 0 and omega != 0:
-        # rys_contract_k kernel follows libcint convention, which uses omega<0
-        # to indicate SR Coulomb potential
-        omega = -abs(omega)
-    return omega, lr_factor, sr_factor
 
 class _TimingCollector:
     def __init__(self, timer):

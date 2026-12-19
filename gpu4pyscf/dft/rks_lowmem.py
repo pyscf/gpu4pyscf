@@ -21,7 +21,7 @@ import cupy as cp
 from pyscf import lib as pyscf_lib
 from gpu4pyscf.lib import logger
 from gpu4pyscf.dft import numint, gen_grid, rks
-from gpu4pyscf.scf import hf_lowmem, jk, j_engine
+from gpu4pyscf.scf import hf, hf_lowmem, j_engine
 from gpu4pyscf.lib.cupy_helper import (
     tag_array, pack_tril, asarray)
 from pyscf import __config__
@@ -67,13 +67,8 @@ class RKS(rks.RKS):
         return rks.KohnShamDFT.dump_flags(self, verbose)
 
     def _get_k_sorted_mol(self, dm_or_wfn, hermi, omega, log):
-        mol = self.mol
-        with mol.with_range_coulomb(omega):
-            vhfopt = self._opt_gpu.get(omega)
-            if vhfopt is None:
-                vhfopt = self._opt_gpu[omega] = jk._VHFOpt(
-                    mol, self.direct_scf_tol).build()
-            return vhfopt.get_k(dm_or_wfn, hermi, log)
+        vhfopt = hf._get_vhfopt(self, self.mol, omega)
+        return vhfopt.get_k(dm_or_wfn, hermi, log)
 
     def get_veff(self, mol, dm_or_wfn, dm_last=None, vhf_last=None, hermi=1):
         '''Constructus the lower-triangular part of the Fock matrix.'''
@@ -109,11 +104,6 @@ class RKS(rks.RKS):
         cput1 = log.timer('vxc', *cput0)
 
         omega = mol.omega
-        if omega in self._opt_gpu:
-            vhfopt = self._opt_gpu[omega]
-        else:
-            self._opt_gpu[omega] = vhfopt = jk._VHFOpt(
-                mol, self.direct_scf_tol).build()
         if omega in self._opt_jengine:
             jopt = self._opt_jengine[omega]
         else:
@@ -138,8 +128,9 @@ class RKS(rks.RKS):
         vk = None
         if ni.libxc.is_hybrid_xc(self.xc):
             omega, alpha, hyb = ni.rsh_and_hybrid_coeff(self.xc, spin=mol.spin)
+            vhfopt = hf._get_vhfopt(self, mol, omega, alpha, hyb)
             dm = lambda: self._delta_rdm1(dm_or_wfn, dm_last, vhfopt)
-            vk = vhfopt.get_k(dm, hermi, log, omega, alpha, hyb)
+            vk = vhfopt.get_k(dm, hermi, log)
             assert vk.ndim == 3
             vk = vhfopt.apply_coeff_CT_mat_C(vk[0])
             vk = pack_tril(vk)

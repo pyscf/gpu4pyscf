@@ -21,6 +21,7 @@ import numpy as np
 import cupy as cp
 import math
 from pyscf import gto, lib
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.__config__ import shm_size
 from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.lib import logger
@@ -109,6 +110,7 @@ def _ao2mo_general(vhfopt, mo_coeffs, omega=None):
     assert all(uniq_l <= LMAX)
 
     rys_envs = vhfopt.rys_envs
+    rys = _get_rys_table(2 * uniq_l.max() + 1, omega, lr_factor, sr_factor)
     kern = libvhf_rys.RYS_fill_int4c2e
 
     kl0 = kl1 = 0
@@ -132,10 +134,7 @@ def _ao2mo_general(vhfopt, mo_coeffs, omega=None):
             err = kern(
                 ctypes.cast(eri[ij0:ij1].data.ptr, ctypes.c_void_p),
                 ctypes.c_int(kl1 - kl0),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
-                ctypes.byref(rys_envs), (ctypes.c_int*8)(*shls_slice),
+                ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(shm_size),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                 ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),

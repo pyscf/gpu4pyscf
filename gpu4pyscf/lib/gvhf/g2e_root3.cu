@@ -176,16 +176,13 @@ static void GINTint2e_jk_kernel1111(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -599,16 +596,13 @@ static void GINTint2e_jk_kernel2011(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -969,16 +963,13 @@ static void GINTint2e_jk_kernel2020(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -1397,16 +1388,13 @@ static void GINTint2e_jk_kernel2021(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -1922,16 +1910,13 @@ static void GINTint2e_jk_kernel2110(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -2423,16 +2408,13 @@ static void GINTint2e_jk_kernel2111(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -3060,16 +3042,13 @@ static void GINTint2e_jk_kernel2120(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -3564,16 +3543,13 @@ static void GINTint2e_jk_kernel2200(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -3987,16 +3963,13 @@ static void GINTint2e_jk_kernel2210(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -4484,16 +4457,13 @@ static void GINTint2e_jk_kernel3010(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -4875,16 +4845,13 @@ static void GINTint2e_jk_kernel3011(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -5374,16 +5341,13 @@ static void GINTint2e_jk_kernel3020(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -5820,16 +5784,13 @@ static void GINTint2e_jk_kernel3100(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -6207,16 +6168,13 @@ static void GINTint2e_jk_kernel3110(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
 
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];
@@ -6705,15 +6663,12 @@ static void GINTint2e_jk_kernel3200(GINTEnvVars envs, JKMatrix jk, BasisProdOffs
         double aijkl = aij + akl;
         double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0; 
-        a0 *= theta;
         double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
         double rw[6];
         double root0, weight0;
-        GINTrys_root<3>(x, rw);
-        GINTscale_u<3>(rw, theta);
+        GINTrys_root<3>(a0, x, omega, rw);
         int irys;
         for (irys = 0; irys < 3; ++irys) {
             root0 = rw[irys];

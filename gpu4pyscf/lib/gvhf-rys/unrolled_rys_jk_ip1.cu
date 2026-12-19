@@ -1,6 +1,6 @@
 
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/create_tasks.cu"
 #include "gvhf-rys/unrolled_kernels.cuh"
 
@@ -35,7 +35,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -155,7 +155,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -280,7 +280,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -400,7 +400,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -590,7 +590,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -710,7 +710,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -1052,7 +1052,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -1172,7 +1172,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -1504,7 +1504,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -1624,7 +1624,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -2164,7 +2164,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -2284,7 +2284,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -2856,7 +2856,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -3408,7 +3408,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -3528,7 +3528,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -3717,7 +3717,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -3837,7 +3837,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -4179,7 +4179,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -4299,7 +4299,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -4860,7 +4860,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -4980,7 +4980,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -5528,7 +5528,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -5661,7 +5661,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -7780,7 +7780,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -7900,7 +7900,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -8236,7 +8236,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -8356,7 +8356,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -8912,7 +8912,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -9045,7 +9045,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -10972,7 +10972,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -11092,7 +11092,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -11671,7 +11671,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -12232,7 +12232,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -12352,7 +12352,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -12538,7 +12538,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -12658,7 +12658,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -12997,7 +12997,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -13117,7 +13117,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -13681,7 +13681,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -13801,7 +13801,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -14349,7 +14349,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -14482,7 +14482,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -16568,7 +16568,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -16688,7 +16688,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -17025,7 +17025,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -17145,7 +17145,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -17709,7 +17709,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -17842,7 +17842,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -20097,7 +20097,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -20230,7 +20230,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -22439,7 +22439,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -22559,7 +22559,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -23110,7 +23110,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -23243,7 +23243,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -25337,7 +25337,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -25457,7 +25457,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -25787,7 +25787,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -25907,7 +25907,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -26460,7 +26460,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -26593,7 +26593,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -28463,7 +28463,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -28583,7 +28583,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -29159,7 +29159,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -29712,7 +29712,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -29832,7 +29832,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -30383,7 +30383,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -30516,7 +30516,7 @@ while (1) {
                     }
                 }
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 double s0, s1, s2;
                 double Ix, Iy, Iz;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -32382,7 +32382,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -32502,7 +32502,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -33077,7 +33077,7 @@ while (1) {
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor, nsq_per_block, 1, 0);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) {
                     continue;
                 }
@@ -33601,7 +33601,7 @@ while (1) {
 }
 }
 
-int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, JKMatrix *jk, BoundsInfo *bounds,
+int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKMatrix *jk, BoundsInfo *bounds,
                          float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                          float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                          uint32_t *pool, int *head, int workers, cudaStream_t stream)
@@ -33747,14 +33747,14 @@ int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, JKMatrix *jk, BoundsInfo *bounds,
     case 35: // (0, 1, 2, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_0120); break;
     case 36: // (0, 1, 2, 1)
-        buflen = 5760 + iprim * jprim + 3;
+        buflen = 5376 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_0121); break;
     case 50: // (0, 2, 0, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_0200); break;
     case 55: // (0, 2, 1, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_0210); break;
     case 56: // (0, 2, 1, 1)
-        buflen = 5760 + iprim * jprim + 3;
+        buflen = 5376 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_0211); break;
     case 60: // (0, 2, 2, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_0220); break;
@@ -33767,36 +33767,36 @@ int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, JKMatrix *jk, BoundsInfo *bounds,
     case 135: // (1, 0, 2, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1020); break;
     case 136: // (1, 0, 2, 1)
-        buflen = 4608 + iprim * jprim + 3;
+        buflen = 4224 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1021); break;
     case 150: // (1, 1, 0, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1100); break;
     case 155: // (1, 1, 1, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1110); break;
     case 156: // (1, 1, 1, 1)
-        buflen = 5760 + iprim * jprim + 3;
+        buflen = 5376 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1111); break;
     case 160: // (1, 1, 2, 0)
-        buflen = 4608 + iprim * jprim + 3;
+        buflen = 4224 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1120); break;
     case 175: // (1, 2, 0, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1200); break;
     case 180: // (1, 2, 1, 0)
-        buflen = 4608 + iprim * jprim + 3;
+        buflen = 4224 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_1210); break;
     case 250: // (2, 0, 0, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2000); break;
     case 255: // (2, 0, 1, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2010); break;
     case 256: // (2, 0, 1, 1)
-        buflen = 4224 + iprim * jprim + 3;
+        buflen = 3840 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2011); break;
     case 260: // (2, 0, 2, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2020); break;
     case 275: // (2, 1, 0, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2100); break;
     case 280: // (2, 1, 1, 0)
-        buflen = 4224 + iprim * jprim + 3;
+        buflen = 3840 + iprim * jprim + 3;
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2110); break;
     case 300: // (2, 2, 0, 0)
         LAUNCH_JKMATRIX_KERNEL(rys_vjk_ip1_2200); break;

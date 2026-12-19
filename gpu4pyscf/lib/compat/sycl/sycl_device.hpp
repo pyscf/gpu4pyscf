@@ -102,6 +102,7 @@ enum cudaFuncCache {
 
 using cudaStream_t = sycl::queue&;
 namespace syclex = sycl::ext::oneapi;
+using float2 = sycl::float2;
 using double2 = sycl::double2;
 
 #define rnorm3d(d1,d2,d3) (1 / sycl::length(sycl::double3((d1), (d2), (d3))))

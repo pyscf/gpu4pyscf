@@ -46,15 +46,11 @@ static void GINT_g1e(double* __restrict__ g, const double* __restrict__ grid_poi
     const double q_over_p_plus_q = charge_exponent > 0.0 ? charge_exponent / (aij + charge_exponent) : 1.0;
     const double sqrt_q_over_p_plus_q = charge_exponent > 0.0 ? sqrt(q_over_p_plus_q) : 1.0;
     a0 *= q_over_p_plus_q;
-    const double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-    const double sqrt_theta = omega > 0.0 ? sqrt(theta) : 1.0;
-    a0 *= theta;
 
-    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_theta * sqrt_q_over_p_plus_q;
+    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_q_over_p_plus_q;
     const double boys_input = a0 * (PCx * PCx + PCy * PCy + PCz * PCz);
     double uw[NROOTS * 2];
-    GINTrys_root<NROOTS>(boys_input, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, boys_input, omega, uw);
 
     const double* __restrict__ u = uw;
     const double* __restrict__ w = u + NROOTS;
@@ -163,15 +159,11 @@ static void GINT_g1e_save_u2(double* __restrict__ g, double* __restrict__ u2_sav
     const double q_over_p_plus_q = charge_exponent > 0.0 ? charge_exponent / (aij + charge_exponent) : 1.0;
     const double sqrt_q_over_p_plus_q = charge_exponent > 0.0 ? sqrt(q_over_p_plus_q) : 1.0;
     a0 *= q_over_p_plus_q;
-    const double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-    const double sqrt_theta = omega > 0.0 ? sqrt(theta) : 1.0;
-    a0 *= theta;
 
-    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_theta * sqrt_q_over_p_plus_q;
+    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_q_over_p_plus_q;
     const double boys_input = a0 * (PCx * PCx + PCy * PCy + PCz * PCz);
     double uw[NROOTS * 2];
-    GINTrys_root<NROOTS>(boys_input, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, boys_input, omega, uw);
 
     const double* __restrict__ u = uw;
     const double* __restrict__ w = u + NROOTS;
@@ -278,15 +270,11 @@ static void GINT_g1e_without_hrr(double* __restrict__ g, const double grid_x, co
     const double q_over_p_plus_q = charge_exponent > 0.0 ? charge_exponent / (aij + charge_exponent) : 1.0;
     const double sqrt_q_over_p_plus_q = charge_exponent > 0.0 ? sqrt(q_over_p_plus_q) : 1.0;
     a0 *= q_over_p_plus_q;
-    const double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-    const double sqrt_theta = omega > 0.0 ? sqrt(theta) : 1.0;
-    a0 *= theta;
 
-    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_theta * sqrt_q_over_p_plus_q;
+    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_q_over_p_plus_q;
     const double boys_input = a0 * (PCx * PCx + PCy * PCy + PCz * PCz);
     double uw[NROOTS * 2];
-    GINTrys_root<NROOTS>(boys_input, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, boys_input, omega, uw);
 
     const double* __restrict__ u = uw;
     const double* __restrict__ w = u + NROOTS;
@@ -375,15 +363,11 @@ static void GINT_g1e_without_hrr_save_u2(double* __restrict__ g, double* __restr
     const double q_over_p_plus_q = charge_exponent > 0.0 ? charge_exponent / (aij + charge_exponent) : 1.0;
     const double sqrt_q_over_p_plus_q = charge_exponent > 0.0 ? sqrt(q_over_p_plus_q) : 1.0;
     a0 *= q_over_p_plus_q;
-    const double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-    const double sqrt_theta = omega > 0.0 ? sqrt(theta) : 1.0;
-    a0 *= theta;
 
-    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_theta * sqrt_q_over_p_plus_q;
+    const double prefactor = 2.0 * M_PI / aij * eij * sqrt_q_over_p_plus_q;
     const double boys_input = a0 * (PCx * PCx + PCy * PCy + PCz * PCz);
     double uw[NROOTS * 2];
-    GINTrys_root<NROOTS>(boys_input, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, boys_input, omega, uw);
 
     const double* __restrict__ u = uw;
     const double* __restrict__ w = u + NROOTS;

@@ -2,20 +2,20 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gpu_compat.h"
-#include "rys/rsh_rys_roots.cuh"
+#include "pbc/sr_rys_roots.cuh"
 
 #define KERNEL_ARGS \
-    double *out, const RysTableDesc& sr_desc, PBCIntEnvVars& envs, uint32_t *img_pool, \
+    double *out, PBCIntEnvVars& envs, const RysDesc& rys, uint32_t *img_pool, \
     uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size, \
-    ShellTripletTaskInfo *ijk_tasks_info, double omega, \
+    ShellTripletTaskInfo *ijk_tasks_info, \
     int shm_size, int iprim, int jprim, int kprim, uint32_t *bas_ij_idx, \
     int *ao_pair_loc, int ao_pair_offset, int aux_offset, \
     int nauxbas, int naux, \
     int thread_id, int worker_id, double *shared_memory
 
 #define CALL_UNROLLED_KERNEL(KERNEL) \
-    KERNEL(out, sr_desc, envs, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
-    ijk_tasks_info, omega, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
+    KERNEL(out, envs, rys, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
+    ijk_tasks_info, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
     ao_pair_offset, aux_offset, nauxbas, naux, thread_id, worker_id, shared_memory)
 
 
@@ -30,7 +30,7 @@ void int3c2e_000(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double abs_om = fabs(omega);
+    double abs_om = rys.omega;
     double omega2 = abs_om * abs_om;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
@@ -69,8 +69,8 @@ void int3c2e_000(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double theta = aij * ak / (aij + ak);
-            SR_RysPre1 pre;
-            sr_rys_precompute1(theta, abs_om, omega2, sr_desc, pre);
+            SR_RysPre pre;
+            sr_rys_precompute(1, theta, abs_om, omega2, *rys.rsh, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -91,7 +91,7 @@ void int3c2e_000(KERNEL_ARGS)
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double r_arr[1], w_arr[1];
-                if (sr_rys_roots1_eval(theta, rr, Kab, pre, r_arr, w_arr)) {
+                if (sr_rys_roots_eval(1, theta, rr, Kab, pre, r_arr, w_arr)) {
                     gout[0] += fac * w_arr[0];
                 }
             }
@@ -117,7 +117,7 @@ void int3c2e_100(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double abs_om = fabs(omega);
+    double abs_om = rys.omega;
     double omega2 = abs_om * abs_om;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
@@ -156,8 +156,8 @@ void int3c2e_100(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double theta = aij * ak * inv_aa;
-            SR_RysPre1 pre;
-            sr_rys_precompute1(theta, abs_om, omega2, sr_desc, pre);
+            SR_RysPre pre;
+            sr_rys_precompute(1, theta, abs_om, omega2, *rys.rsh, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -178,7 +178,7 @@ void int3c2e_100(KERNEL_ARGS)
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double r_arr[1], w_arr[1];
-                if (sr_rys_roots1_eval(theta, rr, Kab, pre, r_arr, w_arr)) {
+                if (sr_rys_roots_eval(1, theta, rr, Kab, pre, r_arr, w_arr)) {
                     double rt_aij = r_arr[0] * inv_aa * ak;
                     double fw = fac * w_arr[0];
                     gout[0] += (xjxi * aj_aij - xpq * rt_aij) * fw;
@@ -211,7 +211,7 @@ void int3c2e_110(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double abs_om = fabs(omega);
+    double abs_om = rys.omega;
     double omega2 = abs_om * abs_om;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
@@ -253,8 +253,8 @@ void int3c2e_110(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double theta = aij * ak * inv_aa;
-            SR_RysPre2 pre;
-            sr_rys_precompute2(theta, abs_om, omega2, sr_desc, pre);
+            SR_RysPre pre;
+            sr_rys_precompute(2, theta, abs_om, omega2, *rys.rsh, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -275,7 +275,7 @@ void int3c2e_110(KERNEL_ARGS)
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double r_arr[2], w_arr[2];
-                if (!sr_rys_roots2_eval(theta, rr, Kab, pre, r_arr, w_arr)) continue;
+                if (!sr_rys_roots_eval(2, theta, rr, Kab, pre, r_arr, w_arr)) continue;
                 double fac1 = fac;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = w_arr[irys];
@@ -334,7 +334,7 @@ void int3c2e_001(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double abs_om = fabs(omega);
+    double abs_om = rys.omega;
     double omega2 = abs_om * abs_om;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
@@ -373,8 +373,8 @@ void int3c2e_001(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double theta = aij * ak * inv_aa;
-            SR_RysPre1 pre;
-            sr_rys_precompute1(theta, abs_om, omega2, sr_desc, pre);
+            SR_RysPre pre;
+            sr_rys_precompute(1, theta, abs_om, omega2, *rys.rsh, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -395,7 +395,7 @@ void int3c2e_001(KERNEL_ARGS)
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double r_arr[1], w_arr[1];
-                if (sr_rys_roots1_eval(theta, rr, Kab, pre, r_arr, w_arr)) {
+                if (sr_rys_roots_eval(1, theta, rr, Kab, pre, r_arr, w_arr)) {
                     double rt_ak = r_arr[0] * inv_aa * aij;
                     double fw = fac * w_arr[0];
                     gout[0] += (xpq * rt_ak) * fw;
@@ -427,7 +427,7 @@ void int3c2e_101(KERNEL_ARGS)
     double *env = envs.env;
     double *img_coords = envs.img_coords;
     int nimgs = envs.nimgs;
-    double abs_om = fabs(omega);
+    double abs_om = rys.omega;
     double omega2 = abs_om * abs_om;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
         int ijk_id = rem_task_idx[task_id];
@@ -468,8 +468,8 @@ void int3c2e_101(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double theta = aij * ak * inv_aa;
-            SR_RysPre2 pre;
-            sr_rys_precompute2(theta, abs_om, omega2, sr_desc, pre);
+            SR_RysPre pre;
+            sr_rys_precompute(2, theta, abs_om, omega2, *rys.rsh, pre);
             for (int img = 0; img < img_tile_size; img++) {
                 int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
                 int jL = img_jk / nimgs;
@@ -490,7 +490,7 @@ void int3c2e_101(KERNEL_ARGS)
                 double zpq = zij - env[rk+2] - img_coords[kL*3+2];
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double r_arr[2], w_arr[2];
-                if (!sr_rys_roots2_eval(theta, rr, Kab, pre, r_arr, w_arr)) continue;
+                if (!sr_rys_roots_eval(2, theta, rr, Kab, pre, r_arr, w_arr)) continue;
                 double fac1 = fac;
                 for (int irys = 0; irys < 2; ++irys) {
                     double wt = w_arr[irys];
@@ -542,8 +542,8 @@ void int3c2e_101(KERNEL_ARGS)
 }
 
 __device__ inline
-int int3c2e_unrolled(double *out, double omega, const RysTableDesc& sr_desc,
-                     PBCIntEnvVars& envs, uint32_t *img_pool,
+int int3c2e_unrolled(double *out,
+                     PBCIntEnvVars& envs, const RysDesc& rys, uint32_t *img_pool,
                      uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size,
                      ShellTripletTaskInfo *ijk_tasks_info,
                      int shm_size, int iprim, int jprim, int kprim, int li, int lj, int lk,

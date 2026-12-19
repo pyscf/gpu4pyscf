@@ -31,7 +31,7 @@ from gpu4pyscf.grad import tduks as tduks_grad
 from gpu4pyscf.scf import ucphf
 import os
 from gpu4pyscf.tdscf._uhf_resp_sf import mcfun_eval_xc_adapter_sf
-from gpu4pyscf.scf.jk import _VHFOpt
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
 from gpu4pyscf.tdscf.uhf import SpinFlipTDHF
 
@@ -493,16 +493,10 @@ class Gradients(tduhf_grad.Gradients):
             an array of shape (Natm, 3).
         """
         mf = self.base._scf
-        vhfopt = mf._opt_gpu.get(omega)
-        if vhfopt is None:
-            # For LDA and GGA, only mf._opt_jengine is initialized
-            mol = mf.mol
-            with mol.with_range_coulomb(omega):
-                vhfopt = mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
+        vhfopt = _get_vhfopt(mf, mf.mol, omega, lr_factor, sr_factor)
         if isinstance(dm_list, cp.ndarray) and dm_list.ndim == 2:
             dm_list = dm_list[None]
         ejk = _jk_energies_per_atom(vhfopt, dm_list, j_factor, k_factor,
-                                    omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
                                     sum_results=sum_results, verbose=verbose)
         return ejk
 

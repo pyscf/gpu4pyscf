@@ -7,7 +7,7 @@ add_library(pbc SHARED
   contract_int3c2e_pvp.cu
   overlap.cu ppnl.cu
   supmol_sr_estimator.cu
-  rys_roots_dat.cu
+  ../gvhf-rys/rys_constant.cu
   rys_contract_k.cu rys_contract_jk_ip1.cu
   rys_contract_j.cu
   unrolled_rys_k.cu
@@ -24,10 +24,7 @@ gpu4pyscf_configure_gpu_target(pbc)
 add_dependencies(pbc rys)
 
 if (USE_SYCL)
-  # rys_roots_dat.cu is included by rys_roots.cuh as constexpr tables; do not
-  # also compile it as its own TU.
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/rys_roots_dat.cu
-    PROPERTIES HEADER_FILE_ONLY ON)
+  set_source_files_properties(../gvhf-rys/rys_constant.cu PROPERTIES HEADER_FILE_ONLY ON)
   # gvhf-rys/vhf.cuh spells the gxyz device_global s_rys_gxyz_offset. libpbc.so
   # and libgvhf_rys.so are loaded into one process with no DT_NEEDED link and
   # default symbol visibility, so identical names would bind both libraries to

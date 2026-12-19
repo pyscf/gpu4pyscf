@@ -364,16 +364,46 @@ def test_get_k_rsh_distant_centers():
     k_lr = get_jk(mol, dm, hermi=1, with_j=False, omega=omega)[1]
     k_sr = get_jk(mol, dm, hermi=1, with_j=False, omega=-omega)[1]
     assert abs(k_lr[0, 1]) > .05
-    for lr_factor, sr_factor in ((.65, .19), (1., 0.), (0., 1.), (1., 1.)):
+    for lr_factor, sr_factor in ((.65, .19), (1., 0.), (0., 1.), (1., 1.), (1., 5.)):
         ref = lr_factor * k_lr + sr_factor * k_sr
         vk = jk.get_k(mol, cp.asarray(dm), hermi=1, omega=omega,
                       lr_factor=lr_factor, sr_factor=sr_factor)
         assert abs(vk.get() - ref).max() < 1e-10
 
+    for lr_factor, sr_factor in ((.9, .1), (-.2, .7), (1e-9, 1.)):
+        with pytest.raises(ValueError, match='LR/SR'):
+            jk.get_k(mol, cp.asarray(dm), hermi=1, omega=omega,
+                     lr_factor=lr_factor, sr_factor=sr_factor)
+
+def test_mixed_schwarz_tight_shells():
+    from gpu4pyscf import scf as gpu_scf
+    mol = gto.M(atom='He 0 0 0', basis=[[0, [1e5, 1.]], [1, [1e3, 1.]]], verbose=0)
+    dm = np.diag([1e-3, 0., 0., 0.])
+    mf = gpu_scf.RHF(mol)
+    j = get_jk(mol, dm, with_k=False)[0]
+    lr = get_jk(mol, dm, omega=.3)[1]
+    sr = get_jk(mol, dm, omega=-.3)[1]
+    # Warm both pure caches. LR screening would discard the mixed (sp|sp).
+    for omega, ref in ((.3, lr), (-.3, sr)):
+        assert abs(mf.get_k(mol, dm, omega=omega) - ref).max() < 1e-10
+    for omega in (.3, -.3):
+        ref = lr + .15 * sr
+        k = mf.get_k(mol, dm, omega=omega, lr_factor=1., sr_factor=.15)
+        assert abs(k - ref).max() < 1e-10
+        opt = mf._opt_gpu[omega, 1., .15]
+        assert opt.rsh == (-.3, 1., .15)
+        assert opt.sorted_mol.omega == 0.
+        vj, vk = mf.get_jk(mol, dm, omega=omega, lr_factor=1., sr_factor=.15)
+        assert mf._opt_gpu[omega, 1., .15] is opt
+        assert abs(vj - j).max() < 1e-10
+        assert abs(vk - ref).max() < 1e-10
+
+    with pytest.raises(ValueError, match='LR/SR'):
+        mf.get_k(mol, dm, omega=.3, lr_factor=1., sr_factor=.1)
+    assert (.3, 1., .1) not in mf._opt_gpu
+    assert mf._opt_gpu[.3, 1., .15].rsh == (-.3, 1., .15)
+
 def test_get_jk_rsh_stacked_dms():
-    # J for several densities at a range-separation omega goes through the
-    # J engine (_VHFOpt.get_j). jk.get_jk documents a full-range J there;
-    # SCF.get_jk evaluates it under mol.with_range_coulomb(omega), like pyscf.
     from gpu4pyscf import scf as gpu_scf
     mol = pyscf.M(atom='''
     N  0.000  0.000  0.000
@@ -385,8 +415,11 @@ def test_get_jk_rsh_stacked_dms():
     dms = np.random.rand(2, nao, nao) - .5
     dms = np.einsum('xij,xkj->xik', dms, dms)
     ref_j_full = get_jk(mol, dms, hermi=1, with_k=False)[0]
+    mf = gpu_scf.UHF(mol)
+    mf.get_jk(mol, dms, with_k=False)
+    fr_opt = mf._opt_gpu[0., None, None]
     for omega in (.3, -.3):
-        ref_j, ref_k = get_jk(mol, dms, hermi=1, omega=omega)
+        _, ref_k = get_jk(mol, dms, hermi=1, omega=omega)
         for with_k in (False, True):
             vj, vk = jk.get_jk(mol, cp.asarray(dms), hermi=1, with_k=with_k,
                                omega=omega)
@@ -394,9 +427,10 @@ def test_get_jk_rsh_stacked_dms():
             assert abs(vj.get() - ref_j_full).max() < 1e-9
             if with_k:
                 assert abs(vk.get() - ref_k).max() < 1e-9
-            vj, vk = gpu_scf.UHF(mol).get_jk(mol, cp.asarray(dms), hermi=1,
-                                             with_k=with_k, omega=omega)
-            assert abs(vj.get() - ref_j).max() < 1e-9
+            vj, vk = mf.get_jk(mol, cp.asarray(dms), hermi=1, with_k=with_k, omega=omega)
+            assert mf._opt_gpu[0., None, None] is fr_opt
+            assert ((omega, None, None) in mf._opt_gpu) == with_k
+            assert abs(vj.get() - ref_j_full).max() < 1e-9
             if with_k:
                 assert abs(vk.get() - ref_k).max() < 1e-9
 
@@ -411,7 +445,9 @@ def test_jk_get_k_sr():
     dm = cp.asarray(dm.dot(dm.T))
     mol.omega = -.3
     vk = jk.get_k(mol, dm, hermi=1)
-    assert abs(lib.fp(vk.get()) - -1.8653967312459407) < 1e-13
+    ref = get_jk(mol, dm.get(), hermi=1, with_j=False)[1]
+    assert abs(vk.get() - ref).max() < 5e-12
+    assert abs(lib.fp(vk.get()) - -1.86539673124179) < 1e-13
 
 def test_jk_get_k_hermi2():
     mol = pyscf.M(atom='''
@@ -454,7 +490,7 @@ def test_jk_energy_per_atom():
     eri1 = mol.intor('int2e_ip1')
     ref = .5 * np.einsum('xijkl,jk,li->x', eri1[:,:nao//2], dm, dm[:,:nao//2])
     assert abs(ejk[0] - ref).max() < 5e-12
-    ref = np.array([0.24806416996651, 1.11003753769514, 0.19967171093788])
+    ref = np.array([0.24806416996637, 1.11003753769452, 0.19967171093782])
     assert abs(ejk[0] - ref).max() < 1e-13
 
 
@@ -475,11 +511,9 @@ def small_jk_model(request):
     return mol, density, transition
 
 
-@pytest.mark.parametrize('lr,sr', [(1., 0.), (0., 1.), (.7, .2)])
+@pytest.mark.parametrize('lr,sr', [(1., 0.), (0., 1.), (.7, .2), (.4, .4), (.7, .1), (0., -.3)])
 def test_weighted_exchange_and_full_coulomb(small_jk_model, lr, sr):
     mol, density, _ = small_jk_model
-    if mol._bas[:, gto.ANG_OF].max() > jk.LMAX and (lr not in (0, 1) or sr not in (0, 1)):
-        pytest.skip('High-angular CPU fallback supports only factors 0 and 1')
     omega = .3
     ref_j = get_jk(mol, density, hermi=1)[0]
     ref_k = (lr * get_jk(mol, density, hermi=1, omega=omega)[1]
@@ -493,7 +527,25 @@ def test_weighted_exchange_and_full_coulomb(small_jk_model, lr, sr):
     separate = jk.get_k(mol, density, hermi=1, vhfopt=opt,
                          omega=omega, lr_factor=lr, sr_factor=sr)
     np.testing.assert_allclose(separate.get(), ref_k, atol=1e-10, rtol=1e-10)
+    assert opt.rsh == (0., 1., 1.)
     np.testing.assert_array_equal(density, before)
+
+
+@pytest.mark.parametrize('lr,sr', [(1., 0.), (0., .5), (.7, .2), (.4, .4)])
+def test_optimizer_operator(small_jk_model, lr, sr):
+    mol, dm, _ = small_jk_model
+    # CPU contractions must select their own range and restore the shared basis.
+    with mol.with_range_coulomb(.17):
+        opt = jk._VHFOpt(mol, omega=.3, lr_factor=lr, sr_factor=sr).build()
+    dms = opt.apply_coeff_C_mat_CT(cp.asarray(dm)[None])
+    ref = (lr * np.asarray(get_jk(mol, dm, omega=.3)) +
+           sr * np.asarray(get_jk(mol, dm, omega=-.3)))
+    vj, vk = opt.get_jk(dms, 1, None)
+    for v, expected in ((vj, ref[0]), (vk, ref[1]), (opt.get_j(dms, None), ref[0]),
+                        (opt.get_k(dms, 1, None), ref[1])):
+        actual = opt.apply_coeff_CT_mat_C(v)[0]
+        np.testing.assert_allclose(actual.get(), expected, atol=1e-10, rtol=1e-10)
+    assert opt.sorted_mol.omega == .17
 
 
 @pytest.mark.parametrize('hermi', [0, 1, 2])
@@ -547,7 +599,7 @@ def test_optimizer_lazy_density(small_jk_model):
                                    ref_j, atol=1e-10, rtol=1e-10)
 
         calls.clear()
-        vk = opt.get_k(sorted_density, 1, logger.DEBUG1, None, None, None)
+        vk = opt.get_k(sorted_density, 1, logger.DEBUG1)
         assert calls == [True]
         np.testing.assert_allclose(opt.apply_coeff_CT_mat_C(vk)[0].get(),
                                    ref_k, atol=1e-10, rtol=1e-10)
@@ -576,8 +628,6 @@ def test_optimizer_geometry_reset(small_jk_model):
 @pytest.mark.parametrize('hermi', [0, 1])
 def test_range_separated_exchange_batch(small_jk_model, hermi):
     mol, density, transition = small_jk_model
-    if mol._bas[:, gto.ANG_OF].max() > jk.LMAX:
-        pytest.skip('High-angular CPU fallback supports only factors 0 and 1')
     dm = density if hermi else density + .02*transition
     batch = np.stack([dm, .4*dm])[:, None, ::-1, ::-1]
     before = batch.copy()
