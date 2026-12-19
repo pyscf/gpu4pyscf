@@ -429,6 +429,7 @@ class _VHFOpt:
 
         self.bas_pair_cache = _cache_q_cond_and_non0pairs(
             mol, self.rys_envs, self.direct_scf_tol, self.tile)
+        self._pair_caches = {mol.omega: self.bas_pair_cache}
         log.timer('Initialize q_cond', *cput0)
         return self
 
@@ -817,6 +818,17 @@ class _VHFOpt:
 
         omega, lr_factor, sr_factor = _check_rsh_factors(self.mol, omega, lr_factor, sr_factor)
 
+        # In a combined JK build, the cached operator belongs to J. K may
+        # require different bounds without changing the range of J.
+        screen_omega = _k_screening_omega(omega, lr_factor, sr_factor)
+        if mol.omega == 0 and lr_factor:
+            screen_omega = 0.
+        if screen_omega not in self._pair_caches:
+            with mol.with_range_coulomb(screen_omega):
+                self._pair_caches[screen_omega] = _cache_q_cond_and_non0pairs(
+                    mol, self.rys_envs, self.direct_scf_tol, self.tile)
+        pairs = self._pair_caches[screen_omega]
+
         # Share a list iterator: concurrent next() calls can re-enter a generator.
         tasks = iter([(i,j,k,l)
                       for i in range(n_groups)
@@ -839,7 +851,7 @@ class _VHFOpt:
             vk = cp.zeros(dms.shape)
             _diffuse_exps = cp.asarray(diffuse_exps, dtype=np.float32)
             bas_pair_cache = {k: [cp.asarray(x) for x in v]
-                              for k, v in self.bas_pair_cache.items()}
+                              for k, v in pairs.items()}
             rys_envs = self.rys_envs
 
             t1 = log.timer_debug1(f'q_cond and dm_cond on Device {device_id}', *t0)
@@ -1135,6 +1147,13 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
             s_cond_ij = s_cond[i][idx]
         q_cond_cache[key] = pair_ij, q_cond_ij, s_cond_ij
     return q_cond_cache
+
+def _k_screening_omega(omega, lr_factor, sr_factor):
+    # LR Schwarz bounds can miss tight shell pairs with large SR integrals.
+    # Mixed exchange needs full Coulomb bounds; pure SR uses its own estimator.
+    if sr_factor:
+        return 0. if lr_factor else -abs(omega)
+    return omega
 
 def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
     '''

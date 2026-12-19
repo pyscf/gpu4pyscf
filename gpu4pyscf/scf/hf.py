@@ -1554,12 +1554,13 @@ class SCF(pyscf_lib.StreamObject):
     def get_k(self, mol, dm, hermi=1, omega=None, lr_factor=None, sr_factor=None):
         if omega is None:
             omega = mol.omega
-        vhfopt = self._opt_gpu.get(omega)
-        with mol.with_range_coulomb(omega):
-            if vhfopt is None:
-                vhfopt = self._opt_gpu[omega] = jk._VHFOpt(
+        screen_omega = jk._k_screening_omega(omega, lr_factor, sr_factor)
+        vhfopt = self._opt_gpu.get(screen_omega)
+        if vhfopt is None:
+            with mol.with_range_coulomb(screen_omega):
+                vhfopt = self._opt_gpu[screen_omega] = jk._VHFOpt(
                     mol, self.direct_scf_tol).build()
-            vk = jk.get_k(mol, dm, hermi, vhfopt, omega, lr_factor, sr_factor)
+        vk = jk.get_k(mol, dm, hermi, vhfopt, omega, lr_factor, sr_factor)
         if not isinstance(dm, cupy.ndarray):
             vk = vk.get()
         return vk
