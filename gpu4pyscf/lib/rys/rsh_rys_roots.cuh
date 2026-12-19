@@ -306,8 +306,8 @@ __device__ static inline void mixed_rys_eval_pair(const double *patch, double t,
 #pragma unroll
         for (int j = i < 2 ? 7 : 9-i; j >= 0 && i+j >= 6; --j) {
             float2 c = pf[fi++];
-            hr = fmaf(hr, (float)s, c.x);
-            hw = fmaf(hw, (float)s, c.y);
+            hr = fmaf(hr, (float)s, D2X(c));
+            hw = fmaf(hw, (float)s, D2Y(c));
         }
         if (i >= 6) {
             fr = fmaf(fr, (float)t, hr);
@@ -321,8 +321,8 @@ __device__ static inline void mixed_rys_eval_pair(const double *patch, double t,
 #pragma unroll
             for (int j = 5-i; j >= 0; --j) {
                 double2 c = pd[di++];
-                dr = fma(dr, s, c.x);
-                dw = fma(dw, s, c.y);
+                dr = fma(dr, s, D2X(c));
+                dw = fma(dw, s, D2Y(c));
             }
             r = fma(r, t, dr);
             w = fma(w, t, dw);
