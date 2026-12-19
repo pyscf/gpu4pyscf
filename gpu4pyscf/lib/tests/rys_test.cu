@@ -43,9 +43,12 @@ extern "C" __global__ void eval_sr_rys_test(RysDesc desc, int n, int M,
     }
     double omega = low == 0.0 ? 0.0 : 1.0;
     double theta = low == 0.0 ? 1.0 : (omega * omega) * oml2 / (low * low);
-    double rr = (T / oml2) / theta;
+    double x = T / oml2;
+    double rr = x / theta;
+    // Cancel exp(-Y) so the tests can compare scaled moments.
+    double Y = low * low * x;
     double rw_loc[2 * SR_RYS_MAX_ORDER];
-    int n_used = sr_rys_roots_coop<false>(n, theta, rr, omega, *desc.rsh, rw_loc, 1, 0, 1, 1.0);
+    int n_used = sr_rys_roots_coop(n, theta, rr, omega, *desc.rsh, rw_loc, 1, 0, 1, exp(Y));
     n_used_out[idx] = n_used;
     for (int k = 0; k < n_used; ++k) {
         r_out[idx * n + k] = rw_loc[2 * k];

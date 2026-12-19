@@ -25,33 +25,50 @@
 //   Slots  0..10 (11 x float4  = 176B): 21 high-degree (5 <= a+b <= 7) float2 pairs + 1 zero pad
 //   Slots 11..25 (15 x double2 = 240B): 15 low-degree  (0 <= a+b <= 4) double2 pairs
 #define SR_RYS_PATCH_SLOTS16  26
-#define SR_RYS_PATCH_DOUBLES  52
+#define SR_RYS_2D_COEFF_STRIDE 52  // Doubles per root-weight pair per 2D grid cell
 #define SR_RYS_NA             58   // 1D asymptotic bins on a = sqrt(Y) in [0, 7.25] (> sqrt(50) = 7.071), da = 1/8
 #define SR_RYS_DA             0.125
 #define SR_RYS_INV_DA         8.0
-#define SR_RYS_ASYMP_DOUBLES  16   // 128B cache-line aligned: 2x float4 (deg 9..6) + 6x double2 (deg 5..0)
+#define SR_RYS_1D_COEFF_STRIDE 16  // Doubles per root-weight pair per asymptotic bin (128 bytes)
 
 #define SR_RYS_CT             22.0
 #define SR_RYS_Y_CUTOFF       44.0
 #define SR_RYS_KAB_CUTOFF     50.0
 
+#define MIX_RYS_2D_COEFF_STRIDE 70  // Doubles per root-weight pair per 2D grid cell
+#define MIX_RYS_CT             36.0
+#define MIX_RYS_CUT            100.0
+
+// Interpolation grid for an n-root rule. With x = theta * R^2 and
+// low = |omega| / sqrt(omega^2 + theta), the SR coordinates are
+//   T = (1 - low^2) * x, tau = T / (T + SR_RYS_CT), sigma = sqrt(low).
+// The mixed rule uses tau = x / (x + MIX_RYS_CT) and the piecewise
+// transformation of low in mixed_rys_roots.
 struct RysOrderDesc {
-    int nt;
-    int ns;
-    int patch_base;     // base index in root-weight patches
-    int asymp_base;     // base root-slice index in 1D asymptotic table
-    double tcut;        // 35.0 + 5.0 * n
-    double dtau;
-    double inv_dtau;
-    double dsig;
-    double inv_dsig;
+    int nt;             // Number of tau bins per sigma bin
+    int ns;             // Number of sigma bins per root-weight pair
+    int patch_base;     // First 2D patch of this order, in units of root-weight patches
+    int asymp_base;     // First SR asymptotic root of this order, in units of SR_RYS_NA bins
+    double tcut;        // SR switches to the 1D table at T >= 35 + 5*n
+    double dtau;        // Bin width in tau
+    double inv_dtau;    // 1 / dtau
+    double dsig;        // Bin width in sigma, 1 / ns
+    double inv_dsig;    // 1 / dsig for SR. The mixed rule uses ns directly.
 };
 
+// Device pointers to cached quadrature coefficients. RysDesc passes regular
+// directly for FR/LR and points to a device copy of this descriptor for SR
+// or mixed evaluation. Each mixed LR/SR ratio has its own 2D table.
+//
+// For zero-based root r and bin indices is, it and ia, the patch indices are
+//   2D: ord[n].patch_base + (r * ord[n].ns + is) * ord[n].nt + it
+//   1D: (ord[n].asymp_base + r) * SR_RYS_NA + ia
+// Multiply by the corresponding patch size in doubles to index the buffer.
 struct RysTableDesc {
-    const double *regular;
-    const double *table_2d;
-    const double *table_asymp;
-    RysOrderDesc ord[SR_RYS_MAX_ORDER + 1];
+    const double *regular;     // Full-range table, also used for scaled long-range arguments
+    const double *table_2d;    // SR_RYS_2D_COEFF_STRIDE or MIX_RYS_2D_COEFF_STRIDE per patch
+    const double *table_asymp; // SR only, SR_RYS_1D_COEFF_STRIDE per bin in sqrt(x) * low
+    RysOrderDesc ord[SR_RYS_MAX_ORDER + 1]; // Indexed by root count n, slot 0 unused
 };
 
 extern "C" {
@@ -183,7 +200,7 @@ void sr_rys_eval_asymp(int nroots, const double *base, double a, double low2,
     if (ia >= SR_RYS_NA) ia = SR_RYS_NA - 1;
     double uA = fma(a, 2.0 * SR_RYS_INV_DA, -2.0 * ia - 1.0);
     for (int r = rt_id; r < nroots; r += stride) {
-        const double *c = base + (size_t)(r * SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES;
+        const double *c = base + (size_t)(r * SR_RYS_NA + ia) * SR_RYS_1D_COEFF_STRIDE;
         double vr, vw;
         rys_eval_poly9(c, uA, vr, vw);
         roots[r * pitch] = fma(vr, inv_x, low2);
@@ -204,7 +221,7 @@ void sr_rys_eval_regular(int nroots, const Grid &grid, int row_stride, const dou
     if (it >= grid.nt) it = grid.nt - 1;
     double uT = (tau - it * grid.dtau) * (2.0 * grid.inv_dtau) - 1.0;
     for (int r = rt_id; r < nroots; r += stride) {
-        const double *c = row0 + r * row_stride + (size_t)it * SR_RYS_PATCH_DOUBLES;
+        const double *c = row0 + r * row_stride + (size_t)it * SR_RYS_2D_COEFF_STRIDE;
         double vr, vw;
         sr_rys_eval_2d_mixed_pair(c, uT, uS, vr, vw);
         roots[r * pitch] = fma(one_m_low2, vr, low2);
@@ -212,7 +229,6 @@ void sr_rys_eval_regular(int nroots, const Grid &grid, int row_stride, const dou
     }
 }
 
-template <bool WITH_EXP_MY = true>
 __device__ __forceinline__
 int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
                       const RysTableDesc &desc,
@@ -236,7 +252,7 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     double x = theta * rr;
     double Y = low2 * x;
 
-    if ((WITH_EXP_MY ? (Y > SR_RYS_Y_CUTOFF || Kab + Y > SR_RYS_KAB_CUTOFF) : (Y > SR_RYS_KAB_CUTOFF)) || one_m_low2 <= 1e-15) {
+    if (Y > SR_RYS_Y_CUTOFF || Kab + Y > SR_RYS_KAB_CUTOFF || one_m_low2 <= 1e-15) {
         for (int r = rt_id; r < n_sr; r += stride) {
             rw[(2 * r) * block_size] = low2;
             rw[(2 * r + 1) * block_size] = 0.0;
@@ -245,28 +261,18 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     }
 
     double T = one_m_low2 * x;
+    double exp_mY = exp(-Y) * sr_factor;
     const RysOrderDesc &ord = desc.ord[n_sr];
     if (T >= ord.tcut) {
-        double exp_mY = WITH_EXP_MY ? (exp(-Y) * sr_factor) : sr_factor;
-        double a, inv_x, w_prefac;
-        if (WITH_EXP_MY) {
-            a = sqrt(Y);
-            inv_x = 1.0 / x;
-            w_prefac = exp_mY * sqrt(inv_x);
-        } else {
-            double inv_sx = rsqrt(x);
-            inv_sx = fma(inv_sx, 0.5 * fma(-x, inv_sx * inv_sx, 1.0), inv_sx);
-            inv_x = inv_sx * inv_sx;
-            a = low * (x * inv_sx);
-            w_prefac = exp_mY * inv_sx;
-        }
-        const double *base = desc.table_asymp + ord.asymp_base * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES;
+        double a = sqrt(Y);
+        double inv_x = 1.0 / x;
+        double w_prefac = exp_mY * sqrt(inv_x);
+        const double *base = desc.table_asymp + ord.asymp_base * SR_RYS_NA * SR_RYS_1D_COEFF_STRIDE;
         sr_rys_eval_asymp(n_sr, base, a, low2, inv_x, w_prefac, rw, rw + block_size,
                           2 * block_size, rt_id, stride);
         return n_sr;
     }
 
-    double exp_mY = WITH_EXP_MY ? (exp(-Y) * sr_factor) : sr_factor;
     double sig = sqrt(low);
     int is_ = (int)(sig * ord.inv_dsig);
     if (is_ < 0) is_ = 0;
@@ -277,16 +283,12 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     double w_low_fac = (low <= 0.90) ? (1.0 - low) : (one_m_low2 / (1.0 + low));
     double w_scale = w_low_fac * exp_mY;
 
-    const double *row0 = desc.table_2d + (ord.patch_base + is_ * ord.nt) * SR_RYS_PATCH_DOUBLES;
-    int row_stride = ord.ns * ord.nt * SR_RYS_PATCH_DOUBLES;
+    const double *row0 = desc.table_2d + (ord.patch_base + is_ * ord.nt) * SR_RYS_2D_COEFF_STRIDE;
+    int row_stride = ord.ns * ord.nt * SR_RYS_2D_COEFF_STRIDE;
     sr_rys_eval_regular(n_sr, ord, row_stride, row0, T, uS, low2, one_m_low2, w_scale,
                         rw, rw + block_size, 2 * block_size, rt_id, stride);
     return n_sr;
 }
-
-constexpr int MIX_RYS_PATCH_DOUBLES = 70;
-constexpr double MIX_RYS_CT = 36.;
-constexpr double MIX_RYS_CUT = 100.;
 
 // Degree <= 7 per coordinate, total degree <= 9. Reverse Horner order
 // within each precision group, 28 float2 pairs followed by 21 double2.
@@ -349,7 +351,7 @@ __device__ static int mixed_rys_roots(const RysTableDesc &desc, int n, double x,
     for (int i = rt_id; i < n; i += stride) {
         int patch = ord.patch_base + (i * ord.ns + is) * ord.nt + it;
         double r, w;
-        mixed_rys_eval_pair(desc.table_2d + patch * MIX_RYS_PATCH_DOUBLES,
+        mixed_rys_eval_pair(desc.table_2d + patch * MIX_RYS_2D_COEFF_STRIDE,
                             2*(t-it)-1, 2*(s-is)-1, r, w);
         rw[2*i*block_size] = r * h*h;
         rw[(2*i+1)*block_size] = w * scale*h;

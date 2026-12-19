@@ -328,7 +328,7 @@ __global__ static void init_rsh_rys_2d_kernel(double *table_2d, RysTableDesc des
         }
     }
     size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
-    double *out_patch = table_2d + patch_idx * (MIXED ? MIX_RYS_PATCH_DOUBLES : SR_RYS_PATCH_DOUBLES);
+    double *out_patch = table_2d + patch_idx * (MIXED ? MIX_RYS_2D_COEFF_STRIDE : SR_RYS_2D_COEFF_STRIDE);
     float *out_f32 = (float *)out_patch;
     double *out_f64 = out_patch + (MIXED ? 28 : 22);
     int fi = 0;
@@ -387,7 +387,7 @@ __global__ static void init_sr_rys_1d_asymp_kernel(double *table_asymp, RysTable
 
     for (int r = 0; r < n; ++r) {
         size_t bin = (asymp_base + r) * SR_RYS_NA + ia;
-        fit_rys_pair(Fz[r], Fw[r], table_asymp + bin * SR_RYS_ASYMP_DOUBLES);
+        fit_rys_pair(Fz[r], Fw[r], table_asymp + bin * SR_RYS_1D_COEFF_STRIDE);
     }
 }
 
@@ -417,7 +417,7 @@ int init_mixed_rys_table(RysTableDesc **device, const RysTableDesc *previous,
     }
 
     constexpr size_t offset = (sizeof(RysTableDesc) + 127) / 128 * 128;
-    constexpr size_t patch_bytes = MIX_RYS_PATCH_DOUBLES * sizeof(double);
+    constexpr size_t patch_bytes = MIX_RYS_2D_COEFF_STRIDE * sizeof(double);
     char *buf = nullptr;
     cudaError_t err = cudaMalloc((void **)&buf, offset + patches * patch_bytes);
     if (err != cudaSuccess) return 1;
@@ -485,8 +485,8 @@ int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int l
     }
 
     // Align table_asymp start to 16 doubles (128 bytes) so every 128B asymptotic bin fits in 1 cache line
-    size_t doubles_2d = ((size_t)patch_cursor * SR_RYS_PATCH_DOUBLES + 15) & ~(size_t)15;
-    size_t doubles_asymp = (size_t)asymp_slice_cursor * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES;
+    size_t doubles_2d = ((size_t)patch_cursor * SR_RYS_2D_COEFF_STRIDE + 15) & ~(size_t)15;
+    size_t doubles_asymp = (size_t)asymp_slice_cursor * SR_RYS_NA * SR_RYS_1D_COEFF_STRIDE;
     size_t total_doubles = doubles_2d + doubles_asymp;
 
     double *buf = const_cast<double *>(desc.table_2d);

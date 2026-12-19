@@ -47,21 +47,23 @@ void sr_rys_precompute(int nroots, double theta, double abs_om, double omega2,
     double low = abs_om * inv_s;
     pre.low2 = low * low;
     pre.one_m_low2 = theta * inv_denom;
+    // Near low = 1, rounding error in low can dominate the small difference 1 - low.
+    // Use (1 - low^2) / (1 + low) with the numerator computed directly from theta.
     pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
     const RysOrderDesc &ord = desc.ord[nroots];
     pre.nt = ord.nt;
     pre.tcut = ord.tcut;
     pre.dtau = ord.dtau;
     pre.inv_dtau = ord.inv_dtau;
-    pre.asymp_base = desc.table_asymp + ((size_t)ord.asymp_base * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES);
+    pre.asymp_base = desc.table_asymp + ((size_t)ord.asymp_base * SR_RYS_NA * SR_RYS_1D_COEFF_STRIDE);
     double sig = sqrt(low);
     int is_ = (int)(sig * ord.inv_dsig);
     if (is_ < 0) is_ = 0;
     if (is_ >= ord.ns) is_ = ord.ns - 1;
     pre.uS = (sig - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
     size_t base0 = (size_t)ord.patch_base + (size_t)is_ * ord.nt;
-    pre.row0 = desc.table_2d + base0 * SR_RYS_PATCH_DOUBLES;
-    pre.row_stride = ord.ns * ord.nt * SR_RYS_PATCH_DOUBLES;
+    pre.row0 = desc.table_2d + base0 * SR_RYS_2D_COEFF_STRIDE;
+    pre.row_stride = ord.ns * ord.nt * SR_RYS_2D_COEFF_STRIDE;
 }
 
 __device__ __forceinline__
