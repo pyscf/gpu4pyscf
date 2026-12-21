@@ -58,7 +58,6 @@ void sr_rys_precompute(int nroots, double theta, double abs_om, double omega2,
     pre.asymp_base = desc.table_asymp + ((size_t)ord.asymp_base * SR_RYS_NA * SR_RYS_1D_COEFF_STRIDE);
     double sig = sqrt(low);
     int is_ = (int)(sig * ord.inv_dsig);
-    if (is_ < 0) is_ = 0;
     if (is_ >= ord.ns) is_ = ord.ns - 1;
     pre.uS = (sig - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
     size_t base0 = (size_t)ord.patch_base + (size_t)is_ * ord.nt;

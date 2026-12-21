@@ -398,7 +398,6 @@ extern "C" {
 int init_mixed_rys_table(RysTableDesc **device, const RysTableDesc *previous,
                          int first, int last, double ratio, cudaStream_t stream)
 {
-    if (first < 1 || first > last || last > RYS_MAX_ROOTS) return 1;
     RysTableDesc desc = {};
     SR_GridTaskSpan span = {};
     int patches = 0;
@@ -454,8 +453,6 @@ void free_mixed_rys_table(RysTableDesc *device)
 int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int last,
                       cudaStream_t stream)
 {
-    if (first < 1 || first > last || last > SR_RYS_MAX_ORDER) return 1;
-
     // Fixed offsets keep previously published descriptors valid as orders are added.
     RysTableDesc desc = *out;
     SR_GridTaskSpan span = {};
@@ -467,7 +464,6 @@ int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int l
         ord.tcut = 35.0 + 5.0 * n;
         double tau_max = ord.tcut / (ord.tcut + SR_RYS_CT);
         ord.nt = (int)ceil(tau_max / 0.0110);
-        if (ord.nt < 48) ord.nt = 48;
         ord.dtau = tau_max / ord.nt;
         ord.inv_dtau = ord.nt / tau_max;
 

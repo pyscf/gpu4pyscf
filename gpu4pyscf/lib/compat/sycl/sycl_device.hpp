@@ -113,6 +113,11 @@ using double2 = sycl::double2;
 // helpers can call the barrier without declaring a local variable named item.
 #define __syncthreads() \
     (sycl::group_barrier(syclex::this_work_item::get_nd_item<3>().get_group()))
+static inline int __syncthreads_or(int predicate) {
+  auto group = syclex::this_work_item::get_nd_item<3>().get_group();
+  sycl::group_barrier(group);
+  return sycl::any_of_group(group, predicate != 0);
+}
 #define __syncwarps() (sycl::group_barrier(item.get_sub_group()))
 #define __threadfence_block() (sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::work_group))
 // Optional 4th arg (width) is accepted for CUDA parity; callers pass warpSize,
@@ -140,7 +145,9 @@ template <typename T, typename U> __attribute__((always_inline)) auto pow(T x, U
 template <typename T> __attribute__((always_inline)) typename std::enable_if<std::is_same<T, float>::value, float>::type logf(T x) { return sycl::log(x); }
 template <typename T> __attribute__((always_inline)) auto log(T x) { return sycl::log(x); }
 template <typename T> __attribute__((always_inline)) void sincos(T x, T* sptr, T* cptr) { *sptr = sycl::sincos(x, cptr); }
+#ifndef NAN
 #define NAN std::numeric_limits<float>::quiet_NaN()
+#endif
 
 namespace constants {
     constexpr double pi = 3.141592653589793238462643383279502884;

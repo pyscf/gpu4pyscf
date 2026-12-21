@@ -65,7 +65,6 @@ struct RysOrderDesc {
 //   1D: (ord[n].asymp_base + r) * SR_RYS_NA + ia
 // Multiply by the corresponding patch size in doubles to index the buffer.
 struct RysTableDesc {
-    const double *regular;     // Full-range table, also used for scaled long-range arguments
     const double *table_2d;    // SR_RYS_2D_COEFF_STRIDE or MIX_RYS_2D_COEFF_STRIDE per patch
     const double *table_asymp; // SR only, SR_RYS_1D_COEFF_STRIDE per bin in sqrt(x) * low
     RysOrderDesc ord[SR_RYS_MAX_ORDER + 1]; // Indexed by root count n, slot 0 unused
@@ -196,8 +195,8 @@ void sr_rys_eval_asymp(int nroots, const double *base, double a, double low2,
                        double inv_x, double w_scale, double *roots, double *weights,
                        int pitch, int rt_id, int stride)
 {
+    // Both callers ensure Y <= 44, so floor(8 * sqrt(Y)) <= 53.
     int ia = (int)(a * SR_RYS_INV_DA);
-    if (ia >= SR_RYS_NA) ia = SR_RYS_NA - 1;
     double uA = fma(a, 2.0 * SR_RYS_INV_DA, -2.0 * ia - 1.0);
     for (int r = rt_id; r < nroots; r += stride) {
         const double *c = base + (size_t)(r * SR_RYS_NA + ia) * SR_RYS_1D_COEFF_STRIDE;
@@ -217,7 +216,6 @@ void sr_rys_eval_regular(int nroots, const Grid &grid, int row_stride, const dou
 {
     double tau = T / (T + SR_RYS_CT);
     int it = (int)(tau * grid.inv_dtau);
-    if (it < 0) it = 0;
     if (it >= grid.nt) it = grid.nt - 1;
     double uT = (tau - it * grid.dtau) * (2.0 * grid.inv_dtau) - 1.0;
     for (int r = rt_id; r < nroots; r += stride) {
@@ -235,18 +233,13 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
                       double * __restrict__ rw, int block_size, int rt_id, int stride,
                       double sr_factor = 1.0, double Kab = 0.0)
 {
-    if (rt_id >= n_sr) {
-        return 0;
-    }
-
-    double abs_om = fabs(omega);
-    double omega2 = abs_om * abs_om;
+    double omega2 = omega * omega;
     double s_tot = omega2 + theta;
     // 1-step Newton-refined rsqrt(omega^2 + theta) computes both low and 1/(omega^2 + theta) without FP64 div/sqrt.
     double inv_s = rsqrt(s_tot);
     inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
     double inv_denom = inv_s * inv_s;
-    double low = abs_om * inv_s;
+    double low = omega * inv_s;
     double low2 = low * low;
     double one_m_low2 = theta * inv_denom;
     double x = theta * rr;
@@ -275,7 +268,6 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
 
     double sig = sqrt(low);
     int is_ = (int)(sig * ord.inv_dsig);
-    if (is_ < 0) is_ = 0;
     if (is_ >= ord.ns) is_ = ord.ns - 1;
     double uS = (sig - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
 
@@ -333,7 +325,6 @@ __device__ static inline void mixed_rys_eval_pair(const double *patch, double t,
 __device__ static int mixed_rys_roots(const RysTableDesc &desc, int n, double x, double a,
                                       double scale, double *rw, int block_size, int stride, int rt_id)
 {
-    if (rt_id >= n) return 0;
     // For x > 100 substitute u = h*v and use the last edge of the 2D fit.
     double h = 1.;
     if (x > MIX_RYS_CUT) {
@@ -370,7 +361,7 @@ __device__ static int rys_roots(const RysDesc &desc, int count, double theta, do
     }
     double x = theta * rr;
     if (desc.type == RYS_MIXED) {
-        double a = fabs(desc.omega) / sqrt(desc.omega * desc.omega + theta);
+        double a = desc.omega / sqrt(desc.omega * desc.omega + theta);
         return mixed_rys_roots(*desc.rsh, count, x, a, desc.factor, rw, block_size, stride, rt_id);
     }
 

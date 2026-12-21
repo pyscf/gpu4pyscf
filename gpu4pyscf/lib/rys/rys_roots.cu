@@ -112,7 +112,6 @@ int init_rys_table(RysTableDesc **out, double **regular, cudaStream_t stream)
         delete desc;
         return 1;
     }
-    desc->regular = buf;
     *regular = buf;
     *out = desc;
     return 0;
