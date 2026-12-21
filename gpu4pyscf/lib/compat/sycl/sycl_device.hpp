@@ -31,6 +31,7 @@
 
 using cudaError_t = int;
 constexpr int cudaSuccess = 0;
+constexpr int cudaErrorMemoryAllocation = 2;
 inline unsigned int __activemask() { return 0; }
 // Sticky launch error, set by gpu4pyscf_detail::launch_kernel when a launch
 // is rejected (bad shared-memory size, synchronous sycl::exception), so the
@@ -48,6 +49,7 @@ inline int cudaGetLastError() {
 inline int cudaPeekAtLastError() { return gpu4pyscf_last_launch_error; }
 inline void checkCudaErrors(int) { }
 inline const char* cudaGetErrorString(int e) {
+  if (e == cudaErrorMemoryAllocation) return "device memory allocation failed";
   return e == 0 ? "no error" : gpu4pyscf_last_launch_error_msg;
 }
 
@@ -262,8 +264,9 @@ static inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr /*at
 
 // --- CUDA-compat memory helpers (use current thread's queue) ---
 
-static inline void cudaMalloc(void** ptr, size_t size) {
-  (*ptr) = sycl::malloc_device(size, *(sycl_get_queue()));
+static inline cudaError_t cudaMalloc(void** ptr, size_t size) {
+  *ptr = sycl::malloc_device(size, *sycl_get_queue());
+  return *ptr ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
 static inline void cudaFree(void* ptr) {
