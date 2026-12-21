@@ -80,8 +80,8 @@ class SGX(lib.StreamObject):
             Grid level of pyscf.sgx. Default is 2. The switch from a coarse
             grid (grids_level_i) to grids_level_f is not implemented.
         grids_thrd : float
-            Grid points where all weighted AO values are below this are
-            dropped. Default is 1e-10.
+            Grid points where all weighted AO values are below this in
+            absolute value are dropped. Default is 1e-10.
     '''
 
     _keys = {'mol', 'grids_level_i', 'grids_level_f', 'grids_thrd', 'grids'}
@@ -107,9 +107,10 @@ class SGX(lib.StreamObject):
         cpu = sgx_cpu.SGX(mol)
         cpu.grids_thrd = self.grids_thrd
         self.grids = grids = cpu.build(level=level).grids
-        keep = grids.weights > 0  # drop the padding of the grid blocks
-        coords = cp.asarray(grids.coords[keep], order='C')
-        weights = cp.asarray(grids.weights[keep])
+        # Every point is kept: DFT grids have valid negative weights, and the
+        # zero-weight padding of the grid adds nothing to K.
+        coords = cp.asarray(grids.coords, order='C')
+        weights = cp.asarray(grids.weights)
 
         bas, centers, exponents, coefficients = _cart_basis(mol)
         nshells = len(bas)

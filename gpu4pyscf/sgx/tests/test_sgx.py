@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 import numpy as np
 import cupy as cp
 import pyscf
@@ -70,6 +71,21 @@ class KnownValues(unittest.TestCase):
         vk = SGX(mol_sph).get_k(dms)
         self.assertEqual(vk.shape, dms.shape)
         self.assertLess(abs(vk.get() - pyscf_sgx_k(mol_sph, dms)).max(), 1e-9)
+
+    def test_k_negative_weights(self):
+        # The pyscf.dft grids (NWChem pruning) use the Lebedev rules of 74, 230
+        # and 266 points, which have negative weights. No point may be dropped.
+        def dft_grids(mol, level, *args, **kwargs):
+            grids = cpu_dft.gen_grid.Grids(mol)
+            grids.level = level
+            return grids.build(with_non0tab=True)
+        dm = random_dm(mol.nao)
+        with mock.patch.object(sgx_jk, 'get_gridss', dft_grids):
+            with_sgx = SGX(mol).build()
+            self.assertTrue((with_sgx.grids.weights < 0).any())
+            vk = with_sgx.get_k(dm)
+            ref = pyscf_sgx_k(mol, dm)
+        self.assertLess(abs(vk.get() - ref).max(), 1e-9)
 
     def test_rhf(self):
         mf = sgx_fit(scf.RHF(mol_sph))
