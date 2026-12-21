@@ -1383,9 +1383,15 @@ def nr_rks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=
                rho0=None, vxc=None, fxc=None, max_memory=2000, verbose=None):
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
+    xctype = ni._xc_type(xc_code)
+    if xctype == 'HF':
+        with_mocc = hasattr(dms, 'mo1')
+        dm_shape = cupy.asarray(dms).shape
+        if len(dm_shape) == 2 and with_mocc:
+            return cupy.zeros((len(dms.mo1), *dm_shape))
+        return cupy.zeros(dm_shape)
     if fxc is None:
         raise RuntimeError('fxc was not initialized')
-    xctype = ni._xc_type(xc_code)
     opt = getattr(ni, 'gdftopt', None)
     if opt is None or mol not in [opt.mol, opt._sorted_mol]:
         ni.build(mol, grids.coords)
@@ -1432,6 +1438,9 @@ def nr_rks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=
 def nr_rks_fxc_st(ni, mol, grids, xc_code, dm0=None, dms_alpha=None,
                   relativity=0, singlet=True, rho0=None, vxc=None, fxc=None,
                   max_memory=2000, verbose=None):
+    if ni._xc_type(xc_code) == 'HF':
+        return nr_rks_fxc(ni, mol, grids, xc_code, dm0, dms_alpha, hermi=0, fxc=fxc,
+                          max_memory=max_memory, verbose=verbose)
     if fxc is None:
         raise RuntimeError('fxc was not initialized')
     if singlet:
@@ -1576,10 +1585,13 @@ def _nr_uks_fxc_task(ni, mol, grids, xc_code, fxc, dms, mo1, occ_coeff,
 
 def nr_uks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=0,
                rho0=None, vxc=None, fxc=None, max_memory=2000, verbose=None):
-    if fxc is None:
-        raise RuntimeError('fxc was not initialized')
     log = logger.new_logger(mol, verbose)
     xctype = ni._xc_type(xc_code)
+    if xctype == 'HF':
+        dma, _ = dms
+        return cupy.zeros((2, *cupy.asarray(dma).shape))
+    if fxc is None:
+        raise RuntimeError('fxc was not initialized')
     opt = getattr(ni, 'gdftopt', None)
     if opt is None or mol not in [opt.mol, opt._sorted_mol]:
         ni.build(mol, grids.coords)
