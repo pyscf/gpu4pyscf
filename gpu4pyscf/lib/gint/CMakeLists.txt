@@ -31,7 +31,6 @@ set(GPU_SRCS
   #nr_fill_ao_int3c2e_ip1ip2.cu
   #nr_fill_ao_int3c2e_ipvip1.cu
   j_engine_matrix_reorder.c
-  rys_roots_dat.cu
   cart2sph.cu
 )
 add_library(gint SHARED ${GPU_SRCS})
@@ -39,12 +38,7 @@ add_library(gint SHARED ${GPU_SRCS})
 set_target_properties(gint PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
 
-if (USE_SYCL)
-  # rys_roots_dat.cu is included by rys_roots.cuh as constexpr tables; do not
-  # also compile it as its own TU.
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/rys_roots_dat.cu
-    PROPERTIES HEADER_FILE_ONLY ON)
-else()
+if (NOT USE_SYCL)
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --ptxas-options=-v")
   set_target_properties(gint PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 endif()
@@ -55,3 +49,4 @@ endif()
 #  set(BUILD_SHARED_LIBS 0)
 #endif()
 gpu4pyscf_configure_gpu_target(gint)
+add_dependencies(gint rys)

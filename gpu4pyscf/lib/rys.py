@@ -13,35 +13,128 @@
 # limitations under the License.
 
 import ctypes
+import weakref
 from threading import Lock
 import cupy as cp
 from gpu4pyscf.lib.cupy_helper import load_library
 
 librys = load_library('librys')
+librys.free_mixed_rys_table.restype = None
 
 _rys_tables = {}
 _rys_lock = Lock()
 
+# Match RysType and RysDesc in rys/rys_desc.h.
+_FR = 0
+_LR = 1
+_SR = 2
+_MIXED = 3
 
-def _get_rys_table(nroots, sr_factor=1., lr_factor=0.):
-    """Return the current GPU's Rys descriptor, initializing orders through nroots."""
-    if sr_factor != 1. or lr_factor != 0.:
-        raise NotImplementedError('Only pure SR tables are supported')
-    if not 1 <= nroots <= 8:
-        raise ValueError('SR Rys tables support 1 to 8 roots')
+
+class RysDesc(ctypes.Structure):
+    """Per-launch Coulomb operator and pointer to its table in librys."""
+    _fields_ = [('table', ctypes.c_void_p),
+                ('omega', ctypes.c_double),
+                ('factor', ctypes.c_double),
+                ('type', ctypes.c_int)]
+
+
+def _check_rsh_factors(mol, omega, lr_factor, sr_factor):
+    '''
+    The exchange operator of the range-separation hybrid functional is
+
+        lr_factor * erf(|omega|r12)/r12 + sr_factor * erfc(|omega|r12)/r12.
+
+    Negative omega indicates an SR contribution to the Python callers.
+    The CUDA kernels receive the operator type through RysDesc.
+    '''
+    if omega is None:
+        omega = mol.omega
+    if lr_factor is None and sr_factor is None:
+        lr_factor = float(omega >= 0)
+        sr_factor = float(omega <= 0)
+    elif lr_factor is None:
+        lr_factor = sr_factor if omega == 0 else 0.
+    elif sr_factor is None:
+        assert omega >= 0
+        sr_factor = lr_factor if omega == 0 else 0.
+    elif omega == 0:
+        assert lr_factor == sr_factor
+    if lr_factor == sr_factor:
+        omega = 0.
+    elif sr_factor != 0:
+        omega = -abs(omega)
+    return omega, lr_factor, sr_factor
+
+
+def _mixed_rys_supported(lr_factor, sr_factor):
+    return .2 <= lr_factor / sr_factor <= 7.
+
+
+def _get_rys_table(nroots=0, omega=0., lr_factor=None, sr_factor=None):
+    """Build a launch descriptor, extending the selected 2D table as needed."""
+    omega, lr_factor, sr_factor = _check_rsh_factors(None, omega, lr_factor, sr_factor)
+    if omega == 0:
+        kind, factor = _FR, lr_factor
+    elif sr_factor == 0:
+        kind, factor = _LR, lr_factor
+    elif lr_factor == 0:
+        kind, factor = _SR, sr_factor
+    elif not _mixed_rys_supported(lr_factor, sr_factor):
+        raise ValueError('Mixed Rys quadrature requires 0.2 <= LR/SR <= 7')
+    else:
+        kind, factor = _MIXED, max((lr_factor, sr_factor), key=abs)
+
+    if kind in (_SR, _MIXED) and not 1 <= nroots <= 10:
+        raise ValueError('Rys tables support 1 to 10 roots')
     device = cp.cuda.runtime.getDevice()
     with _rys_lock:
-        desc, ready, sr, lr = _rys_tables.get(device, (None, 0, None, None))
-        if desc is None:
-            desc = ctypes.c_void_p()
-        elif (sr, lr) != (sr_factor, lr_factor):
-            ready = 0
-        if nroots > ready:
-            err = librys.init_rys_table(
-                ctypes.byref(desc), ctypes.c_int(ready + 1), ctypes.c_int(nroots),
-                ctypes.c_double(sr_factor), ctypes.c_double(lr_factor),
-                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+        stream = ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
+        if device not in _rys_tables:
+            tables = ctypes.c_void_p()
+            regular = ctypes.c_void_p()
+            err = librys.init_rys_table(ctypes.byref(tables), ctypes.byref(regular), stream)
             if err:
-                raise RuntimeError('Failed to initialize Rys table')
-            _rys_tables[device] = desc, nroots, sr_factor, lr_factor
+                raise RuntimeError('Failed to initialize regular Rys table')
+            _rys_tables[device] = {
+                'tables': tables,
+                'regular': regular,
+                'sr': (None, 0),
+                'mixed': (None, None, 0),
+            }
+        cache = _rys_tables[device]
+        table = cache['regular']
+
+        if kind == _SR:
+            sr, initialized = cache['sr']
+            if nroots > initialized:
+                sr = ctypes.c_void_p()
+                err = librys.init_sr_rys_table(
+                    cache['tables'], ctypes.byref(sr), ctypes.c_int(initialized + 1),
+                    ctypes.c_int(nroots), stream)
+                if err:
+                    raise RuntimeError('Failed to initialize short-range Rys table')
+                cache['sr'] = sr, nroots
+            table = sr
+
+        elif kind == _MIXED:
+            ratio = lr_factor / sr_factor
+            old_ratio, ptr, initialized = cache['mixed']
+            if ratio != old_ratio:
+                ptr, initialized = None, 0
+            if nroots > initialized:
+                new = ctypes.c_void_p()
+                err = librys.init_mixed_rys_table(
+                    ctypes.byref(new), ptr, ctypes.c_int(initialized + 1),
+                    ctypes.c_int(nroots), ctypes.c_double(ratio), stream)
+                if err:
+                    raise RuntimeError('Failed to initialize mixed-range Rys table')
+                release = weakref.finalize(new, librys.free_mixed_rys_table, ctypes.c_void_p(new.value))
+                release.atexit = False
+                cache['mixed'] = ratio, new, nroots
+                ptr = new
+            table = ptr
+        desc = RysDesc(table, abs(omega), factor, kind)
+        if kind == _MIXED:
+            desc._table_ref = table
         return desc

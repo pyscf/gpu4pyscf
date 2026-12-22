@@ -18,84 +18,62 @@
 
 #include <stddef.h>
 #include <math.h>
-#include "gpu_compat.h"
+#include "rys/rys_roots.cuh"
 
-#define SR_RYS_MAX_ORDER      8
+#define SR_RYS_MAX_ORDER      RYS_MAX_ROOTS
 // Mixed-precision 416-byte patch layout (26 x 16B = 52 doubles stride):
 //   Slots  0..10 (11 x float4  = 176B): 21 high-degree (5 <= a+b <= 7) float2 pairs + 1 zero pad
 //   Slots 11..25 (15 x double2 = 240B): 15 low-degree  (0 <= a+b <= 4) double2 pairs
 #define SR_RYS_PATCH_SLOTS16  26
-#define SR_RYS_PATCH_DOUBLES  52
+#define SR_RYS_2D_COEFF_STRIDE 52  // Doubles per root-weight pair per 2D grid cell
 #define SR_RYS_NA             58   // 1D asymptotic bins on a = sqrt(Y) in [0, 7.25] (> sqrt(50) = 7.071), da = 1/8
 #define SR_RYS_DA             0.125
 #define SR_RYS_INV_DA         8.0
-#define SR_RYS_ASYMP_DOUBLES  16   // 128B cache-line aligned: 2x float4 (deg 9..6) + 6x double2 (deg 5..0)
+#define SR_RYS_1D_COEFF_STRIDE 16  // Doubles per root-weight pair per asymptotic bin (128 bytes)
 
 #define SR_RYS_CT             22.0
 #define SR_RYS_Y_CUTOFF       44.0
 #define SR_RYS_KAB_CUTOFF     50.0
 
+#define MIX_RYS_2D_COEFF_STRIDE 70  // Doubles per root-weight pair per 2D grid cell
+#define MIX_RYS_CT             36.0
+#define MIX_RYS_CUT            100.0
+
+// Interpolation grid for an n-root rule. With x = theta * R^2 and
+// low = |omega| / sqrt(omega^2 + theta), the SR coordinates are
+//   T = (1 - low^2) * x, tau = T / (T + SR_RYS_CT), sigma = sqrt(low).
+// The mixed rule uses tau = x / (x + MIX_RYS_CT) and the piecewise
+// transformation of low in mixed_rys_roots.
 struct RysOrderDesc {
-    int nt;
-    int ns;
-    int patch_base;     // base index in 416B patches (each patch = SR_RYS_PATCH_DOUBLES doubles)
-    int asymp_base;     // base root-slice index in 1D asymptotic table
-    double tcut;        // 35.0 + 5.0 * n
-    double dtau;
-    double inv_dtau;
-    double dsig;
-    double inv_dsig;
+    int nt;             // Number of tau bins per sigma bin
+    int ns;             // Number of sigma bins per root-weight pair
+    int patch_base;     // First 2D patch of this order, in units of root-weight patches
+    int asymp_base;     // First SR asymptotic root of this order, in units of SR_RYS_NA bins
+    double tcut;        // SR switches to the 1D table at T >= 35 + 5*n
+    double dtau;        // Bin width in tau
+    double inv_dtau;    // 1 / dtau
+    double dsig;        // Bin width in sigma, 1 / ns
+    double inv_dsig;    // 1 / dsig for SR. The mixed rule uses ns directly.
 };
 
+// Device pointers to cached quadrature coefficients. RysDesc passes regular
+// directly for FR/LR and points to a device copy of this descriptor for SR
+// or mixed evaluation. Each mixed LR/SR ratio has its own 2D table.
+//
+// For zero-based root r and bin indices is, it and ia, the patch indices are
+//   2D: ord[n].patch_base + (r * ord[n].ns + is) * ord[n].nt + it
+//   1D: (ord[n].asymp_base + r) * SR_RYS_NA + ia
+// Multiply by the corresponding patch size in doubles to index the buffer.
 struct RysTableDesc {
-    const double *table_2d;
-    const double *table_asymp;
-    RysOrderDesc ord[SR_RYS_MAX_ORDER + 1];
+    const double *table_2d;    // SR_RYS_2D_COEFF_STRIDE or MIX_RYS_2D_COEFF_STRIDE per patch
+    const double *table_asymp; // SR only, SR_RYS_1D_COEFF_STRIDE per bin in sqrt(x) * low
+    RysOrderDesc ord[SR_RYS_MAX_ORDER + 1]; // Indexed by root count n, slot 0 unused
 };
 
 extern "C" {
-int init_rys_table(RysTableDesc **out, int first, int last, double sr_factor,
-                   double lr_factor, cudaStream_t stream);
-}
-
-// 128B single-cache-line mixed-precision degree-9 monomial reverse-Horner evaluator for T >= tcut:
-//   2x float4 (deg 9..6, 6 FFMA on FP32 pipe) + 6x double2 (deg 5..0, 12 DFMA on FP64 pipe).
-// Replaces degree-13 3-term Chebyshev recurrence (14 -> 8 128-bit loads, 39 -> 12 DFMA, 0 local arrays).
-__device__ __forceinline__
-void sr_rys_eval_1d_cheb_pair(const double * __restrict__ c_bin, double uA,
-                              double &val_z, double &val_w)
-{
-    float uf = (float)uA;
-#ifndef USE_SYCL
-    const float4 * __restrict__ pf = (const float4 *)c_bin;
-    const double2 * __restrict__ pd = (const double2 *)(c_bin + 4);
-    float4 q0 = __ldg(pf + 0); // deg 9, 8
-    float4 q1 = __ldg(pf + 1); // deg 7, 6
-    float vz32 = fmaf(fmaf(fmaf(q0.x, uf, q0.z), uf, q1.x), uf, q1.z);
-    float vw32 = fmaf(fmaf(fmaf(q0.y, uf, q0.w), uf, q1.y), uf, q1.w);
-    double vz = (double)vz32;
-    double vw = (double)vw32;
-#pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        double2 dk = __ldg(pd + k);
-        vz = fma(vz, uA, dk.x);
-        vw = fma(vw, uA, dk.y);
-    }
-    val_z = vz;
-    val_w = vw;
-#else
-    const float *pf = (const float *)c_bin;
-    const double *pd = c_bin + 4;
-    float vz32 = fmaf(fmaf(fmaf(pf[0], uf, pf[2]), uf, pf[4]), uf, pf[6]);
-    float vw32 = fmaf(fmaf(fmaf(pf[1], uf, pf[3]), uf, pf[5]), uf, pf[7]);
-    double vz = (double)vz32, vw = (double)vw32;
-    for (int k = 0; k < 6; ++k) {
-        vz = fma(vz, uA, pd[2 * k + 0]);
-        vw = fma(vw, uA, pd[2 * k + 1]);
-    }
-    val_z = vz;
-    val_w = vw;
-#endif
+int init_rys_table(RysTableDesc **out, double **regular, cudaStream_t stream);
+int init_sr_rys_table(RysTableDesc *out, RysTableDesc **device, int first, int last,
+                      cudaStream_t stream);
 }
 
 // Mixed-precision FP32+FP64 bivariate reverse-Horner evaluator (26 x 128-bit loads = 416B, 0 local arrays):
@@ -210,31 +188,64 @@ void sr_rys_eval_2d_mixed_pair(const double * __restrict__ patch_ptr,
 #endif
 }
 
-template <bool WITH_EXP_MY = true>
+// Cooperative callers interleave roots and weights at a pitch of 2*block_size.
+// A single thread can instead supply separate contiguous arrays with pitch 1.
+__device__ __forceinline__
+void sr_rys_eval_asymp(int nroots, const double *base, double a, double low2,
+                       double inv_x, double w_scale, double *roots, double *weights,
+                       int pitch, int rt_id, int stride)
+{
+    // Both callers ensure Y <= 44, so floor(8 * sqrt(Y)) <= 53.
+    int ia = (int)(a * SR_RYS_INV_DA);
+    double uA = fma(a, 2.0 * SR_RYS_INV_DA, -2.0 * ia - 1.0);
+    for (int r = rt_id; r < nroots; r += stride) {
+        const double *c = base + (size_t)(r * SR_RYS_NA + ia) * SR_RYS_1D_COEFF_STRIDE;
+        double vr, vw;
+        rys_eval_poly9(c, uA, vr, vw);
+        roots[r * pitch] = fma(vr, inv_x, low2);
+        weights[r * pitch] = w_scale * vw;
+    }
+}
+
+template <class Grid>
+__device__ __forceinline__
+void sr_rys_eval_regular(int nroots, const Grid &grid, int row_stride, const double *row0,
+                         double T, double uS, double low2, double one_m_low2,
+                         double w_scale, double *roots, double *weights,
+                         int pitch, int rt_id, int stride)
+{
+    double tau = T / (T + SR_RYS_CT);
+    int it = (int)(tau * grid.inv_dtau);
+    if (it >= grid.nt) it = grid.nt - 1;
+    double uT = (tau - it * grid.dtau) * (2.0 * grid.inv_dtau) - 1.0;
+    for (int r = rt_id; r < nroots; r += stride) {
+        const double *c = row0 + r * row_stride + (size_t)it * SR_RYS_2D_COEFF_STRIDE;
+        double vr, vw;
+        sr_rys_eval_2d_mixed_pair(c, uT, uS, vr, vw);
+        roots[r * pitch] = fma(one_m_low2, vr, low2);
+        weights[r * pitch] = w_scale * vw;
+    }
+}
+
 __device__ __forceinline__
 int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
                       const RysTableDesc &desc,
                       double * __restrict__ rw, int block_size, int rt_id, int stride,
                       double sr_factor = 1.0, double Kab = 0.0)
 {
-    if (rt_id >= n_sr) {
-        return 0;
-    }
-
-    double abs_om = fabs(omega);
-    double omega2 = abs_om * abs_om;
+    double omega2 = omega * omega;
     double s_tot = omega2 + theta;
     // 1-step Newton-refined rsqrt(omega^2 + theta) computes both low and 1/(omega^2 + theta) without FP64 div/sqrt.
     double inv_s = rsqrt(s_tot);
     inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
     double inv_denom = inv_s * inv_s;
-    double low = abs_om * inv_s;
+    double low = omega * inv_s;
     double low2 = low * low;
     double one_m_low2 = theta * inv_denom;
     double x = theta * rr;
     double Y = low2 * x;
 
-    if ((WITH_EXP_MY ? (Y > SR_RYS_Y_CUTOFF || Kab + Y > SR_RYS_KAB_CUTOFF) : (Y > SR_RYS_KAB_CUTOFF)) || one_m_low2 <= 1e-15) {
+    if (Y > SR_RYS_Y_CUTOFF || Kab + Y > SR_RYS_KAB_CUTOFF || one_m_low2 <= 1e-15) {
         for (int r = rt_id; r < n_sr; r += stride) {
             rw[(2 * r) * block_size] = low2;
             rw[(2 * r + 1) * block_size] = 0.0;
@@ -243,45 +254,20 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     }
 
     double T = one_m_low2 * x;
+    double exp_mY = exp(-Y) * sr_factor;
     const RysOrderDesc &ord = desc.ord[n_sr];
     if (T >= ord.tcut) {
-        double exp_mY = WITH_EXP_MY ? (exp(-Y) * sr_factor) : sr_factor;
-        double a, inv_x, w_prefac;
-        if (WITH_EXP_MY) {
-            a = sqrt(Y);
-            inv_x = 1.0 / x;
-            w_prefac = exp_mY * sqrt(inv_x);
-        } else {
-            double inv_sx = rsqrt(x);
-            inv_sx = fma(inv_sx, 0.5 * fma(-x, inv_sx * inv_sx, 1.0), inv_sx);
-            inv_x = inv_sx * inv_sx;
-            a = low * (x * inv_sx);
-            w_prefac = exp_mY * inv_sx;
-        }
-        int ia = (int)(a * SR_RYS_INV_DA);
-        if (ia >= SR_RYS_NA) ia = SR_RYS_NA - 1;
-        double uA = fma(a, 2.0 * SR_RYS_INV_DA, -2.0 * ia - 1.0);
-        for (int r = rt_id; r < n_sr; r += stride) {
-            const double * __restrict__ c_pair =
-                desc.table_asymp + (((size_t)(ord.asymp_base + r) * SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES);
-            double vr, vw;
-            sr_rys_eval_1d_cheb_pair(c_pair, uA, vr, vw);
-            rw[(2 * r) * block_size] = fma(vr, inv_x, low2);
-            rw[(2 * r + 1) * block_size] = w_prefac * vw;
-        }
+        double a = sqrt(Y);
+        double inv_x = 1.0 / x;
+        double w_prefac = exp_mY * sqrt(inv_x);
+        const double *base = desc.table_asymp + ord.asymp_base * SR_RYS_NA * SR_RYS_1D_COEFF_STRIDE;
+        sr_rys_eval_asymp(n_sr, base, a, low2, inv_x, w_prefac, rw, rw + block_size,
+                          2 * block_size, rt_id, stride);
         return n_sr;
     }
 
-    double exp_mY = WITH_EXP_MY ? (exp(-Y) * sr_factor) : sr_factor;
-    double tau = T / (T + SR_RYS_CT);
-    int it = (int)(tau * ord.inv_dtau);
-    if (it < 0) it = 0;
-    if (it >= ord.nt) it = ord.nt - 1;
-    double uT = (tau - it * ord.dtau) * (2.0 * ord.inv_dtau) - 1.0;
-
     double sig = sqrt(low);
     int is_ = (int)(sig * ord.inv_dsig);
-    if (is_ < 0) is_ = 0;
     if (is_ >= ord.ns) is_ = ord.ns - 1;
     double uS = (sig - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
 
@@ -289,20 +275,108 @@ int sr_rys_roots_coop(int n_sr, double theta, double rr, double omega,
     double w_low_fac = (low <= 0.90) ? (1.0 - low) : (one_m_low2 / (1.0 + low));
     double w_scale = w_low_fac * exp_mY;
 
-    for (int r = rt_id; r < n_sr; r += stride) {
-        size_t patch_idx = (size_t)ord.patch_base + ((size_t)r * ord.ns + is_) * ord.nt + it;
-        const double * __restrict__ c_pair = desc.table_2d + patch_idx * SR_RYS_PATCH_DOUBLES;
-        double vr, vw;
-        sr_rys_eval_2d_mixed_pair(c_pair, uT, uS, vr, vw);
-        rw[(2 * r) * block_size] = fma(one_m_low2, vr, low2);
-        rw[(2 * r + 1) * block_size] = w_scale * vw;
-    }
+    const double *row0 = desc.table_2d + (ord.patch_base + is_ * ord.nt) * SR_RYS_2D_COEFF_STRIDE;
+    int row_stride = ord.ns * ord.nt * SR_RYS_2D_COEFF_STRIDE;
+    sr_rys_eval_regular(n_sr, ord, row_stride, row0, T, uS, low2, one_m_low2, w_scale,
+                        rw, rw + block_size, 2 * block_size, rt_id, stride);
     return n_sr;
 }
 
+// Degree <= 7 per coordinate, total degree <= 9. Reverse Horner order
+// within each precision group, 28 float2 pairs followed by 21 double2.
+__device__ static inline void mixed_rys_eval_pair(const double *patch, double t, double s,
+                                                 double &r, double &w)
+{
+    const float2 *pf = reinterpret_cast<const float2 *>(patch);
+    const double2 *pd = reinterpret_cast<const double2 *>(patch + 28);
+    int fi = 0, di = 0;
+    float fr = 0, fw = 0;
+    r = w = 0.;
+#pragma unroll
+    for (int i = 7; i >= 0; --i) {
+        float hr = 0, hw = 0;
+#pragma unroll
+        for (int j = i < 2 ? 7 : 9-i; j >= 0 && i+j >= 6; --j) {
+            float2 c = pf[fi++];
+            hr = fmaf(hr, (float)s, D2X(c));
+            hw = fmaf(hw, (float)s, D2Y(c));
+        }
+        if (i >= 6) {
+            fr = fmaf(fr, (float)t, hr);
+            fw = fmaf(fw, (float)t, hw);
+        } else {
+            if (i == 5) {
+                r = fr;
+                w = fw;
+            }
+            double dr = hr, dw = hw;
+#pragma unroll
+            for (int j = 5-i; j >= 0; --j) {
+                double2 c = pd[di++];
+                dr = fma(dr, s, D2X(c));
+                dw = fma(dw, s, D2Y(c));
+            }
+            r = fma(r, t, dr);
+            w = fma(w, t, dw);
+        }
+    }
+}
+
+__device__ static int mixed_rys_roots(const RysTableDesc &desc, int n, double x, double a,
+                                      double scale, double *rw, int block_size, int stride, int rt_id)
+{
+    // For x > 100 substitute u = h*v and use the last edge of the 2D fit.
+    double h = 1.;
+    if (x > MIX_RYS_CUT) {
+        h = sqrt(MIX_RYS_CUT / x);
+        a = fmin(a / h, 1.);
+        x = MIX_RYS_CUT;
+    }
+    const RysOrderDesc &ord = desc.ord[n];
+    double t = x / (x + MIX_RYS_CT) * ord.inv_dtau;
+    double s = a < 1./6 ? sqrt(.375*a) :
+               a > 5./6 ? 1. - sqrt(.375*(1.-a)) : .75*a + .125;
+    s *= ord.ns;
+    int it = min((int)t, ord.nt-1);
+    int is = min((int)s, ord.ns-1);
+    for (int i = rt_id; i < n; i += stride) {
+        int patch = ord.patch_base + (i * ord.ns + is) * ord.nt + it;
+        double r, w;
+        mixed_rys_eval_pair(desc.table_2d + patch * MIX_RYS_2D_COEFF_STRIDE,
+                            2*(t-it)-1, 2*(s-is)-1, r, w);
+        rw[2*i*block_size] = r * h*h;
+        rw[(2*i+1)*block_size] = w * scale*h;
+    }
+    return n;
+}
+
+// count is the number of root-weight pairs consumed by the recurrence.
+__device__ static int rys_roots(const RysDesc &desc, int count, double theta, double rr,
+                                double *rw, int block_size, int rt_id, int stride)
+{
+    if (rt_id >= count) return 0;
+    if (desc.type == RYS_SR) {
+        return sr_rys_roots_coop(count, theta, rr, desc.omega, *desc.rsh, rw,
+                                 block_size, rt_id, stride, desc.factor);
+    }
+    double x = theta * rr;
+    if (desc.type == RYS_MIXED) {
+        double a = desc.omega / sqrt(desc.omega * desc.omega + theta);
+        return mixed_rys_roots(*desc.rsh, count, x, a, desc.factor, rw, block_size, stride, rt_id);
+    }
+
+    for (int i = rt_id; i < count; i += stride) {
+        double r, w;
+        rys_regular_pair(desc.regular, count, i, theta, x, desc.omega, r, w);
+        rw[2*i*block_size] = r;
+        rw[(2*i+1)*block_size] = w * desc.factor;
+    }
+    return count;
+}
+
 __device__ __forceinline__
-int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega,
-                    const RysTableDesc &desc, const double *rjri, const double *Rpq,
+int sr_rys_roots_3c(int nroots, double theta, double theta_ij, const RysDesc &desc,
+                    const double *rjri, const double *Rpq,
                     double *rw, int nst, int gout_id, int gout_stride)
 {
     if (gout_id >= nroots) return 0;
@@ -314,172 +388,5 @@ int sr_rys_roots_3c(int nroots, double theta, double theta_ij, double omega,
     double ypq = Rpq[nst];
     double zpq = Rpq[2*nst];
     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-    return sr_rys_roots_coop(nroots, theta, rr, omega, desc, rw, nst,
-                             gout_id, gout_stride, 1.0, Kab);
-}
-
-// Compact precomputed per-(ai, aj, ak) state for nroots = 1
-struct SR_RysPre1 {
-    double low2;
-    double one_m_low2;
-    double w_low_fac;
-    double uS;
-    const double *row0;
-    const double *asymp_base;
-    int nt;
-    double tcut;
-    double dtau;
-    double inv_dtau;
-};
-
-__device__ __forceinline__
-void sr_rys_precompute1(double theta, double abs_om, double omega2, const RysTableDesc &desc, SR_RysPre1 &pre)
-{
-    double s_tot = omega2 + theta;
-    double inv_s = rsqrt(s_tot);
-    inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
-    double inv_denom = inv_s * inv_s;
-    double low = abs_om * inv_s;
-    pre.low2 = low * low;
-    pre.one_m_low2 = theta * inv_denom;
-    pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
-    const RysOrderDesc &ord = desc.ord[1];
-    pre.nt = ord.nt;
-    pre.tcut = ord.tcut;
-    pre.dtau = ord.dtau;
-    pre.inv_dtau = ord.inv_dtau;
-    pre.asymp_base = desc.table_asymp + ((size_t)ord.asymp_base * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES);
-    double sig = sqrt(low);
-    int is_ = (int)(sig * ord.inv_dsig);
-    if (is_ < 0) is_ = 0;
-    if (is_ >= ord.ns) is_ = ord.ns - 1;
-    pre.uS = (sig - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
-    size_t base0 = (size_t)ord.patch_base + (size_t)is_ * ord.nt;
-    pre.row0 = desc.table_2d + base0 * SR_RYS_PATCH_DOUBLES;
-}
-
-__device__ __forceinline__
-bool sr_rys_roots1_eval(double theta, double rr, double Kab,
-                       const SR_RysPre1 &pre, double r_out[1], double w_out[1])
-{
-    double x = theta * rr;
-    double Y = pre.low2 * x;
-    if (Kab + Y > SR_RYS_Y_CUTOFF || pre.one_m_low2 <= 1e-15) {
-        return false;
-    }
-    double T = pre.one_m_low2 * x;
-    double exp_mKY = exp(-(Kab + Y));
-    if (T >= pre.tcut) {
-        double a = sqrt(Y);
-        int ia = (int)(a * SR_RYS_INV_DA);
-        if (ia >= SR_RYS_NA) ia = SR_RYS_NA - 1;
-        double uA = (a - ia * SR_RYS_DA) * (2.0 * SR_RYS_INV_DA) - 1.0;
-        double inv_x = 1.0 / x;
-        const double * __restrict__ c0 = pre.asymp_base + ((size_t)ia * SR_RYS_ASYMP_DOUBLES);
-        double vr0, vw0;
-        sr_rys_eval_1d_cheb_pair(c0, uA, vr0, vw0);
-        r_out[0] = fma(vr0, inv_x, pre.low2);
-        w_out[0] = exp_mKY * sqrt(inv_x) * vw0;
-        return true;
-    }
-    double tau = T / (T + SR_RYS_CT);
-    int it = (int)(tau * pre.inv_dtau);
-    if (it < 0) it = 0;
-    if (it >= pre.nt) it = pre.nt - 1;
-    double uT = (tau - it * pre.dtau) * (2.0 * pre.inv_dtau) - 1.0;
-    size_t off = (size_t)it * SR_RYS_PATCH_DOUBLES;
-    double vr0, vw0;
-    sr_rys_eval_2d_mixed_pair(pre.row0 + off, uT, pre.uS, vr0, vw0);
-    r_out[0] = fma(pre.one_m_low2, vr0, pre.low2);
-    w_out[0] = pre.w_low_fac * exp_mKY * vw0;
-    return true;
-}
-
-// Compact precomputed per-(ai, aj, ak) state for nroots = 2
-struct SR_RysPre2 {
-    double low2;
-    double one_m_low2;
-    double w_low_fac;
-    double uS;
-    const double *row0;
-    const double *row1;
-    const double *asymp_base;
-    int nt;
-    double tcut;
-    double dtau;
-    double inv_dtau;
-};
-
-__device__ __forceinline__
-void sr_rys_precompute2(double theta, double abs_om, double omega2, const RysTableDesc &desc, SR_RysPre2 &pre)
-{
-    double s_tot = omega2 + theta;
-    double inv_s = rsqrt(s_tot);
-    inv_s = fma(inv_s, 0.5 * fma(-s_tot, inv_s * inv_s, 1.0), inv_s);
-    double inv_denom = inv_s * inv_s;
-    double low = abs_om * inv_s;
-    pre.low2 = low * low;
-    pre.one_m_low2 = theta * inv_denom;
-    pre.w_low_fac = (low <= 0.90) ? (1.0 - low) : (pre.one_m_low2 / (1.0 + low));
-    const RysOrderDesc &ord = desc.ord[2];
-    pre.nt = ord.nt;
-    pre.tcut = ord.tcut;
-    pre.dtau = ord.dtau;
-    pre.inv_dtau = ord.inv_dtau;
-    pre.asymp_base = desc.table_asymp + ((size_t)ord.asymp_base * SR_RYS_NA * SR_RYS_ASYMP_DOUBLES);
-    double sig = sqrt(low);
-    int is_ = (int)(sig * ord.inv_dsig);
-    if (is_ < 0) is_ = 0;
-    if (is_ >= ord.ns) is_ = ord.ns - 1;
-    pre.uS = (sig - is_ * ord.dsig) * (2.0 * ord.inv_dsig) - 1.0;
-    size_t base0 = (size_t)ord.patch_base + (size_t)is_ * ord.nt;
-    size_t base1 = (size_t)ord.patch_base + (size_t)(ord.ns + is_) * ord.nt;
-    pre.row0 = desc.table_2d + base0 * SR_RYS_PATCH_DOUBLES;
-    pre.row1 = desc.table_2d + base1 * SR_RYS_PATCH_DOUBLES;
-}
-
-__device__ __forceinline__
-bool sr_rys_roots2_eval(double theta, double rr, double Kab,
-                       const SR_RysPre2 &pre, double r_out[2], double w_out[2])
-{
-    double x = theta * rr;
-    double Y = pre.low2 * x;
-    if (Kab + Y > SR_RYS_Y_CUTOFF || pre.one_m_low2 <= 1e-15) {
-        return false;
-    }
-    double T = pre.one_m_low2 * x;
-    double exp_mKY = exp(-(Kab + Y));
-    if (T >= pre.tcut) {
-        double a = sqrt(Y);
-        int ia = (int)(a * SR_RYS_INV_DA);
-        if (ia >= SR_RYS_NA) ia = SR_RYS_NA - 1;
-        double uA = (a - ia * SR_RYS_DA) * (2.0 * SR_RYS_INV_DA) - 1.0;
-        double inv_x = 1.0 / x;
-        double w_prefac = exp_mKY * sqrt(inv_x);
-        const double * __restrict__ c0 = pre.asymp_base + ((size_t)ia * SR_RYS_ASYMP_DOUBLES);
-        const double * __restrict__ c1 = pre.asymp_base + (((size_t)SR_RYS_NA + ia) * SR_RYS_ASYMP_DOUBLES);
-        double vr0, vw0, vr1, vw1;
-        sr_rys_eval_1d_cheb_pair(c0, uA, vr0, vw0);
-        sr_rys_eval_1d_cheb_pair(c1, uA, vr1, vw1);
-        r_out[0] = fma(vr0, inv_x, pre.low2);
-        w_out[0] = w_prefac * vw0;
-        r_out[1] = fma(vr1, inv_x, pre.low2);
-        w_out[1] = w_prefac * vw1;
-        return true;
-    }
-    double tau = T / (T + SR_RYS_CT);
-    int it = (int)(tau * pre.inv_dtau);
-    if (it < 0) it = 0;
-    if (it >= pre.nt) it = pre.nt - 1;
-    double uT = (tau - it * pre.dtau) * (2.0 * pre.inv_dtau) - 1.0;
-    double w_scale = pre.w_low_fac * exp_mKY;
-    size_t off = (size_t)it * SR_RYS_PATCH_DOUBLES;
-    double vr0, vw0, vr1, vw1;
-    sr_rys_eval_2d_mixed_pair(pre.row0 + off, uT, pre.uS, vr0, vw0);
-    sr_rys_eval_2d_mixed_pair(pre.row1 + off, uT, pre.uS, vr1, vw1);
-    r_out[0] = fma(pre.one_m_low2, vr0, pre.low2);
-    w_out[0] = w_scale * vw0;
-    r_out[1] = fma(pre.one_m_low2, vr1, pre.low2);
-    w_out[1] = w_scale * vw1;
-    return true;
+    return sr_rys_roots_coop(nroots, theta, rr, desc.omega, *desc.rsh, rw, nst, gout_id, gout_stride, 1., Kab);
 }

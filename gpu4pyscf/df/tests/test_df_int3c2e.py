@@ -379,6 +379,16 @@ def test_int2c2e():
     ref = mol.intor('int2c2e_ip1')
     assert abs(j2c.get() - ref).max() < 1e-11
 
+@pytest.mark.parametrize('lr,sr', [(-.2, .6), (.1, .6), (.9, .1)])
+def test_unsupported_mixed_rys(lr, sr):
+    mol = pyscf.M(atom='He 0 0 0', basis='sto-3g', verbose=0)
+    opt = int3c2e_bdiv.Int3c2eOpt(mol, mol).build()
+    for evaluate in (int3c2e_bdiv.int2c2e, int3c2e_bdiv.int2c2e_ip1):
+        with pytest.raises(ValueError, match='LR/SR'):
+            evaluate(mol, omega=.3, lr_factor=lr, sr_factor=sr)
+    with pytest.raises(ValueError, match='LR/SR'):
+        opt.int3c2e_evaluator(omega=.3, lr_factor=lr, sr_factor=sr)
+
 def test_int2c2e_rsh():
     mol = pyscf.M(
         atom='''C1   1.3   .2       .3
@@ -432,7 +442,12 @@ def test_int3c2e_rsh():
     sr_factor = 0.19
     eval_j3c, aux_sorting = int3c2e_opt.int3c2e_evaluator(
         omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)[:2]
+    # Reuse the environment and replace the cached mixed table before launch.
+    eval_other = int3c2e_opt.int3c2e_evaluator(
+        omega=omega, lr_factor=0.4, sr_factor=0.2)[0]
+    other = eval_other()
     eri3c = eval_j3c()
+    assert not cp.allclose(eri3c, other)
     eri3c = eri3c[:,aux_sorting].dot(int3c2e_opt.aux_coeff)
     cp.cuda.get_current_stream().synchronize()
     pair_address = int3c2e_opt.pair_and_diag_indices()[0]

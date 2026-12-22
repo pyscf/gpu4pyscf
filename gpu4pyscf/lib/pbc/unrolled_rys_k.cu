@@ -1,6 +1,6 @@
 
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "pbc/create_tasks.cu"
 #include "pbc/unrolled_kernels.cuh"
@@ -15,7 +15,7 @@ void rys_k_0000(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 4;
+    double *cicj_cache = shared_memory + nsq_per_block * 2;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -146,9 +146,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(2, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 1, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 2; ++irys) {
+                for (int irys = 0; irys < 1; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     gout[0] += 1 * fac * wt;
                 }
@@ -200,7 +200,7 @@ void rys_k_1000(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 4;
+    double *cicj_cache = shared_memory + nsq_per_block * 2;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -331,9 +331,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(2, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 1, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 2; ++irys) {
+                for (int irys = 0; irys < 1; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -417,7 +417,7 @@ void rys_k_1010(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -548,9 +548,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -678,7 +678,7 @@ void rys_k_1011(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -809,9 +809,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -1045,7 +1045,7 @@ void rys_k_1100(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -1176,9 +1176,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -1284,7 +1284,7 @@ void rys_k_1110(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -1415,9 +1415,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -1651,7 +1651,7 @@ void rys_k_2000(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -1782,9 +1782,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -1899,7 +1899,7 @@ void rys_k_2010(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -2030,9 +2030,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -2239,7 +2239,7 @@ void rys_k_2100(JKMATRIX_KERNEL_ARGS)
     int threads = nsq_per_block;
 
     double *rw = shared_memory + sq_id;
-    double *cicj_cache = shared_memory + nsq_per_block * 8;
+    double *cicj_cache = shared_memory + nsq_per_block * 4;
 while (1) {
     __syncthreads();
     if (t_id == 0) {
@@ -2370,9 +2370,9 @@ while (1) {
                 double zpq = zij - zkl;
                 double theta = aij * akl / (aij + akl);
                 double rr = xpq * xpq + ypq * ypq + zpq * zpq;
-                rys_roots_rs(4, theta, rr, kmat.omega, rw, nsq_per_block, 0, 1);
+                rys_roots(rys, 2, theta, rr, rw, nsq_per_block, 0, 1);
                 if (task_id >= ntasks) continue;
-                for (int irys = 0; irys < 4; ++irys) {
+                for (int irys = 0; irys < 2; ++irys) {
                     double wt = rw[(2*irys+1)*nsq_per_block];
                     double rt = rw[ 2*irys   *nsq_per_block];
                     double rt_aa = rt / (aij + akl);
@@ -2538,7 +2538,7 @@ while (1) {
 }
 }
 
-int PBCrys_k_unrolled(RysIntEnvVars *envs, JKMatrix *kmat, BoundsInfo *bounds,
+int PBCrys_k_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKMatrix *kmat, BoundsInfo *bounds,
                     int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                     int *supcell_shl, int *Ts_ij_lookup,
                     int nimgs, int nimgs_uniq_pair, int nbas_cell0, int nao,

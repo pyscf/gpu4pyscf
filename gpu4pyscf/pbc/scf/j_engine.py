@@ -24,6 +24,7 @@ from pyscf import lib, gto
 from pyscf.gto import ANG_OF, gto_norm
 from pyscf.pbc.lib.kpts_helper import is_zero
 from pyscf.pbc.scf.rsjk import estimate_ke_cutoff_for_omega
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.__config__ import num_devices
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib import multi_gpu
@@ -412,7 +413,6 @@ def _cache_q_cond_and_non0pairs(vhfopt):
     nfi = (li + 1) * (li + 2) // 2
     nfj = (lj + 1) * (lj + 2) // 2
     nroots = lij + 1
-    nroots *= 2 # for SR integrals
     unit = (li+1)*(lj+1)*2 + (li+1)*(lj+1)*(lij+1) + 6 + nroots*4
     shm_size = 1024 * 48 - 1024
     nsp_max = _nearest_power2(shm_size // (unit*SIZEOF_FLOAT))
@@ -462,6 +462,7 @@ def _cache_q_cond_and_non0pairs(vhfopt):
     q_kern.restype = ctypes.c_int
     s_kern.restype = ctypes.c_int
     rys_envs = vhfopt.rys_envs
+    rys = _get_rys_table(2 * cell.uniq_l_ctr[:,0].max() + 1, omega)
     pair_cache = {}
     stream = cp.cuda.get_current_stream()
     for i in range(n_groups):
@@ -500,11 +501,10 @@ def _cache_q_cond_and_non0pairs(vhfopt):
             q_cond_ij = cp.empty(pair_ij.size, dtype=np.float32)
             if len(pair_ij) > 0:
                 err = q_kern(ctypes.cast(q_cond_ij.data.ptr, ctypes.c_void_p),
-                             ctypes.byref(rys_envs), ctypes.c_int(max_shm_size),
+                             ctypes.byref(rys_envs), ctypes.byref(rys), ctypes.c_int(max_shm_size),
                              ctypes.cast(pair_ij.data.ptr, ctypes.c_void_p),
                              ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                              ctypes.c_int(pair_ij.size),
-                             ctypes.c_double(omega),
                              ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBCfill_qcond kernel failed')
@@ -542,11 +542,10 @@ def _cache_q_cond_and_non0pairs(vhfopt):
             q_cond_kl = cp.empty(pair_kl.size, dtype=np.float32)
             if len(pair_kl) > 0:
                 err = q_kern(ctypes.cast(q_cond_kl.data.ptr, ctypes.c_void_p),
-                             ctypes.byref(rys_envs), ctypes.c_int(max_shm_size),
+                             ctypes.byref(rys_envs), ctypes.byref(rys), ctypes.c_int(max_shm_size),
                              ctypes.cast(pair_kl.data.ptr, ctypes.c_void_p),
                              ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                              ctypes.c_int(pair_kl.size),
-                             ctypes.c_double(omega),
                              ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBCfill_qcond kernel failed')

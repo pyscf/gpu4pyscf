@@ -20,6 +20,7 @@ import cupy as cp
 import cupy
 from pyscf import lib, gto
 from pyscf.grad import rhf as rhf_grad_cpu
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.grad.dispersion import get_dispersion
 from gpu4pyscf.gto.ecp import get_ecp_ip
 from gpu4pyscf.lib import utils
@@ -29,9 +30,10 @@ from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.df import int3c2e_bdiv
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib import multi_gpu
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.scf.jk import (
     LMAX, QUEUE_DEPTH, SHM_SIZE, THREADS, libvhf_rys, _VHFOpt,
-    _nearest_power2, _TimingCollector, _check_rsh_factors)
+    _nearest_power2, _TimingCollector, _resolve_vhfopt)
 from gpu4pyscf.gto.mole import groupby, extract_pgto_params, SortedMole
 from gpu4pyscf.df.int3c2e_bdiv import (
     Int3c2eOpt, _int3c2e_ip1_evaluator, int3c2e_scheme, int3c2e_scheme_ip1)
@@ -63,7 +65,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     Computes the first-order derivatives of the energy per atom for
     j_factor * J_derivatives - k_factor * K_derivatives
     '''
-    assert lr_factor is None and sr_factor is None
+    vhfopt = _resolve_vhfopt(vhfopt.mol, vhfopt, omega, lr_factor, sr_factor)
     log = logger.new_logger(vhfopt.mol, verbose)
     cput0 = log.init_timer()
     mol = vhfopt.sorted_mol
@@ -76,8 +78,6 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
     dms = vhfopt.apply_coeff_C_mat_CT(dms)
     n_dm, nao = dms.shape[:2]
     assert n_dm <= 2
-
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
     ao_loc = mol.ao_loc
     uniq_l_ctr = mol.uniq_l_ctr
@@ -96,7 +96,8 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)]) for t in tasks}
+    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)])
+               for t in tasks}
     tasks = iter(tasks)
 
     def proc():
@@ -117,6 +118,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
+        rys = _get_rys_table(2 * uniq_l.max() + 1, *vhfopt.rsh)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+1, dtype=np.int32)
@@ -139,10 +141,7 @@ def _jk_energy_per_atom(vhfopt, dm, j_factor=1., k_factor=1.,
                 ctypes.c_double(j_factor), ctypes.c_double(k_factor),
                 ctypes.cast(_dms.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
-                rys_envs, (ctypes.c_int*2)(*scheme),
+                rys_envs, rys, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                 ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -188,8 +187,6 @@ def _ejk_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     ij_prims = nps[0] * nps[1]
     nroots = (order + 1) // 2 + 1
     unit = nroots*2 + g_size*3 + 6
-    if mol.omega < 0: # SR
-        unit += nroots * 2
     counts = (shm_size - ij_prims*8) // (unit*8)
     n = min(THREADS, _nearest_power2(counts))
     gout_stride = THREADS // n
@@ -238,7 +235,7 @@ def int1e_ipnuc(mol):
     batch_size = 32
     omega = 0.
     eval_ip1, _, aux_offsets = _int3c2e_ip1_evaluator(
-        opt, int3c2e_scheme_ip1(omega, 27), batch_size, 'fill_int3c2e_ip1', omega)
+        opt, int3c2e_scheme_ip1(27), batch_size, 'fill_int3c2e_ip1', omega)
     ipnuc = 0
     for batch_id, (p0, p1) in enumerate(zip(aux_offsets[:-1], aux_offsets[1:])):
         ipnuc += cp.einsum('xpk,k->xp', eval_ip1(batch_id), -charges[p0:p1])
@@ -261,7 +258,7 @@ def _grad_nuc_without_ecp(mol, dm0):
     dm = sorted_mol.apply_C_mat_CT(dm0)
 
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=False, gout_width=54, deriv=(1,0,0))
+        gout_width=54, deriv=(1,0,0))
     lmax = sorted_mol.uniq_l_ctr[:,0].max()
     shm_size_max = shm_size[0,:lmax+1,:lmax+1].max()
     bas_ij_idx, shl_pair_offsets = sorted_mol.aggregate_shl_pairs(
@@ -270,9 +267,8 @@ def _grad_nuc_without_ecp(mol, dm0):
     ksh_offsets_cpu = np.append(0, np.cumsum(auxmol.l_ctr_counts))
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+sorted_mol.nbas, dtype=np.int32)
 
-    omega, lr_factor, sr_factor = 0., 1., 1.
-
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    rys = _get_rys_table()
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
     de = cp.zeros((mol.natm, 3))
     # de_aux * 2 is identical to the results of int3c2e.get_dh1e
@@ -283,10 +279,7 @@ def _grad_nuc_without_ecp(mol, dm0):
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
         ctypes.c_int(1),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
-        ctypes.byref(int3c2e_envs),
+        ctypes.byref(int3c2e_envs), ctypes.byref(rys),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(len(shl_pair_offsets) - 1),
         ctypes.c_int(len(ksh_offsets_gpu) - 1),
@@ -395,7 +388,7 @@ def get_grad_hcore(mf_grad, mo_coeff=None, mo_occ=None):
     batch_size = min(32, natm)
     omega = 0.
     eval_ip1, _, aux_offsets = _int3c2e_ip1_evaluator(
-        opt, int3c2e_scheme_ip1(omega, 27), batch_size, 'fill_int3c2e_ip1', omega)
+        opt, int3c2e_scheme_ip1(27), batch_size, 'fill_int3c2e_ip1', omega)
     pair_addresses = opt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
     nao1 = sorted_mol.nao
     work = cp.zeros([batch_size,3,nao1*nao1])
@@ -646,14 +639,7 @@ class Gradients(GradientsBase):
         '''
         if dm is None: dm = self.base.make_rdm1()
         mf = self.base
-        vhfopt = mf._opt_gpu.get(omega)
-        if vhfopt is None:
-            # For LDA and GGA, only mf._opt_jengine is initialized
-            mol = mf.mol
-            with mol.with_range_coulomb(omega):
-                vhfopt = mf._opt_gpu[omega] = _VHFOpt(
-                    mol, mf.direct_scf_tol).build()
-        return _jk_energy_per_atom(vhfopt, dm, j_factor, k_factor,
-                                   omega, lr_factor, sr_factor, verbose)
+        vhfopt = _get_vhfopt(mf, mf.mol, omega, lr_factor, sr_factor)
+        return _jk_energy_per_atom(vhfopt, dm, j_factor, k_factor, verbose=verbose)
 
 Grad = Gradients

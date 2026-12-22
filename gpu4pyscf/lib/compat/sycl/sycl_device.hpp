@@ -31,6 +31,7 @@
 
 using cudaError_t = int;
 constexpr int cudaSuccess = 0;
+constexpr int cudaErrorMemoryAllocation = 2;
 inline unsigned int __activemask() { return 0; }
 // Sticky launch error, set by gpu4pyscf_detail::launch_kernel when a launch
 // is rejected (bad shared-memory size, synchronous sycl::exception), so the
@@ -48,6 +49,7 @@ inline int cudaGetLastError() {
 inline int cudaPeekAtLastError() { return gpu4pyscf_last_launch_error; }
 inline void checkCudaErrors(int) { }
 inline const char* cudaGetErrorString(int e) {
+  if (e == cudaErrorMemoryAllocation) return "device memory allocation failed";
   return e == 0 ? "no error" : gpu4pyscf_last_launch_error_msg;
 }
 
@@ -102,6 +104,7 @@ enum cudaFuncCache {
 
 using cudaStream_t = sycl::queue&;
 namespace syclex = sycl::ext::oneapi;
+using float2 = sycl::float2;
 using double2 = sycl::double2;
 
 #define rnorm3d(d1,d2,d3) (1 / sycl::length(sycl::double3((d1), (d2), (d3))))
@@ -110,6 +113,11 @@ using double2 = sycl::double2;
 // helpers can call the barrier without declaring a local variable named item.
 #define __syncthreads() \
     (sycl::group_barrier(syclex::this_work_item::get_nd_item<3>().get_group()))
+static inline int __syncthreads_or(int predicate) {
+  auto group = syclex::this_work_item::get_nd_item<3>().get_group();
+  sycl::group_barrier(group);
+  return sycl::any_of_group(group, predicate != 0);
+}
 #define __syncwarps() (sycl::group_barrier(item.get_sub_group()))
 #define __threadfence_block() (sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::work_group))
 // Optional 4th arg (width) is accepted for CUDA parity; callers pass warpSize,
@@ -137,7 +145,9 @@ template <typename T, typename U> __attribute__((always_inline)) auto pow(T x, U
 template <typename T> __attribute__((always_inline)) typename std::enable_if<std::is_same<T, float>::value, float>::type logf(T x) { return sycl::log(x); }
 template <typename T> __attribute__((always_inline)) auto log(T x) { return sycl::log(x); }
 template <typename T> __attribute__((always_inline)) void sincos(T x, T* sptr, T* cptr) { *sptr = sycl::sincos(x, cptr); }
+#ifndef NAN
 #define NAN std::numeric_limits<float>::quiet_NaN()
+#endif
 
 namespace constants {
     constexpr double pi = 3.141592653589793238462643383279502884;
@@ -261,8 +271,9 @@ static inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr /*at
 
 // --- CUDA-compat memory helpers (use current thread's queue) ---
 
-static inline void cudaMalloc(void** ptr, size_t size) {
-  (*ptr) = sycl::malloc_device(size, *(sycl_get_queue()));
+static inline cudaError_t cudaMalloc(void** ptr, size_t size) {
+  *ptr = sycl::malloc_device(size, *sycl_get_queue());
+  return *ptr ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
 static inline void cudaFree(void* ptr) {

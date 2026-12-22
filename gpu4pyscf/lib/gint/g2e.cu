@@ -47,16 +47,13 @@ static void GINTg0_2e_2d4d(GINTEnvVars envs, double* __restrict__ g, double norm
     double a1 = aij * akl;
     double a0 = a1 / aijkl;
     double omega = envs.omega;
-    double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-    a0 *= theta;
 
     double eij = e12[prim_ij];
     double ekl = e12[prim_kl];
     double fac = eij * ekl * sqrt(a0 / (a1 * a1 * a1));
     double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
     double uw[NROOTS*2];
-    GINTrys_root<NROOTS>(x, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, x, omega, uw);
 
     double* __restrict__ u = uw;
     double* __restrict__ w = u + NROOTS;
@@ -452,19 +449,16 @@ static void GINTg0_int3c2e_shared(GINTEnvVars envs, double* __restrict__ g0,
     const double a1 = aij * akl;
     const double a1_aijkl = a1 / aijkl;
     const double omega = envs.omega;
-    const double omega2 = omega * omega;
-    const double theta = omega > 0.0 ? omega2 / (omega2 + a1_aijkl) : 1.0;
-    const double a0 = theta * a1_aijkl;
+    const double a0 = a1_aijkl;
     const double eij = e12[prim_ij];
     const double ekl = e12[prim_kl];
     const double fac = eij * ekl * sqrt(a0 / (a1 * a1 * a1));
     const double x = a0 * (xijxkl[0] * xijxkl[0] + xijxkl[1] * xijxkl[1] + xijxkl[2] * xijxkl[2]);
     const int nrys_roots = envs.nrys_roots;
     double uw[2];
-    GINTrys_root(nrys_roots, x, uw);
+    GINTrys_root(nrys_roots, a0, x, omega, uw);
     double root = uw[0];
     const double weight = uw[1];
-    root /= root + 1 - root * theta;
 
     const int nbas = c_bpcache.nbas;
     double* __restrict__ bas_x = c_bpcache.bas_coords;
@@ -628,16 +622,13 @@ static void GINTg0_int3c2e(GINTEnvVars envs, double* __restrict__ g,
     const double a1 = aij * akl;
     double a0 = a1 / aijkl;
     const double omega = envs.omega;
-    const double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-    a0 *= theta;
 
     const double eij = e12[prim_ij];
     const double ekl = e12[prim_kl];
     const double fac = eij * ekl * sqrt(a0 / (a1 * a1 * a1));
     const double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
     double uw[NROOTS*2];
-    GINTrys_root<NROOTS>(x, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, x, omega, uw);
 
     double* __restrict__ u = uw;
     double* __restrict__ w = u + NROOTS;
@@ -944,9 +935,7 @@ static void GINTg0_int3c2e(GINTEnvVars envs, double* __restrict__ g,
     const double a1 = aij * akl;
     const double a1_aijkl = a1 / aijkl;
     const double omega = envs.omega;
-    const double omega2 = omega * omega;
-    const double theta = omega > 0.0 ? omega2 / (omega2 + a1_aijkl) : 1.0;
-    const double a0 = theta * a1_aijkl;
+    const double a0 = a1_aijkl;
     const double eij = e12[prim_ij];
     const double ekl = e12[prim_kl];
     const double fac = eij * ekl * sqrt(a0 / (a1 * a1 * a1));
@@ -954,8 +943,7 @@ static void GINTg0_int3c2e(GINTEnvVars envs, double* __restrict__ g,
 
     constexpr int NROOTS = (LI + LJ + LK)/2 + 1;
     double uw[NROOTS*2];
-    GINTrys_root<NROOTS>(x, uw);
-    GINTscale_u<NROOTS>(uw, theta);
+    GINTrys_root<NROOTS>(a0, x, omega, uw);
 
     double* __restrict__ u = uw;
     double* __restrict__ w = u + NROOTS;

@@ -19,6 +19,7 @@ from functools import reduce
 import numpy as np
 import cupy as cp
 from pyscf import lib, gto
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.df import int3c2e
@@ -31,9 +32,10 @@ from pyscf import __config__
 from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.lib import utils
 from gpu4pyscf.lib import multi_gpu
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.scf.jk import (
-    LMAX, QUEUE_DEPTH, SHM_SIZE, libvhf_rys, _VHFOpt, _TimingCollector,
-    _check_rsh_factors)
+    LMAX, QUEUE_DEPTH, SHM_SIZE, libvhf_rys, _TimingCollector,
+    _resolve_vhfopt)
 from gpu4pyscf.grad.rhf import _ejk_quartets_scheme
 from gpu4pyscf.tdscf.rhf import TDA
 from gpu4pyscf.gto.mole import extract_pgto_params
@@ -336,7 +338,7 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
         sum_results : bool
             If True, aggregate all sets of derivatives into a single result.
     '''
-    assert lr_factor is None and sr_factor is None
+    vhfopt = _resolve_vhfopt(vhfopt.mol, vhfopt, omega, lr_factor, sr_factor)
     log = logger.new_logger(vhfopt.mol, verbose)
     cput0 = log.init_timer()
     mol = vhfopt.sorted_mol
@@ -354,8 +356,6 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
     dm1 = vhfopt.apply_coeff_C_mat_CT(dm1)
     dm2 = vhfopt.apply_coeff_C_mat_CT(dm2)
     nao = dm1.shape[-1]
-
-    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
     assert j_factor is None or len(j_factor) == n_dm
     assert k_factor is None or len(k_factor) == n_dm
@@ -383,7 +383,8 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
              for j in range(i+1)
              for k in range(i+1)
              for l in range(k+1)]
-    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)]) for t in tasks}
+    schemes = {t: _ejk_quartets_scheme(mol, uniq_l_ctr[list(t)])
+               for t in tasks}
 
     nf = (uniq_l + 1) * (uniq_l + 2) // 2
     nf = nf[:,None] * nf
@@ -423,6 +424,7 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
                           for k, v in vhfopt.bas_pair_cache.items()}
 
         rys_envs = vhfopt.rys_envs
+        rys = _get_rys_table(2 * uniq_l.max() + 1, *vhfopt.rsh)
         workers = gpu_specs['multiProcessorCount']
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*QUEUE_DEPTH+n_dm, dtype=np.int32)
@@ -448,10 +450,7 @@ def _jk_energies_per_atom(vhfopt, dm_pairs, j_factor=None, k_factor=None,
                 ctypes.cast(_dm1.data.ptr, ctypes.c_void_p),
                 ctypes.cast(_dm2.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(n_dm), ctypes.c_int(nao),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
-                rys_envs, (ctypes.c_int*2)(*scheme),
+                rys_envs, rys, (ctypes.c_int*2)(*scheme),
                 (ctypes.c_int*8)(*shls_slice),
                 ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                 ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),
@@ -675,18 +674,11 @@ class Gradients(rhf_grad.GradientsBase):
         '''
         mf = self.base._scf
         assert mf.istype('RHF')
-        vhfopt = mf._opt_gpu.get(omega)
-        if vhfopt is None:
-            # For LDA and GGA, only mf._opt_jengine is initialized
-            mol = mf.mol
-            with mol.with_range_coulomb(omega):
-                vhfopt = mf._opt_gpu[omega] = _VHFOpt(
-                    mol, mf.direct_scf_tol).build()
+        vhfopt = _get_vhfopt(mf, mf.mol, omega, lr_factor, sr_factor)
         if isinstance(dm_list, cp.ndarray) and dm_list.ndim == 2:
             dm_list = dm_list[None]
         ejk = _jk_energies_per_atom(vhfopt, dm_list, j_factor, k_factor,
-                                    omega, lr_factor, sr_factor,
-                                    sum_results, verbose)
+                                    sum_results=sum_results, verbose=verbose)
         return ejk
 
     def _finalize(self):

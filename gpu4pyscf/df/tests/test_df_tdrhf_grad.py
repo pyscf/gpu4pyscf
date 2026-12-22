@@ -250,7 +250,7 @@ class KnownValues(unittest.TestCase):
         for i, jfac in enumerate(j_factor):
             ref += rhf_grad._jk_energy_per_atom(opt, dm[i], j_factor=jfac, k_factor=0)
         assert abs(ej - ref).max() < 1e-12
-        assert abs(lib.fp(ej) - -5.7379651745047555) < 2e-12
+        assert abs(lib.fp(ej) - -5.737965174439557) < 1e-11
 
     def test_jk_energy_per_atom(self):
         # Backend-independent input: np.random (MT19937) is identical on
