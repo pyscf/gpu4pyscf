@@ -25,7 +25,7 @@ from gpu4pyscf.scf import ucphf
 from pyscf import __config__
 from gpu4pyscf.lib import utils
 from gpu4pyscf import tdscf
-from gpu4pyscf.scf.jk import _VHFOpt
+from gpu4pyscf.scf.hf import _get_vhfopt
 
 
 def grad_elec(td_grad, x_y, singlet=True, atmlst=None, verbose=logger.INFO,
@@ -297,15 +297,9 @@ class Gradients(rhf_grad.GradientsBase):
         if hermi == 2:
             j_factor = 0
         mf = self.base._scf
-        vhfopt = mf._opt_gpu.get(omega)
-        if vhfopt is None:
-            # For LDA and GGA, only mf._opt_jengine is initialized
-            mol = mf.mol
-            with mol.with_range_coulomb(omega):
-                vhfopt = mf._opt_gpu[omega] = _VHFOpt(
-                    mol, mf.direct_scf_tol).build()
+        vhfopt = _get_vhfopt(mf, mf.mol, omega)
         return rhf_grad._jk_energy_per_atom(
-            vhfopt, dm, j_factor, k_factor, verbose) * .5
+            vhfopt, dm, j_factor, k_factor, verbose=verbose) * .5
 
     def jk_energy_per_atom(self, dms, j_factor=None, k_factor=None,
                            omega=None, lr_factor=None, sr_factor=None,

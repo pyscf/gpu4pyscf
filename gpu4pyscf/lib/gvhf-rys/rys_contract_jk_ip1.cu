@@ -20,7 +20,7 @@
 #include <string.h>
 
 #include "vhf.cuh"
-#include "rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "rys_contract_k.cuh"
 #include "create_tasks.cu"
 #include "build_rys_gxyz.cuh"
@@ -29,7 +29,7 @@
 #define DM_BLOCK   6
 
 __global__ static
-void rys_vjk_ip1_kernel(RysIntEnvVars envs, JKMatrix jk, BoundsInfo bounds,
+void rys_vjk_ip1_kernel(RysIntEnvVars envs, RysDesc rys, JKMatrix jk, BoundsInfo bounds,
                         float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                         float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                         uint32_t *pool, int *head, int nf, int reserved_shm_size)
@@ -85,7 +85,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.omega >= 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks_nosym(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                               q_cond_ij, q_cond_kl, dm_penalty,
                               (int *)shared_memory, envs, bounds);
@@ -224,8 +224,7 @@ while (1) {
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                     double theta = aij * akl / (aij + akl);
                     int nroots = bounds.nroots;
-                    rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
-                                    nsq_per_block, gout_stride, gout_id);
+                    rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                     for (int irys = 0; irys < nroots; ++irys) {
                         int lij = li + lj + 1;
                         int lkl = lk + ll;
@@ -355,7 +354,7 @@ while (1) {
 }
 
 __global__ static
-void rys_ejk_ip1_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
+void rys_ejk_ip1_kernel(RysIntEnvVars envs, RysDesc rys, JKEnergy jk, BoundsInfo bounds,
                         float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                         float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                         uint32_t *pool, int *head, double *dd_pool, int nf,
@@ -434,7 +433,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -643,8 +642,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
-                                nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
                     if (task_id >= ntasks) {
@@ -769,7 +767,7 @@ while (1) {
 }
 
 __global__ static
-void rys_ejk_ip1_multidm_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
+void rys_ejk_ip1_multidm_kernel(RysIntEnvVars envs, RysDesc rys, JKEnergy jk, BoundsInfo bounds,
                              double *j_factor, double *k_factor, double *dm1, double *dm2,
                              float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                              float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
@@ -842,7 +840,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -1078,8 +1076,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
-                                nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj + 1;
                     int lkl = lk + ll + 1;
@@ -1243,7 +1240,7 @@ while (1) {
 }
 
 __global__ static
-void rys_ejk_ip1_sum_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
+void rys_ejk_ip1_sum_kernel(RysIntEnvVars envs, RysDesc rys, JKEnergy jk, BoundsInfo bounds,
                             double *j_factor, double *k_factor, double *dm1, double *dm2,
                             float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                             float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
@@ -1317,7 +1314,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.lr_factor != 0) {
+    if (rys.type != RYS_SR) {
         _fill_ejk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl,
                         (int *)shared_memory, jk, envs, bounds);
@@ -1534,8 +1531,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
-                                nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj + 1;
                     int lkl = lk + ll + 1;
@@ -1669,20 +1665,19 @@ while (1) {
 }
 }
 
-extern int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, JKMatrix *jk, BoundsInfo *bounds,
+extern int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKMatrix *jk, BoundsInfo *bounds,
                                 float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                                 float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                                 uint32_t *pool, int *head, int workers, cudaStream_t stream);
 
-extern int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, JKEnergy *jk, BoundsInfo *bounds,
+extern int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKEnergy *jk, BoundsInfo *bounds,
                                 float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                                 float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                                 uint32_t *pool, double *dd_pool, int *head, int workers, cudaStream_t stream);
 
 extern "C" {
 int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int atom_offset,
-                     double omega, double lr_factor, double sr_factor,
-                     RysIntEnvVars envs, int *scheme, int *shls_slice,
+                     RysIntEnvVars envs, RysDesc rys, int *scheme, int *shls_slice,
                      int npairs_ij, int npairs_kl,
                      uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                      float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
@@ -1707,9 +1702,6 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
-        nroots *= 2;
-    }
     uint8_t stride_j = li + 2;
     uint8_t stride_k = stride_j * (lj + 1);
     uint8_t stride_l = stride_k * (lk + 1);
@@ -1720,14 +1712,14 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
         npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
         NULL, NULL, dm_cond, cutoff};
 
-    JKMatrix jk = {vj, vk, dm, n_dm, atom_offset, omega, lr_factor, sr_factor};
+    JKMatrix jk = {vj, vk, dm, n_dm, atom_offset, rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 
-    if (!rys_vjk_ip1_unrolled(&envs, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
+    if (!rys_vjk_ip1_unrolled(&envs, &rys, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
                               s_cond_ij, s_cond_kl, diffuse_exps, pool, head, workers, stream)) {
         int nf = nfi * nfj * nfk * nfl;
         int quartets_per_block = scheme[0];
@@ -1748,7 +1740,7 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
             }
         }
         LAUNCH_KERNEL( rys_vjk_ip1_kernel, blocks, threads, buflen, stream,
-            envs, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
+            envs, rys, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
             s_cond_ij, s_cond_kl, diffuse_exps, pool, head, nf,
             reserved_shm_size);
     }
@@ -1767,8 +1759,7 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
 
 int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
                         double *dm, int n_dm, int nao,
-                        double omega, double lr_factor, double sr_factor,
-                        RysIntEnvVars envs, int *scheme, int *shls_slice,
+                        RysIntEnvVars envs, RysDesc rys, int *scheme, int *shls_slice,
                         int npairs_ij, int npairs_kl,
                         uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                         float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
@@ -1794,9 +1785,6 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
-        nroots *= 2;
-    }
     int stride_j = li + 2;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 2);
@@ -1815,14 +1803,14 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
     // These give an overall factor of 4 in the J contraction.
     // In the K contraction, (dm_jk*dm_il+dm_jl*dm_ik) is constructed.
     // This introduces an additional factor of 1/2.
-    JKEnergy jk = {ejk, dm, 4*j_factor, -2*k_factor, n_dm, omega, lr_factor, sr_factor};
+    JKEnergy jk = {ejk, dm, 4*j_factor, -2*k_factor, n_dm, rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 
-    if (!rys_ejk_ip1_unrolled(&envs, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
+    if (!rys_ejk_ip1_unrolled(&envs, &rys, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
                               s_cond_ij, s_cond_kl, diffuse_exps, pool, dd_pool, head, workers, stream)) {
         int nf = nfi * nfj * nfk * nfl;
         int quartets_per_block = scheme[0];
@@ -1843,7 +1831,7 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
             }
         }
         LAUNCH_KERNEL( rys_ejk_ip1_kernel, blocks, threads, buflen, stream,
-            envs, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
+            envs, rys, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
             s_cond_ij, s_cond_kl, diffuse_exps, pool, head, dd_pool, nf,
             reserved_shm_size);
     }
@@ -1864,8 +1852,7 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
 int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_cpu,
                         double *k_factor, double *k_factor_cpu,
                         double *dm1, double *dm2, int n_dm, int nao,
-                        double omega, double lr_factor, double sr_factor,
-                        RysIntEnvVars envs, int *scheme, int *shls_slice,
+                        RysIntEnvVars envs, RysDesc rys, int *scheme, int *shls_slice,
                         int npairs_ij, int npairs_kl,
                         uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                         float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
@@ -1891,9 +1878,6 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
-        nroots *= 2;
-    }
     int stride_j = li + 2;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 2);
@@ -1904,7 +1888,7 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
         npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
         NULL, NULL, dm_cond, cutoff};
 
-    JKEnergy jk = {ejk, NULL, 1., 1., n_dm, omega, lr_factor, sr_factor};
+    JKEnergy jk = {ejk, NULL, 1., 1., n_dm, rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
@@ -1944,7 +1928,7 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
             }
         }
         LAUNCH_KERNEL( rys_ejk_ip1_multidm_kernel, blocks, threads, buflen, stream,
-            envs, jk, bounds, j_factor+n, k_factor+n, dm1+n*nao2, dm2+n*nao2,
+            envs, rys, jk, bounds, j_factor+n, k_factor+n, dm1+n*nao2, dm2+n*nao2,
             q_cond_ij, q_cond_kl, dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps,
             pool, head, dd_pool, dd_cache_size, nf, reserved_shm_size);
         head++;
@@ -1963,8 +1947,7 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
 int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
                         double *k_factor, double *k_factor_cpu,
                         double *dm1, double *dm2, int n_dm, int nao,
-                        double omega, double lr_factor, double sr_factor,
-                        RysIntEnvVars envs, int *scheme, int *shls_slice,
+                        RysIntEnvVars envs, RysDesc rys, int *scheme, int *shls_slice,
                         int npairs_ij, int npairs_kl,
                         uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                         float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
@@ -1991,9 +1974,6 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
     int nf = nfi * nfj * nfk * nfl;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    if (omega < 0) { // SR ERIs
-        nroots *= 2;
-    }
     int stride_j = li + 2;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 2);
@@ -2004,7 +1984,7 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
         npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
         NULL, NULL, dm_cond, cutoff};
 
-    JKEnergy jk = {ejk, NULL, 0., 0., n_dm, omega, lr_factor, sr_factor};
+    JKEnergy jk = {ejk, NULL, 0., 0., n_dm, rys.omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
@@ -2037,7 +2017,7 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
         }
     }
     LAUNCH_KERNEL( rys_ejk_ip1_sum_kernel, blocks, threads, buflen, stream,
-        envs, jk, bounds, j_factor, k_factor, dm1, dm2,
+        envs, rys, jk, bounds, j_factor, k_factor, dm1, dm2,
         q_cond_ij, q_cond_kl, dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps,
         pool, head, dd_pool, dd_cache_size, nf, reserved_shm_size);
     cudaError_t err = cudaGetLastError();

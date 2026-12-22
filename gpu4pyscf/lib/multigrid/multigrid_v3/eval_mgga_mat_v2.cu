@@ -110,14 +110,14 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
         theta_rr = ai * aj_aij * rr;
 
         float2 range = grid_frac_ranges[pair_id];
-        float xfrac_lower = range.x;
-        float xfrac_upper = range.y;
+        float xfrac_lower = D2X(range);
+        float xfrac_upper = D2Y(range);
         range = grid_frac_ranges[npairs+pair_id];
-        float yfrac_lower = range.x;
-        float yfrac_upper = range.y;
+        float yfrac_lower = D2X(range);
+        float yfrac_upper = D2Y(range);
         range = grid_frac_ranges[npairs*2+pair_id];
-        float zfrac_lower = range.x;
-        float zfrac_upper = range.y;
+        float zfrac_lower = D2X(range);
+        float zfrac_upper = D2Y(range);
         a_start = ceil(xfrac_lower * mesh_a);
         b_start = ceil(yfrac_lower * mesh_b);
         c_start = ceil(zfrac_lower * mesh_c);

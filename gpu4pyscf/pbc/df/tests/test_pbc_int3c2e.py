@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ctypes
 import unittest
 import numpy as np
 import cupy as cp
@@ -27,27 +26,25 @@ from gpu4pyscf.gto.mole import SortedCell
 from gpu4pyscf.pbc.df.int3c2e import sr_aux_e2, fill_triu_bvk
 from gpu4pyscf.pbc.df.int2c2e import sr_int2c2e
 from gpu4pyscf.lib.cupy_helper import contract
-from gpu4pyscf.lib.rys import _get_rys_table, librys
+from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.tests.rys_test_utils import eval_sr_rys
 from gpu4pyscf.pbc.lib.kpts_helper import conj_images_in_bvk_cell
 
 
 def test_rys_table_reuse():
-    desc = _get_rys_table(2)
+    sr = _get_rys_table(2, omega=-1.).table
+    assert sr is not None
     with cp.cuda.Stream(non_blocking=True):
-        assert _get_rys_table(4).value == desc.value
-    assert _get_rys_table(1).value == desc.value
+        assert _get_rys_table(4, omega=-1.).table == sr
+    assert _get_rys_table(1, omega=-1.).table == sr
 
 
 def test_sr_rys_endpoints():
     low = np.array([0., 1e-8, 0.000426, 0.0035, 0.999, 1.])
     t = np.zeros_like(low)
-    for n in range(1, 9):
-        roots = np.empty((low.size, 2*n))
-        weights = np.empty_like(roots)
-        used = np.empty(low.size, dtype=np.int32)
-        args = [arr.ctypes.data_as(ctypes.c_void_p) for arr in (t, low, roots, weights, used)]
-        desc = _get_rys_table(n)
-        assert librys.eval_sr_rys_test(desc, n, t.size, ctypes.c_double(0.11), *args) == 0
+    for n in range(1, 11):
+        desc = _get_rys_table(n, omega=-1.)
+        roots, weights, used = eval_sr_rys(desc, n, t, low)
         np.testing.assert_array_equal(used[:-1], n)
         assert used[-1] == 0
         for k in range(2*n):
@@ -59,18 +56,14 @@ def test_sr_rys_endpoints():
 def test_sr_rys_asymptotic_transition():
     from scipy.special import erfcx
 
-    for n in range(1, 9):
+    for n in range(1, 11):
         # Sample bin centers and edges on both sides of the large-T switch.
         t = 35 + 5*n + np.repeat([-1e-6, 1e-6], 4)
         a = np.tile([0.0625, 0.25, 0.3125, 2.0], 2)
         x = t + a**2
         low = a / np.sqrt(x)
-        roots = np.empty((t.size, 2*n))
-        weights = np.empty_like(roots)
-        used = np.empty(t.size, dtype=np.int32)
-        args = [arr.ctypes.data_as(ctypes.c_void_p) for arr in (t, low, roots, weights, used)]
-        desc = _get_rys_table(n)
-        assert librys.eval_sr_rys_test(desc, n, t.size, ctypes.c_double(0.2), *args) == 0
+        desc = _get_rys_table(n, omega=-1.)
+        roots, weights, used = eval_sr_rys(desc, n, t, low)
         np.testing.assert_array_equal(used, n)
 
         # The test kernel factors exp(-a**2) out of the short-range moments.

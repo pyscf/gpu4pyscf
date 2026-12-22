@@ -35,8 +35,8 @@
 #include <cuda_runtime.h>
 #endif
 
-// double2 component access. sycl::double2 exposes .x()/.y() methods,
-// CUDA double2 exposes .x/.y fields.
+// float2 and double2 component access. SYCL exposes .x()/.y() methods,
+// CUDA exposes .x/.y fields.
 #ifdef USE_SYCL
 #define D2X(v) ((v).x())
 #define D2Y(v) ((v).y())

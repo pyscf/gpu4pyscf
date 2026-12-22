@@ -22,7 +22,7 @@
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/gxyz_offset.cuh"
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
 #include "pbc/create_tasks.cu"
@@ -36,7 +36,7 @@ SYCL_EXTERNAL sycl_device_global<GXYZOffset[256]> s_rys_gxyz_offset;
 
 // gout_pattern = ((li == 0) << 3) | ((lj == 0) << 2) | ((lk == 0) << 1) | (ll == 0);
 __global__ static
-void rys_k_kernel(RysIntEnvVars envs, JKMatrix kmat, BoundsInfo bounds,
+void rys_k_kernel(RysIntEnvVars envs, RysDesc rys, JKMatrix kmat, BoundsInfo bounds,
                   int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                   int *supcell_shl, int *Ts_ij_lookup,
                   int nimgs, int nimgs_uniq_pair, int nbas_cell0, int nao,
@@ -255,7 +255,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_rs(nroots, theta, rr, kmat.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     int lij = li + lj;
                     int lkl = lk + ll;
@@ -359,8 +359,6 @@ void threads_scheme_for_k(int *scheme, BoundsInfo &bounds,
     cart_idx_size = (ntiles_i+ntiles_j+ntiles_k+ntiles_l)*9
     g_size = (li+1)*(lj+1)*(lk+1)*(ll+1)
     nroots = order // 2 + 1
-    if omega < 0: # SR
-        nroots *= 2
     vk_cache_size = max(nfi, nfj) * max(nfk, nfl)
     dm_cache_size = max(ldi, ldj) * max(ldk, ldl)
     root_g_cache_size = nroots*2 + g_size*3 + 6
@@ -402,7 +400,7 @@ void threads_scheme_for_k(int *scheme, BoundsInfo &bounds,
     scheme[3] = reserved_shm_size;
 }
 
-extern int PBCrys_k_unrolled(RysIntEnvVars *envs, JKMatrix *kmat, BoundsInfo *bounds,
+extern int PBCrys_k_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKMatrix *kmat, BoundsInfo *bounds,
                     int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                     int *supcell_shl, int *Ts_ij_lookup,
                     int nimgs, int nimgs_uniq_pair, int nbas_cell0, int nao,
@@ -412,13 +410,13 @@ extern int PBCrys_k_unrolled(RysIntEnvVars *envs, JKMatrix *kmat, BoundsInfo *bo
 
 extern "C" {
 int PBC_build_k(double *vk, double *dm, int n_dm, int nao,
-                RysIntEnvVars *envs, int *shls_slice, int shm_size,
+                RysIntEnvVars *envs, const RysDesc *rys, int *shls_slice, int shm_size,
                 int npairs_ij, int npairs_kl,
                 int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                 int *supcell_shl, int *Ts_ij_lookup, int nimgs, int nimgs_uniq_pair,
                 float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                 float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
-                int64_t *pool, int nbas_cell0, int *bas, double omega, cudaStream_t stream)
+                int64_t *pool, int nbas_cell0, int *bas, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -442,7 +440,6 @@ int PBC_build_k(double *vk, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    nroots *= 2; // SR ERIs
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 1);
@@ -453,16 +450,14 @@ int PBC_build_k(double *vk, double *dm, int n_dm, int nao,
         npairs_ij, npairs_kl, NULL, NULL, NULL, NULL, dm_cond, cutoff,
         ntiles_i, ntiles_j, ntiles_k, ntiles_l};
 
-    JKMatrix kmat = {NULL, vk, dm, n_dm, 0, omega};
-    kmat.lr_factor = 0;
-    kmat.sr_factor = 1;
+    JKMatrix kmat = {NULL, vk, dm, n_dm, 0, rys->omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int)*3, stream);
 
-    if (!PBCrys_k_unrolled(envs, &kmat, &bounds, pair_ij_mapping, pair_kl_mapping,
+    if (!PBCrys_k_unrolled(envs, rys, &kmat, &bounds, pair_ij_mapping, pair_kl_mapping,
                            supcell_shl, Ts_ij_lookup, nimgs, nimgs_uniq_pair,
                            nbas_cell0, nao, q_cond_ij, q_cond_kl, s_cond_ij, s_cond_kl,
                            diffuse_exps, dm_penalty, pool, head, workers, stream)) {
@@ -494,7 +489,7 @@ int PBC_build_k(double *vk, double *dm, int n_dm, int nao,
             auto threads = make_block(scheme[0], scheme[1]);
             int reserved_shm_size = scheme[3];
             LAUNCH_KERNEL( rys_k_kernel, blocks, threads, buflen, stream,
-                *envs, kmat, bounds, pair_ij_mapping, pair_kl_mapping,
+                *envs, *rys, kmat, bounds, pair_ij_mapping, pair_kl_mapping,
                 supcell_shl, Ts_ij_lookup, nimgs, nimgs_uniq_pair, nbas_cell0, nao,
                 q_cond_ij, q_cond_kl, s_cond_ij, s_cond_kl, diffuse_exps,
                 dm_penalty, pool, head + offset/256,

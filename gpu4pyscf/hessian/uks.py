@@ -22,6 +22,7 @@ import numpy
 import cupy as cp
 from pyscf import lib
 from pyscf.gto.mole import ATOM_OF
+from gpu4pyscf.scf.hf import _get_vhfopt
 from gpu4pyscf.hessian import rhf as rhf_hess
 from gpu4pyscf.hessian import uhf as uhf_hess
 from gpu4pyscf.hessian.rhf import _ao2mo
@@ -79,10 +80,9 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             k_factor = -alpha
         else: # SR and LR exchange with different ratios
             k_factor = hyb - alpha # =beta
-        vhfopt = mf._opt_gpu.get(omega, None)
-        with mol.with_range_coulomb(omega):
-            de2 += rhf_hess._partial_ejk_ip2(
-                mol, dm0, vhfopt, j_factor, k_factor, verbose=verbose)
+        vhfopt = _get_vhfopt(mf, mol, omega)
+        de2 += rhf_hess._partial_ejk_ip2(
+            mol, dm0, vhfopt, j_factor, k_factor, verbose=verbose)
 
     t1 = log.timer_debug1('hessian of JK part', *t1)
 
