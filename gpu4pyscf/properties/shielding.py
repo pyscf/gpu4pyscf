@@ -38,6 +38,8 @@ def gen_vind(mf, mo_coeff, mo_occ):
     nvir = nmo - nocc
     omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
     assert omega == 0, "The module of NMR shielding does not support range-separated functional yet."
+    if abs(hyb) <= 1e-10:
+        return lambda mo1: cupy.zeros_like(cupy.asarray(mo1).reshape(-1, nvir, nocc))
 
     def fx(mo1):
         mo1 = mo1.reshape(-1, nvir, nocc)  # * the saving pattern
@@ -138,29 +140,35 @@ def nr_rks(ni, mol, grids, xc_code, dms):
 
 
 # TODO: this can be modified into jk, not _vhf
-def get_jk(mol, dm0):
+def get_jk(mol, dm0, with_k=True):
     # J = Im[(i i|\mu g\nu) + (i gi|\mu \nu)] = -i (i i|\mu g\nu)
     # K = Im[(\mu gi|i \nu) + (\mu i|i g\nu)]
     #   = [-i (\mu g i|i \nu)] - h.c.   (-h.c. for anti-symm because of the factor -i)
     intor = mol._add_suffix('int2e_ig1')
-    vj, vk = _vhf.direct_mapdm(intor,  # (g i,j|k,l)
-                               'a4ij', ('lk->s1ij', 'jk->s1il'),
-                               dm0.get(), 3,  # xyz, 3 components
-                               mol._atm, mol._bas, mol._env)
-    vk = vk - np.swapaxes(vk, -1, -2)
-    return -cupy.array(vj), -cupy.array(vk)
+    if with_k:
+        vj, vk = _vhf.direct_mapdm(intor,  # (g i,j|k,l)
+                                   'a4ij', ('lk->s1ij', 'jk->s1il'),
+                                   dm0.get(), 3,  # xyz, 3 components
+                                   mol._atm, mol._bas, mol._env)
+        vk = vk - np.swapaxes(vk, -1, -2)
+        return -cupy.array(vj), -cupy.array(vk)
+    vj = _vhf.direct_mapdm(intor,  # (g i,j|k,l)
+                           'a4ij', 'lk->s1ij',
+                           dm0.get(), 3,  # xyz, 3 components
+                           mol._atm, mol._bas, mol._env)
+    return -cupy.array(vj), None
 
 
 def get_vxc(mf, dm0):
     vxc = nr_rks(mf._numint, mf.mol, mf.grids, mf.xc, mf.make_rdm1())
     # ! imaginary part
-    vj, vk = get_jk(mf.mol, dm0)
-    if not mf._numint.libxc.is_hybrid_xc(mf.xc):
-        vk = None
+    omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
+    assert omega == 0, "The module of NMR shielding does not support range-separated functional yet."
+    if abs(hyb) <= 1e-10:
+        vj, _ = get_jk(mf.mol, dm0, with_k=False)
         vxc += vj
     else:
-        omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
-        assert omega == 0, "The module of NMR shielding does not support range-separated functional yet."
+        vj, vk = get_jk(mf.mol, dm0)
         vxc += vj - vk*hyb*0.5
     return vxc
 
@@ -197,7 +205,6 @@ def eval_shielding(mf):
     nao = mo_energy.shape[0]
     idx_occ = mo_occ > 0
     idx_vir = mo_occ == 0
-    fx = gen_vind(mf, mo_coeff, mo_occ)
     mocc = mo_coeff[:, idx_occ]
     mvir = mo_coeff[:, idx_vir]
     s1ao = -mf.mol.intor('int1e_igovlp')
@@ -210,26 +217,31 @@ def eval_shielding(mf):
     s1ai = contract('xav,vi->xai', tmp, mocc)
     tmp = contract('ned,ue->nud', s1ao, dm0)
     s1dm = contract('nud,dv->nuv', tmp, dm0)*0.5
-    tmp = contract('xpq,pi->xiq', s1ao, mocc)
-    s1jk = -contract('xiq,qj->xij', tmp, mocc)*0.5
-    tmp = contract('nai,ua->nui', s1jk, mocc)
-    s1jkdm1 = contract('nui,vi->nuv', tmp, mocc.conj())*2
-    s1jkdm1 = s1jkdm1 - s1jkdm1.transpose(0, 2, 1)
     omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
     assert omega == 0.0, "The module of NMR shielding does not support range-separated functional yet."
 
-    if hasattr(mf,'with_df'):
-        vk = mf.get_jk(mf.mol, s1jkdm1, hermi=2, with_j=False)[1]
-    else:
-        #vk = cupy.array(jk.get_jk(mf.mol, s1jkdm1.get(), ['ijkl,jk->il']*3))
-        vk = jk.get_jk(mf.mol, s1jkdm1, with_j=False)[1]
-    vk2 = -.5*hyb * vk
-    h1ao += vk2
+    if abs(hyb) > 1e-10:
+        tmp = contract('xpq,pi->xiq', s1ao, mocc)
+        s1jk = -contract('xiq,qj->xij', tmp, mocc)*0.5
+        tmp = contract('nai,ua->nui', s1jk, mocc)
+        s1jkdm1 = contract('nui,vi->nuv', tmp, mocc.conj())*2
+        s1jkdm1 = s1jkdm1 - s1jkdm1.transpose(0, 2, 1)
+        if hasattr(mf,'with_df'):
+            vk = mf.get_jk(mf.mol, s1jkdm1, hermi=2, with_j=False)[1]
+        else:
+            #vk = cupy.array(jk.get_jk(mf.mol, s1jkdm1.get(), ['ijkl,jk->il']*3))
+            vk = jk.get_jk(mf.mol, s1jkdm1, with_j=False)[1]
+        h1ao -= .5*hyb * vk
+
     tmp = contract('xuv,ua->xav', h1ao, mvir)
     veff_ai = contract('xav,vi->xai', tmp, mocc)
     veff_ai -= contract('xai,i->xai', s1ai, mo_energy[idx_occ])
 
-    mo1 = cphf.solve(fx, mo_energy, mo_occ, veff_ai, max_cycle=20, tol=1e-10)[0]
+    if abs(hyb) > 1e-10:
+        fx = gen_vind(mf, mo_coeff, mo_occ)
+        mo1 = cphf.solve(fx, mo_energy, mo_occ, veff_ai, max_cycle=20, tol=1e-10)[0]
+    else:
+        mo1 = -veff_ai / (mo_energy[idx_vir][:, None] - mo_energy[idx_occ])
 
     shielding_d = cupy.empty((natom, 3, 3))
     shielding_p = cupy.empty((natom, 3, 3))

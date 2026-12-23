@@ -15,6 +15,7 @@
  */
 
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
 #include "gpu_compat.h"
@@ -319,7 +320,7 @@ void GDFTgrid_weight_derivative_kernel(double* __restrict__ dwdG, const double* 
                                        const double* __restrict__ atm_coords, const double* __restrict__ a_factor, const double* __restrict__ inv_atom_distance,
                                        const int* __restrict__ atm_idx,
                                        const double* __restrict__ Ar_distance, const double* __restrict__ PB, const double* __restrict__ invsumPB,
-                                       const int ngrids, const int natm)
+                                       const int64_t ngrids, const int natm)
 {
     setup_context();
     const int i_grid = global_x;
@@ -480,7 +481,7 @@ __global__
 void GDFTgrid_weight_second_derivative_offdiagonal_kernel(double* __restrict__ d2w_dG1dG2, const double* __restrict__ grid_coords, const double* __restrict__ grid_quadrature_weights,
                                                           const double* __restrict__ atm_coords, const double* __restrict__ a_factor, const double* __restrict__ inv_atom_distance,
                                                           const int* __restrict__ atm_idx, const double* __restrict__ Ar_distance,
-                                                          const double* __restrict__ PB, const double* __restrict__ invsumPB, const int ngrids, const int natm)
+                                                          const double* __restrict__ PB, const double* __restrict__ invsumPB, const int64_t ngrids, const int64_t natm)
 {
     setup_context();
     const int i_grid = global_x;
@@ -653,7 +654,7 @@ __global__
 void GDFTgrid_weight_second_derivative_diagonal_kernel(double* __restrict__ d2w_dG1dG2, const double* __restrict__ grid_coords, const double* __restrict__ grid_quadrature_weights,
                                                        const double* __restrict__ atm_coords, const double* __restrict__ a_factor, const double* __restrict__ inv_atom_distance,
                                                        const int* __restrict__ atm_idx, const double* __restrict__ Ar_distance,
-                                                       const double* __restrict__ PB, const double* __restrict__ invsumPB, const int ngrids, const int natm)
+                                                       const double* __restrict__ PB, const double* __restrict__ invsumPB, const int64_t ngrids, const int64_t natm)
 {
     setup_context();
     const int i_grid = global_x;
@@ -768,7 +769,7 @@ template <bool if_radii_adjust, GridPartitionScheme scheme>
 __global__
 void GDFTgrid_becke_eval_PB_kernel(double* __restrict__ PB,
                                    const double* __restrict__ a_factor, const double* __restrict__ inv_atom_distance, const double* __restrict__ Ar_distance,
-                                   const int ngrids, const int natm)
+                                   const int64_t ngrids, const int natm)
 {
     setup_context();
     const int i_grid = global_x;
@@ -864,7 +865,7 @@ int GDFTbecke_partition_weights(double *weights, const double *coords, const dou
         }
     }
     else {
-        cudaMemsetAsync(weights, 0xFF, ngrids * sizeof(double), stream); // Fill with NAN
+        cudaMemsetAsync(weights, 0xFF, (size_t)ngrids * sizeof(double), stream); // Fill with NAN
         fprintf(stderr, "Incorrect scheme_id = %d in GDFTgrid_weight\n", scheme_id);
         return 1;
     }
@@ -907,7 +908,7 @@ int GDFTbecke_partition_weight_derivative(double *dwdG, const double *grid_coord
         }
     }
     else {
-        cudaMemsetAsync(dwdG, 0xFF, ngrids * natm * 3 * sizeof(double), stream); // Fill with NAN
+        cudaMemsetAsync(dwdG, 0xFF, (size_t)ngrids * natm * 3 * sizeof(double), stream); // Fill with NAN
         fprintf(stderr, "Incorrect scheme_id = %d in GDFTgrid_weight_derivative\n", scheme_id);
         return 1;
     }
@@ -953,7 +954,7 @@ int GDFTbecke_partition_weight_second_derivative(double *d2w_dG1dG2, const doubl
             }
         }
         else {
-            cudaMemsetAsync(d2w_dG1dG2, 0xFF, ngrids * natm * natm * 9 * sizeof(double), stream); // Fill with NAN
+            cudaMemsetAsync(d2w_dG1dG2, 0xFF, (size_t)ngrids * natm * natm * 9 * sizeof(double), stream); // Fill with NAN
             fprintf(stderr, "Incorrect scheme_id = %d in GDFTgrid_weight_second_derivative\n", scheme_id);
             return 1;
         }
@@ -983,7 +984,7 @@ int GDFTbecke_partition_weight_second_derivative(double *d2w_dG1dG2, const doubl
             }
         }
         else {
-            cudaMemsetAsync(d2w_dG1dG2, 0xFF, ngrids * natm * natm * 9 * sizeof(double), stream); // Fill with NAN
+            cudaMemsetAsync(d2w_dG1dG2, 0xFF, (size_t)ngrids * natm * natm * 9 * sizeof(double), stream); // Fill with NAN
             fprintf(stderr, "Incorrect scheme_id = %d in GDFTgrid_weight_second_derivative\n", scheme_id);
             return 1;
         }
@@ -1029,7 +1030,7 @@ int GDFTbecke_eval_PB(double *PB,
         }
     }
     else {
-        cudaMemsetAsync(PB, 0xFF, ngrids * natm * sizeof(double), stream); // Fill with NAN
+        cudaMemsetAsync(PB, 0xFF, (size_t)ngrids * natm * sizeof(double), stream); // Fill with NAN
         fprintf(stderr, "Incorrect scheme_id = %d in GDFTbecke_eval_PB\n", scheme_id);
         return 1;
     }

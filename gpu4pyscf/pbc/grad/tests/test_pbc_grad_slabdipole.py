@@ -36,7 +36,7 @@ def make_cell(boundary=False):
         precision=1e-10, verbose=0)
 
 
-def make_mf(cell, name='RKS', cut=None, z0=None, becke=False,
+def make_mf(cell, name='RKS', cut=None, becke=False,
             multigrid=False):
     if name.startswith('K'):
         kmesh = [2, 2, 1]
@@ -49,7 +49,7 @@ def make_mf(cell, name='RKS', cut=None, z0=None, becke=False,
         mf = mf.multigrid_numint(mesh=np.asarray(cell.mesh) + 2)
     if cut is None:
         cut = .95 * cell.lattice_vectors()[2, 2]
-    mf = slab_dipole_correction(mf, cut=cut, z0=z0)
+    mf = slab_dipole_correction(mf, cut=cut)
     mf.conv_tol = 1e-11
     mf.conv_tol_grad = 1e-7
     mf.chkfile = None
@@ -82,9 +82,8 @@ class KnownValues(unittest.TestCase):
         length = cell.lattice_vectors()[2, 2]
         cut = .5 * length if boundary else .95 * length
 
-        z0 = (cut + length/2) % length
         def build(c):
-            return make_mf(c, name, cut, z0, becke, multigrid)
+            return make_mf(c, name, cut, becke, multigrid)
         mf = build(cell)
         dm = mf.get_init_guess()
 
@@ -118,8 +117,8 @@ class KnownValues(unittest.TestCase):
 
     def check_scf(self, name='RKS', multigrid=False, becke=False):
         cell = make_cell()
-        def build(c, z0=None):
-            return make_mf(c, name, z0=z0, multigrid=multigrid, becke=becke)
+        def build(c):
+            return make_mf(c, name, multigrid=multigrid, becke=becke)
         mf = build(cell)
         mf.kernel()
         self.assertTrue(mf.converged)
@@ -138,16 +137,6 @@ class KnownValues(unittest.TestCase):
             return e
         numeric = finite_difference(cell, energy)
         np.testing.assert_allclose(analytic, numeric, atol=1e-5, rtol=0)
-
-        # A constant potential shifts orbital energies and the Pulay term.
-        # Check its cancellation against the explicit overlap derivative.
-        shifted = build(cell, z0=.37 * cell.lattice_vectors()[2, 2])
-        shifted.kernel(dm0=dm0)
-        self.assertTrue(shifted.converged)
-        shifted_grad = shifted.nuc_grad_method()
-        shifted_grad.grid_response = becke
-        np.testing.assert_allclose(shifted_grad.kernel(), analytic, atol=2e-7, rtol=0)
-        self.assertAlmostEqual(shifted.e_tot, mf.e_tot, delta=1e-9)
 
     def test_scf_finite_difference(self):
         for name in ('RKS', 'UKS', 'KRKS', 'KUKS'):

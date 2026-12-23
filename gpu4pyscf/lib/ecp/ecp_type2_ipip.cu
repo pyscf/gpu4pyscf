@@ -220,8 +220,10 @@ int ECP_type2_ipipv_cart(double *gctr,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      dynamic_smem_size*sizeof(double));
     if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in cudaFuncSetAttribute %s (li,lj,lc = %d,%d,%d): %s\n", __func__, li,lj,lc, cudaGetErrorString(err));
-        return 1;
+        // More shared memory than a block can have on this device
+        (void)cudaGetLastError();
+        return ECP_type2_ipipv_cart_lowmem(gctr, ao_loc, nao, tasks, ntasks,
+            ecpbas, ecploc, atm, bas, env, li, lj, lc, stream);
     }
 
     LAUNCH_KERNEL((type2_cart_ipipv), blocks, threads, dynamic_smem_size*sizeof(double), stream,
@@ -273,8 +275,10 @@ int ECP_type2_ipvip_cart(double *gctr,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         dynamic_smem_size*sizeof(double));
     if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in cudaFuncSetAttribute %s (li,lj,lc = %d,%d,%d): %s\n", __func__, li,lj,lc, cudaGetErrorString(err));
-        return 1;
+        // More shared memory than a block can have on this device
+        (void)cudaGetLastError();
+        return ECP_type2_ipvip_cart_lowmem(gctr, ao_loc, nao, tasks, ntasks,
+            ecpbas, ecploc, atm, bas, env, li, lj, lc, stream);
     }
 
     LAUNCH_KERNEL((type2_cart_ipvip), blocks, threads, dynamic_smem_size*sizeof(double), stream,

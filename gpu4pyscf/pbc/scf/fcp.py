@@ -20,31 +20,13 @@ ref: J. Chem. Theory Comput. 2023, 19, 5168-5175
 import numpy as np
 import cupy as cp
 from numpy.polynomial import Polynomial
-from scipy.optimize import brentq
-from scipy.special import expit, xlogy
 from pyscf import lib
 from pyscf.data.nist import BOHR, HARTREE2EV
 from gpu4pyscf.lib import logger
 from gpu4pyscf.pbc.scf import smearing
+from gpu4pyscf.pbc.scf._occupations import fermi_occupations as _occupations
 from gpu4pyscf.pbc.scf.gcscf import ConstantMuSCF
 from gpu4pyscf.pbc.scf.slabgate import SlabGateCharge
-
-
-def _occupations(energies, nelec, sigma):
-    '''
-    Return one chemical potential, KRKS occupations and entropy per cell.
-    '''
-    energies = np.asarray(energies)
-    nkpts, nmo = energies.shape
-
-    def residual(eta):
-        return 2*expit((eta-energies)/sigma).sum()/nkpts - nelec
-
-    eta = brentq(residual, energies.min()-50*sigma,
-                 energies.max()+50*sigma, xtol=1e-14)
-    occ = expit((eta-energies)/sigma)
-    entropy = -2*np.sum(xlogy(occ, occ) + xlogy(1-occ, 1-occ))/nkpts
-    return eta, 2*occ, float(entropy)
 
 
 def _fit_potential(nelec, mu, tol):
@@ -131,6 +113,26 @@ class _FixedNKRKS:
         raise NotImplementedError('FCP requires positive Fermi smearing')
 
 
+class _FCPGradients:
+    """Atomic derivative of the stationary grand potential, not of E_tot."""
+
+    def kernel(self):
+        self._fcp._check_gradient_state()
+        return super().kernel()
+
+    grad = kernel
+
+    # TODO
+    def reset(self, cell=None):
+        raise NotImplementedError('Recreate and converge FCP at each geometry')
+
+    def as_scanner(self):
+        raise NotImplementedError('Recreate and converge FCP at each geometry')
+
+    def optimizer(self):
+        raise NotImplementedError('Recreate and converge FCP at each geometry')
+
+
 class FCP:
     '''Outer Newton-fitting loop around a gate-decorated KRKS calculation.
 
@@ -155,6 +157,12 @@ class FCP:
     Set mf.verbose=5 to log N, eta, Lambda, mu and the polynomial coefficients
     in powers of N, together with the fit residual and Newton update.
 
+    After kernel converges, Gradients().kernel() returns d(Omega)/dR.
+    These are fixed-cell, fixed-gate derivatives of Omega = E - sigma*S - mu*N,
+    not derivatives of the internal energy E. Forces require uniform grids
+    (including multigrid); Becke grid response, stress and geometry scanners
+    are not supported.
+
     Geometry, basis, gate and dipole parameters must remain fixed while reusing
     this object. Create a new FCP object after changing them.
     '''
@@ -169,8 +177,10 @@ class FCP:
     nelec_bounds = None
 
     def __init__(self, mf, mu, sigma=.1/HARTREE2EV):
-        if sigma is None or sigma <= 0:
+        if sigma is None or not np.isfinite(sigma) or sigma <= 0:
             raise ValueError('FCP requires Fermi smearing with sigma > 0')
+        if not np.isfinite(mu):
+            raise ValueError('FCP requires a finite target chemical potential')
         from gpu4pyscf.pbc.dft.krks import KRKS
 
         if not isinstance(mf, KRKS):
@@ -194,6 +204,30 @@ class FCP:
         self.dm = None
         self.eta = self.shift = self.mu_eff = None
         self.e_tot = self.e_free = self.e_grand = None
+
+    def _check_gradient_state(self):
+        if (not self.converged or not self.mf.converged
+                or self.mu_eff is None or not np.isfinite(self.mu_eff)
+                or not np.isfinite(self.mu)
+                or self.conv_tol <= 0
+                or abs(self.mu_eff-self.mu) >= self.conv_tol
+                or self.mf.fcp_nelec != self.nelec):
+            raise RuntimeError('Converge FCP.kernel() before computing forces')
+
+    def Gradients(self):
+        """Return analytic atomic gradients of the converged grand potential.
+
+        At stationarity d(Omega)/dR = (dF/dR)_N: the electron-number response
+        is multiplied by dF/dN - mu = 0. The existing fixed-N, smeared KRKS
+        gradient includes gate, dipole and Pulay terms. No extra mu*dN/dR or
+        explicit entropy-response term should be added.
+        """
+        self._check_gradient_state()
+        grad = self.mf.Gradients()
+        grad._fcp = self
+        return lib.set_class(grad, (_FCPGradients, grad.__class__))
+
+    nuc_grad_method = Gradients
 
     def evaluate(self, nelec, dm0=None):
         '''

@@ -882,7 +882,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory):
         grids = mf.grids
 
     if grids.coords is None:
-        grids.build(with_non0tab=True)
+        grids.build()
 
     # move data to GPU
     mo_occ = cupy.asarray(mo_occ)

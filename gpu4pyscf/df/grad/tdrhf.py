@@ -71,13 +71,15 @@ def _jk_energy_per_atom(int3c2e_opt, dms, j_factor=None, k_factor=None, hermi=0,
         cart=True, original_ao_order=False)[0]
     i_addr, j_addr = divmod(pair_addresses, nao)
     nao_pair = len(pair_addresses)
-    naux = auxmol.nao
+    aux_loc = auxmol.ao_loc
+    naux = int(aux_loc[-1])
+    largest_shell_nao = int((aux_loc[1:] - aux_loc[:-1]).max())
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
     mem_free = get_avail_mem(exclude_memory_pool=True)
     mem_avail = mem_free - n_dm*naux*nocc**2*8 - n_dm*nao**2*8
-    batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
+    batch_size = max(largest_shell_nao, min(naux, int(mem_avail*.5/(nao_pair*8))))
     eval_j3c, aux_sorting, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
         aux_batch_size=batch_size, reorder_aux=True, cart=True,
         omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
