@@ -592,6 +592,17 @@ class TDDFTResponse(unittest.TestCase):
         vind, _ = td.gen_vind()
         np.testing.assert_allclose(vind(cp.eye(na+nb)).get(), matrix.T, atol=1e-9, rtol=1e-9)
 
+    def test_rks_hf_tda(self):
+        mol = gto.M(atom='O 0 0 0; H 0 -.757 .587; H 0 .757 .587',
+                    basis='def2-svp', verbose=0)
+        mf_rhf = mol.RHF().to_gpu().run()
+        mf_rks = mol.RKS(xc='hf').to_gpu().run()
+        for singlet in (True, False):
+            td_ref = mf_rhf.TDA().set(singlet=singlet, nstates=3).run()
+            td_ks = mf_rks.TDA().set(singlet=singlet, nstates=3).run()
+            assert np.all(td_ks.converged)
+            np.testing.assert_allclose(td_ks.e, td_ref.e, atol=1e-6)
+
 
 if __name__ == "__main__":
     print("Full Tests for TD-RKS")
