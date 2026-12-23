@@ -1385,11 +1385,7 @@ def nr_rks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=
     t0 = log.init_timer()
     xctype = ni._xc_type(xc_code)
     if xctype == 'HF':
-        with_mocc = hasattr(dms, 'mo1')
-        dm_shape = cupy.asarray(dms).shape
-        if len(dm_shape) == 2 and with_mocc:
-            return cupy.zeros((len(dms.mo1), *dm_shape))
-        return cupy.zeros(dm_shape)
+        return cupy.zeros_like(dms)
     if fxc is None:
         raise RuntimeError('fxc was not initialized')
     opt = getattr(ni, 'gdftopt', None)
@@ -1439,8 +1435,7 @@ def nr_rks_fxc_st(ni, mol, grids, xc_code, dm0=None, dms_alpha=None,
                   relativity=0, singlet=True, rho0=None, vxc=None, fxc=None,
                   max_memory=2000, verbose=None):
     if ni._xc_type(xc_code) == 'HF':
-        return nr_rks_fxc(ni, mol, grids, xc_code, dm0, dms_alpha, hermi=0, fxc=fxc,
-                          max_memory=max_memory, verbose=verbose)
+        return cupy.zeros_like(dms_alpha)
     if fxc is None:
         raise RuntimeError('fxc was not initialized')
     if singlet:
@@ -1588,8 +1583,7 @@ def nr_uks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=
     log = logger.new_logger(mol, verbose)
     xctype = ni._xc_type(xc_code)
     if xctype == 'HF':
-        dma, _ = dms
-        return cupy.zeros((2, *cupy.asarray(dma).shape))
+        return cupy.zeros((2, *dms[0].shape))
     if fxc is None:
         raise RuntimeError('fxc was not initialized')
     opt = getattr(ni, 'gdftopt', None)
