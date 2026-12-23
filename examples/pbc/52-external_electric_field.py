@@ -17,6 +17,9 @@
 The script solves one electric field in lithium hydride, then computes the
 fixed-ion dielectric tensor and the Born effective charges of lithium hydride
 and of an open-shell H3 crystal from the fields +/-E_x, +/-E_y, +/-E_z.
+
+The basis sets and k meshes are small so that the script finishes in about
+a minute. They are not converged. The example only illustrates the workflow.
 '''
 
 import numpy as np
@@ -37,7 +40,7 @@ def krks(cell, xc, kmesh, mesh=None):
     if mesh is not None:
         mf._numint.mesh = np.asarray(mesh)
         mf._numint.allow_mesh_reduction = False
-    mf.conv_tol = 1e-12
+    mf.conv_tol = 1e-10
     mf.conv_tol_grad = 1e-9
     mf.kernel()
     if not mf.converged:
@@ -53,7 +56,7 @@ def kuks(cell, xc, kmesh, mesh=None):
         mf._numint.allow_mesh_reduction = False
     # KUHF.nelec counts the whole k mesh.
     mf.nelec = tuple(n * len(mf.kpts) for n in cell.nelec)
-    mf.conv_tol = 1e-12
+    mf.conv_tol = 1e-10
     mf.conv_tol_grad = 1e-9
     mf.kernel()
     if not mf.converged:
@@ -136,7 +139,7 @@ lih = gto.Cell(
     unit='Bohr',
     basis='gth-szv',
     pseudo='gth-pbe',
-    precision=1e-10,
+    precision=1e-8,
     # verbose=5 also prints the timing lines of logger.timer.
     verbose=5,
 )
@@ -179,7 +182,7 @@ h3 = gto.Cell(
     basis='gth-dzv',
     pseudo='gth-pade',
     spin=1,
-    precision=1e-10,
+    precision=1e-8,
     verbose=5,
 )
 mf_h3 = kuks(h3, 'lda,vwn', [2, 1, 1], mesh=[35] * 3)
