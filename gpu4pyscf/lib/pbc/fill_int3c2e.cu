@@ -27,6 +27,7 @@
 #define GOUT_WIDTH      54
 
 // lattice sum over j and k for (ij|k)
+template<int screen_kind, int profile_mode = 0>
 __global__ static
 void pbc_int3c2e_latsum23_kernel(double *out,
                                  PBCIntEnvVars envs, RysDesc rys, uint32_t *img_pool,
@@ -37,7 +38,9 @@ void pbc_int3c2e_latsum23_kernel(double *out,
                                  int ao_pair_offset, int aux_offset,
                                  int nauxbas, int naux,
                                  float *diffuse_exps, float *diffuse_coefs, float log_cutoff,
-                                 int *head, int nbatches_shl_pair, int nbatches_ksh)
+                                 int *head, int nbatches_shl_pair, int nbatches_ksh, double estimator_scale,
+                                 int cache_mode, SRCachedEstimator *cached_pool,
+                                 unsigned long long *stats, int tail_mode, double tail_budget, double volume)
 {
     setup_context();
     DECLARE_SHARED(int, sp_block_id);
@@ -69,6 +72,8 @@ void pbc_int3c2e_latsum23_kernel(double *out,
     uint32_t *rem_task_idx = img_pool + POOL_SIZE * MAX_IMGS_PER_TASK;
     uint32_t *sub_task_idx = img_pool + POOL_SIZE *(MAX_IMGS_PER_TASK+1);
     ShellTripletTaskInfo *ijk_tasks_info = task_pool + worker_id * POOL_SIZE;
+    SRCachedEstimator *cached = nullptr;
+    if constexpr (screen_kind == 2) cached = cached_pool + worker_id * POOL_SIZE;
 while (1) {
     if (thread_id == 0) {
         int batch_id = atomicAdd(head, 1);
@@ -146,9 +151,32 @@ while (1) {
                          shl_pair0, shl_pair1, ksh0_cell0, ksh1_cell0,
                          li, lj, lk, nauxbas, bas_ij_idx, img_idx, sp_img_offsets,
                          diffuse_exps, diffuse_coefs, log_cutoff);
+    SRInt3c2eScreen screen = {bas_ij_idx, diffuse_exps, diffuse_coefs,
+                              li, lj, lk, rys.omega, estimator_scale, log_cutoff, cache_mode,
+                              tail_mode, tail_budget, volume};
+    if constexpr (screen_kind == 2) {
+        initialize_cached_sr(cached, ijk_tasks_info, num_ijk_tasks, envs, screen, img_idx);
+    }
+    if constexpr (profile_mode != 0) {
+        unsigned long long candidates = 0;
+        for (int id=thread_id; id<num_ijk_tasks; id+=THREADS)
+            candidates += ijk_tasks_info[id].remaining_imgs;
+        if (thread_id == 0) atomicAdd(stats, (unsigned long long)num_ijk_tasks);
+        if (candidates) atomicAdd(stats+1, candidates);
+    }
+    if constexpr (profile_mode == 1) continue; // task setup only, no image loop
     while (num_ijk_tasks > 0) {
     _filter_jk_images(img_pool, rem_task_idx, num_ijk_tasks, ijk_tasks_info,
-                      envs, img_idx);
+                      envs, img_idx, screen_kind ? &screen : nullptr, cached);
+    if constexpr (profile_mode == 2) {
+        unsigned long long survivors = 0;
+        for (int id=thread_id; id<num_ijk_tasks; id+=THREADS)
+            survivors += ijk_tasks_info[rem_task_idx[id]].img_count;
+        if (survivors) atomicAdd(stats+2, survivors);
+        _filter_ijk_tasks(rem_task_idx, num_ijk_tasks, ijk_tasks_info,
+                          (int *)shared_memory);
+        continue; // screening/counts only, no integral evaluation
+    }
     if (thread_id == 0) {
         img_tile_size = 8;
         img_not_processed = MAX_IMGS_PER_TASK;
@@ -470,6 +498,48 @@ void ovlp_img_idx_kernel(int *img_idx, uint32_t *img_offsets, uint32_t *bas_ij_i
     }
 }
 
+template<int screen_kind, int profile_mode = 0>
+static int sr_int3c2e_latsum23(double *out,
+                           PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
+                           ShellTripletTaskInfo *task_pool, int *head,
+                           int shm_size, int nbatches_shl_pair, int nbatches_ksh,
+                           uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
+                           int *img_idx, uint32_t *sp_img_offsets,
+                           int *gout_stride_lookup, int *ao_pair_loc,
+                           int ao_pair_offset, int aux_offset,
+                           int nauxbas, int naux,
+                           float *diffuse_exps, float *diffuse_coefs, float log_cutoff, double estimator_scale, cudaStream_t stream, int cache_mode = 0,
+                           SRCachedEstimator *cached_pool = nullptr,
+                           unsigned long long *stats = nullptr, int tail_mode = 0,
+                           double tail_budget = 0., double volume = 0.)
+{
+    if (nbatches_shl_pair == 0 || nbatches_ksh == 0) {
+        return 0;
+    }
+    constexpr auto kernel = pbc_int3c2e_latsum23_kernel<screen_kind, profile_mode>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int workers;
+    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, dev);
+    cudaMemsetAsync(head, 0, sizeof(int), stream);
+    auto blocks = make_grid(workers);
+    auto threads = make_block(THREADS);
+    LAUNCH_KERNEL( kernel, blocks, threads, shm_size, stream,
+            out, *envs, *rys, pool, task_pool, shm_size,
+            bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets,
+            gout_stride_lookup, ao_pair_loc,
+            ao_pair_offset, aux_offset, nauxbas, naux,
+            diffuse_exps, diffuse_coefs, log_cutoff,
+            head, nbatches_shl_pair, nbatches_ksh, estimator_scale, cache_mode, cached_pool, stats, tail_mode, tail_budget, volume);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in fill_int3c2e: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
 extern "C" {
 int PBCsr_int3c2e_latsum23(double *out,
                            PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
@@ -482,30 +552,120 @@ int PBCsr_int3c2e_latsum23(double *out,
                            int nauxbas, int naux,
                            float *diffuse_exps, float *diffuse_coefs, float log_cutoff, cudaStream_t stream)
 {
-    if (nbatches_shl_pair == 0 || nbatches_ksh == 0) {
-        return 0;
-    }
-    cudaFuncSetAttribute(pbc_int3c2e_latsum23_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int workers;
-    cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, dev);
-    cudaMemsetAsync(head, 0, sizeof(int), stream);
-    auto blocks = make_grid(workers);
-    auto threads = make_block(THREADS);
-    LAUNCH_KERNEL( pbc_int3c2e_latsum23_kernel, blocks, threads, shm_size, stream,
-            out, *envs, *rys, pool, task_pool, shm_size,
+    return sr_int3c2e_latsum23<0>(out, envs, rys, pool, task_pool, head,
+            shm_size, nbatches_shl_pair, nbatches_ksh,
             bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets,
-            gout_stride_lookup, ao_pair_loc,
-            ao_pair_offset, aux_offset, nauxbas, naux,
-            diffuse_exps, diffuse_coefs, log_cutoff,
-            head, nbatches_shl_pair, nbatches_ksh);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in fill_int3c2e: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
-    return 0;
+            gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, nauxbas, naux,
+            diffuse_exps, diffuse_coefs, log_cutoff, 0., stream);
+}
+
+// Benchmark-only profiles use the unchanged production screening predicate.
+int PBCsr_int3c2e_latsum23_profile(double *out,
+                           PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
+                           ShellTripletTaskInfo *task_pool, int *head,
+                           int shm_size, int nbatches_shl_pair, int nbatches_ksh,
+                           uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
+                           int *img_idx, uint32_t *sp_img_offsets,
+                           int *gout_stride_lookup, int *ao_pair_loc,
+                           int ao_pair_offset, int aux_offset,
+                           int nauxbas, int naux,
+                           float *diffuse_exps, float *diffuse_coefs, float log_cutoff, int profile_mode, unsigned long long *stats, cudaStream_t stream)
+{
+    if (profile_mode < 1 || profile_mode > 2 || stats == nullptr) return 1;
+    cudaMemsetAsync(stats, 0, 3*sizeof(unsigned long long), stream);
+#define LEGACY_ARGS out, envs, rys, pool, task_pool, head, \
+    shm_size, nbatches_shl_pair, nbatches_ksh, bas_ij_idx, shl_pair_offsets, ksh_offsets, \
+    img_idx, sp_img_offsets, gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, \
+    nauxbas, naux, diffuse_exps, diffuse_coefs, log_cutoff, 0., stream, 0, nullptr, stats
+    if (profile_mode == 1) return sr_int3c2e_latsum23<0,1>(LEGACY_ARGS);
+    return sr_int3c2e_latsum23<0,2>(LEGACY_ARGS);
+#undef LEGACY_ARGS
+}
+
+int PBCsr_int3c2e_latsum23_estimator(double *out,
+                           PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
+                           ShellTripletTaskInfo *task_pool, int *head,
+                           int shm_size, int nbatches_shl_pair, int nbatches_ksh,
+                           uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
+                           int *img_idx, uint32_t *sp_img_offsets,
+                           int *gout_stride_lookup, int *ao_pair_loc,
+                           int ao_pair_offset, int aux_offset,
+                           int nauxbas, int naux,
+                           float *diffuse_exps, float *diffuse_coefs, float log_cutoff, double estimator_scale, cudaStream_t stream)
+{
+    // RysDesc carries a positive omega; the enum, not its sign, selects SR.
+    // The experimental prefactor estimates the unit SR operator only.
+    if (rys == nullptr || rys->type != RYS_SR || rys->factor != 1. ||
+        !(rys->omega > 0.) || !isfinite(rys->omega) ||
+        !(estimator_scale > 0.) || !isfinite(estimator_scale)) return 1;
+    return sr_int3c2e_latsum23<1>(out, envs, rys, pool, task_pool, head,
+            shm_size, nbatches_shl_pair, nbatches_ksh,
+            bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets,
+            gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, nauxbas, naux,
+            diffuse_exps, diffuse_coefs, log_cutoff, estimator_scale, stream);
+}
+
+int PBCsr_int3c2e_latsum23_cached(double *out,
+                           PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
+                           ShellTripletTaskInfo *task_pool, int *head,
+                           int shm_size, int nbatches_shl_pair, int nbatches_ksh,
+                           uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
+                           int *img_idx, uint32_t *sp_img_offsets,
+                           int *gout_stride_lookup, int *ao_pair_loc,
+                           int ao_pair_offset, int aux_offset, int nauxbas, int naux,
+                           float *diffuse_exps, float *diffuse_coefs, float log_cutoff,
+                           double estimator_scale, int cache_mode, int profile_mode,
+                           SRCachedEstimator *cached_pool, unsigned long long *stats,
+                           cudaStream_t stream)
+{
+    if (rys == nullptr || rys->type != RYS_SR || rys->factor != 1. ||
+        !(rys->omega > 0.) || !isfinite(rys->omega) || !(estimator_scale > 0.) ||
+        !isfinite(estimator_scale) || cache_mode < 1 || cache_mode > 8 ||
+        cached_pool == nullptr || profile_mode < 0 || profile_mode > 2) return 1;
+    if (profile_mode && stats == nullptr) return 1;
+    if (profile_mode) cudaMemsetAsync(stats, 0, 3*sizeof(unsigned long long), stream);
+#define CACHED_ARGS out, envs, rys, pool, task_pool, head, \
+    shm_size, nbatches_shl_pair, nbatches_ksh, bas_ij_idx, shl_pair_offsets, ksh_offsets, \
+    img_idx, sp_img_offsets, gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, \
+    nauxbas, naux, diffuse_exps, diffuse_coefs, log_cutoff, estimator_scale, stream, \
+    cache_mode, cached_pool, stats
+    if (profile_mode == 1) return sr_int3c2e_latsum23<2,1>(CACHED_ARGS);
+    if (profile_mode == 2) return sr_int3c2e_latsum23<2,2>(CACHED_ARGS);
+    return sr_int3c2e_latsum23<2>(CACHED_ARGS);
+#undef CACHED_ARGS
+}
+
+int PBCsr_int3c2e_latsum23_tail(double *out,
+                           PBCIntEnvVars *envs, const RysDesc *rys, uint32_t *pool,
+                           ShellTripletTaskInfo *task_pool, int *head,
+                           int shm_size, int nbatches_shl_pair, int nbatches_ksh,
+                           uint32_t *bas_ij_idx, int *shl_pair_offsets, int *ksh_offsets,
+                           int *img_idx, uint32_t *sp_img_offsets,
+                           int *gout_stride_lookup, int *ao_pair_loc,
+                           int ao_pair_offset, int aux_offset, int nauxbas, int naux,
+                           float *diffuse_exps, float *diffuse_coefs, float log_cutoff,
+                           double estimator_scale, int cache_mode, int profile_mode,
+                           SRCachedEstimator *cached_pool, unsigned long long *stats,
+                           int tail_mode, double tail_budget, double volume, cudaStream_t stream)
+{
+    if (envs->bvk_ncells != 1 || (cache_mode != 2 && cache_mode != 6) ||
+         tail_mode < 1 || tail_mode > 3 || !(tail_budget > 0.) || !isfinite(tail_budget) ||
+         !(volume > 0.) || !isfinite(volume)) return 1;
+    if (rys == nullptr || rys->type != RYS_SR || rys->factor != 1. ||
+        !(rys->omega > 0.) || !isfinite(rys->omega) || !(estimator_scale > 0.) ||
+        !isfinite(estimator_scale) || cache_mode < 1 || cache_mode > 8 ||
+        cached_pool == nullptr || profile_mode < 0 || profile_mode > 2) return 1;
+    if (profile_mode && stats == nullptr) return 1;
+    if (profile_mode) cudaMemsetAsync(stats, 0, 3*sizeof(unsigned long long), stream);
+#define CACHED_ARGS out, envs, rys, pool, task_pool, head, \
+    shm_size, nbatches_shl_pair, nbatches_ksh, bas_ij_idx, shl_pair_offsets, ksh_offsets, \
+    img_idx, sp_img_offsets, gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, \
+    nauxbas, naux, diffuse_exps, diffuse_coefs, log_cutoff, estimator_scale, stream, \
+    cache_mode, cached_pool, stats, tail_mode, tail_budget, volume
+    if (profile_mode == 1) return sr_int3c2e_latsum23<2,1>(CACHED_ARGS);
+    if (profile_mode == 2) return sr_int3c2e_latsum23<2,2>(CACHED_ARGS);
+    return sr_int3c2e_latsum23<2>(CACHED_ARGS);
+#undef CACHED_ARGS
 }
 
 int bvk_ovlp_img_counts(int *img_counts, PBCIntEnvVars *envs,

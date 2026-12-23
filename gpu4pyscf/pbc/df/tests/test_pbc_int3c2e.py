@@ -31,6 +31,56 @@ from gpu4pyscf.lib.tests.rys_test_utils import eval_sr_rys
 from gpu4pyscf.pbc.lib.kpts_helper import conj_images_in_bvk_cell
 
 
+def test_direct_sr_estimator():
+    # Small lattice accuracy check, including nonzero angular momenta and BvK
+    # indexing. This is not a substitute for the full reconstructed-cell suite.
+    cell = pgto.Cell(atom='He 0 0 0; He 1.2 .7 .3', a=np.eye(3)*7,
+                    unit='Bohr', basis=[[0, [.7, 1.]], [1, [.5, 1.]]],
+                    precision=1e-8, verbose=0).build()
+    auxcell = cell.copy()
+    auxcell.basis = [[0, [.3, 1.]], [1, [.6, 1.]], [2, [.7, 1.]]]
+    auxcell.build()
+    omega = .4
+    for kmesh in ([1, 1, 1], [2, 1, 1]):
+        kpts = None if kmesh == [1, 1, 1] else cell.make_kpts(kmesh)
+        references = []
+        for precision in (1e-12, 1e-13):
+            refcell, refaux = cell.copy(), auxcell.copy()
+            refcell.precision = refaux.precision = precision
+            refcell.build(False, False)
+            refaux.build(False, False)
+            references.append(sr_aux_e2(refcell, refaux, omega, kpts, kmesh))
+        delta = float(cp.max(cp.abs(references[0]-references[1])).get())
+        assert delta < cell.precision*.1
+        for scale in (1., 3.):
+            actual = sr_aux_e2(cell, auxcell, omega, kpts, kmesh, estimator_scale=scale)
+            error = float(cp.max(cp.abs(actual-references[1])).get())
+            assert error+delta <= cell.precision, (kmesh, scale, error, delta)
+
+
+def test_direct_sr_estimator_invalid_options():
+    cell = pgto.Cell(atom='He 0 0 0', a=np.eye(3)*7,
+                    basis=[[0, [.7, 1.]]], verbose=0).build()
+    opt = int3c2e.SRInt3c2eOpt(cell, cell, .4)
+    for scale in (0., -1., np.nan, np.inf):
+        with np.testing.assert_raises(ValueError):
+            opt.int3c2e_evaluator(estimator_scale=scale)
+    opt = int3c2e.SRInt3c2eOpt(cell, cell, 0.)
+    with np.testing.assert_raises(ValueError):
+        opt.int3c2e_evaluator(estimator_scale=3.)
+
+
+def test_direct_sr_estimator_activation():
+    cell = pgto.Cell(atom='He 0 0 0', a=np.eye(3)*7,
+                    basis=[[0, [.7, 1.]]], precision=1e-8, verbose=0).build()
+    legacy = sr_aux_e2(cell, cell, .4)
+    # A deliberately tiny scale must reject everything on this small fixture.
+    # Catch dispatch/argument/sign bugs that silently leave the legacy screen on.
+    screened = sr_aux_e2(cell, cell, .4, estimator_scale=1e-100)
+    assert float(cp.max(cp.abs(legacy)).get()) > 1e-3
+    assert float(cp.max(cp.abs(screened)).get()) == 0.
+
+
 def test_rys_table_reuse():
     sr = _get_rys_table(2, omega=-1.).table
     assert sr is not None
@@ -761,3 +811,25 @@ def test_recontraction_gather_empty_pairs():
             if empty:
                 int3c2e._recontract_cderi_gpu(out, cp.empty((0, 7), dtype=dtype), *gather)
                 np.testing.assert_array_equal(out.get(), 0.)
+
+def test_leading_radius_screen():
+    cell = pgto.Cell(atom='He 0 0 0; He 1.2 .7 .3', a=np.eye(3)*7,
+                    unit='Bohr', basis=[[0, [.7, 1.]], [1, [.5, 1.]]],
+                    precision=1e-9, verbose=0).build()
+    aux = cell.copy()
+    aux.basis = [[0, [.3, 1.]], [1, [.6, 1.]], [2, [.7, 1.]]]
+    aux.build()
+    for omega in (.1, .3):
+        for scale in (3., 1e-100):
+            options = dict(estimator_scale=scale, angular_cache='fixed',
+                           aux_contraction=True)
+            exact = sr_aux_e2(cell, aux, omega, lattice_tail='leading', **options)
+            fast = sr_aux_e2(cell, aux, omega, lattice_tail='leading_radius', **options)
+            cp.testing.assert_allclose(fast, exact, atol=2e-13, rtol=0)
+            opt = int3c2e.SRInt3c2eOpt(cell, aux, omega, [1,1,1]).build()
+            counts = []
+            for mode in ('leading', 'leading_radius'):
+                evaluator = opt.int3c2e_evaluator(
+                    **options, lattice_tail=mode, _screening_profile='screen')[0]
+                counts.append(evaluator().get())
+            np.testing.assert_array_equal(counts[0], counts[1])

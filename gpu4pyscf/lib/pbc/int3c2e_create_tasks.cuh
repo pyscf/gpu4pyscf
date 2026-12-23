@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include "gpu_compat.h"
 #include "warp_size.h"
+#include "sr_int3c2e_estimator.cuh"
 
 #define THREADS         256
 #define LMAX            4
@@ -44,6 +45,120 @@ typedef struct {
     float yiyk;
     float zizk;
 } ShellTripletTaskInfo;
+
+// Optional direct-estimator inputs. Keep the shared 16-word task ABI unchanged;
+// derivative and direct-contraction kernels continue to use the legacy screen.
+struct SRInt3c2eScreen {
+    const uint32_t *bas_ij_idx;
+    const float *exps, *coefs;
+    int li, lj, lk;
+    double omega, scale, log_cutoff;
+    int cache_mode = 0;
+    int tail_mode = 0;
+    double tail_budget = 0., volume = 0.;
+};
+
+// Sum conditional auxiliary tails over the SAME overlap-retained bra images.
+// Gamma only for now; there is no dense AO-pair threshold table.
+__device__ inline
+double conditional_tail_sum(const ShellTripletTaskInfo &t, const SRCachedEstimator &e,
+                            double logeps, PBCIntEnvVars &envs, const int *img_idx,
+                            double volume, bool leading)
+{
+    constexpr double pi = 3.14159265358979323846;
+    double sum = 0.;
+    for (int j=0; j<t.nimgs_j; ++j) {
+        int img = img_idx[t.img_j_offset+j];
+        // Match the image loop's single-precision translated bra distance.
+        float x = t.xjxi+envs.img_coords[img*3];
+        float y = t.yjyi+envs.img_coords[img*3+1];
+        float z = t.zjzi+envs.img_coords[img*3+2];
+        float d2 = x*x+y*y+z*z;
+        double logamp = e.log_amplitude-e.mu*d2;
+        if (leading) {
+            double r2 = SRConditionalTail::radius2(logamp,logeps,e.theta,e.gamma);
+            sum += 2*pi*sqrt(r2)/(volume*e.theta);
+        } else {
+            sum += SRConditionalTail::mass(logamp,logeps,e.theta,e.gamma,volume);
+        }
+    }
+    return sum;
+}
+
+__device__ inline
+double conditional_log_cutoff(const ShellTripletTaskInfo &t, const SRCachedEstimator &e,
+                               PBCIntEnvVars &envs, const int *img_idx,
+                               const SRInt3c2eScreen &screen)
+{
+    double logtau = log(screen.tail_budget);
+    if (screen.tail_mode == 1 || screen.tail_mode == 3) {
+        // Historical leading-T pilot: old epsilon seeds T, but does NOT cap it.
+        double mult = conditional_tail_sum(t,e,screen.log_cutoff,envs,img_idx,
+                                          screen.volume,true);
+        return mult > 0. ? logtau-log(mult) : e.log_amplitude+1.;
+    }
+    double hi = e.log_amplitude+1.; // peak of every bra row is <= exp(log_amplitude)
+    double mass = conditional_tail_sum(t,e,hi,envs,img_idx,screen.volume,false);
+    if (mass <= screen.tail_budget) return hi; // budget covers all these rows
+    double lo = fmin(screen.log_cutoff, logtau)-40.;
+    for (int n=0; n<8; ++n) {
+        mass = conditional_tail_sum(t,e,lo,envs,img_idx,screen.volume,false);
+        if (mass <= screen.tail_budget) break;
+        lo -= 40.;
+    }
+    if (!(mass <= screen.tail_budget)) return -INFINITY; // retain all on failure
+    for (int n=0; n<20; ++n) {
+        double mid = .5*(lo+hi);
+        mass = conditional_tail_sum(t,e,mid,envs,img_idx,screen.volume,false);
+        if (mass <= screen.tail_budget) lo=mid;
+        else hi=mid;
+    }
+    return lo; // final bracket endpoint satisfies the continuum-model budget
+}
+
+// Cached angular work is performed once per shell task, never per image/chunk.
+__device__ inline
+void initialize_cached_sr(SRCachedEstimator *cached, ShellTripletTaskInfo *tasks,
+                          int ntasks, PBCIntEnvVars &envs, const SRInt3c2eScreen &screen,
+                          const int *img_idx)
+{
+    setup_context();
+    int bvk_nbas = envs.nbas * envs.bvk_ncells;
+    for (int id=threadIdx_x; id<ntasks; id+=THREADS) {
+        ShellTripletTaskInfo t = tasks[id];
+        uint32_t ij = screen.bas_ij_idx[t.pair_ij];
+        int i = ij/bvk_nbas, j = ij%bvk_nbas, k = t.ksh;
+        double a=screen.exps[i], b=screen.exps[j], c=screen.exps[k];
+        double ci=screen.coefs[i], cj=screen.coefs[j], ck=screen.coefs[k];
+        // Preserve the legacy threshold seed: the correction changes only the
+        // proposed prefactor/radial envelope, never the overlap list or cutoff.
+        double old_k = SRInt3c2eEstimator::legacy_log_prefactor(a,b,c,ci,cj,ck,screen.omega);
+        int mode=screen.cache_mode;
+        if (mode > 4) {
+            mode -= 4;
+            int nprim=envs.bas[k*BAS_SLOTS+NPRIM_OF];
+            if (screen.lk == 0 && nprim > 1) {
+                const double *exps=envs.env+envs.bas[k*BAS_SLOTS+PTR_EXP];
+                const double *coeffs=envs.env+envs.bas[k*BAS_SLOTS+PTR_COEFF];
+                c=exps[0];
+                for (int n=1; n<nprim; ++n) c=fmin(c,exps[n]);
+                // env coefficients already include s normalization. Undo it here
+                // because make() applies N(0) once to the RADIAL coefficient.
+                ck=SRInt3c2eEstimator::aux_s_coefficient(a+b,screen.omega,c,
+                    exps,coeffs,nprim,sqrt(4*3.14159265358979323846));
+            }
+        }
+        auto e = SRInt3c2eEstimator::make(a,b,c,ci,cj,ck,
+                    screen.li,screen.lj,screen.lk,screen.omega,screen.scale);
+        double dref = sqrt(double(t.xjxi)*t.xjxi+double(t.yjyi)*t.yjyi+double(t.zjzi)*t.zjzi);
+        double log_a = e.cache_angular(screen.li,screen.lj,screen.lk,screen.omega,
+                                      dref,screen.log_cutoff,old_k,mode);
+        cached[id] = {e.mu,e.theta,e.gamma,e.log_k+log_a,screen.log_cutoff,0.,-1};
+        if (screen.tail_mode) cached[id].log_cutoff =
+            conditional_log_cutoff(t,cached[id],envs,img_idx,screen);
+    }
+    __syncthreads();
+}
 
 // np.where(threads_mask)[0]
 __device__ inline
@@ -255,7 +370,9 @@ void _select_sub_ijk(uint32_t *sub_task_idx, int &num_sub_tasks,
 __device__ inline
 void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
                        int num_ijk_tasks, ShellTripletTaskInfo *ijk_tasks_info,
-                       PBCIntEnvVars &envs, int *sp_img_idx)
+                       PBCIntEnvVars &envs, int *sp_img_idx,
+                       const SRInt3c2eScreen *screen = nullptr,
+                       SRCachedEstimator *cached = nullptr)
 {
     setup_context();
     int thread_id = threadIdx_x;
@@ -275,6 +392,12 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
     float xjxi, yjyi, zjzi;
     float xixk, yiyk, zizk;
     uint32_t img0;
+    SRInt3c2eEstimator estimator;
+    SRCachedEstimator cached_estimator;
+    const bool use_row_cutoff = cached != nullptr && screen->tail_mode == 3;
+    int previous_jL = -1;
+    float bra_x = 0.f, bra_y = 0.f, bra_z = 0.f, bra_d2 = 0.f;
+    double row_cutoff2 = 0.;
     while (1) {
         if (img_count == MAX_IMGS_PER_TASK || remaining_imgs <= 0) {
             if (task_id < 0) { // the first iteration, nothing needs to be updated
@@ -288,6 +411,7 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
             if (task_id >= num_ijk_tasks) break;
 
             img_count = 0;
+            previous_jL = -1; // coordinates must be reloaded for each task
             ijk_id = rem_task_idx[task_id];
             ShellTripletTaskInfo cur_task = ijk_tasks_info[ijk_id];
             remaining_imgs = cur_task.remaining_imgs;
@@ -303,6 +427,16 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
             xixk = cur_task.xixk;
             yiyk = cur_task.yiyk;
             zizk = cur_task.zizk;
+            if (cached != nullptr) cached_estimator = cached[ijk_id];
+            if (screen != nullptr && cached == nullptr) {
+                int bvk_nbas = envs.nbas * envs.bvk_ncells;
+                uint32_t ij = screen->bas_ij_idx[cur_task.pair_ij];
+                int i = ij / bvk_nbas, j = ij % bvk_nbas, k = cur_task.ksh;
+                estimator = SRInt3c2eEstimator::make(
+                    screen->exps[i], screen->exps[j], screen->exps[k],
+                    screen->coefs[i], screen->coefs[j], screen->coefs[k],
+                    screen->li, screen->lj, screen->lk, screen->omega, screen->scale);
+            }
         }
 
         remaining_imgs--;
@@ -312,10 +446,38 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
         float xixkL = xixk - img_coords[kL*3+0];
         float yiykL = yiyk - img_coords[kL*3+1];
         float zizkL = zizk - img_coords[kL*3+2];
-        float xjLxi = xjxi + img_coords[jL*3+0];
-        float yjLyi = yjyi + img_coords[jL*3+1];
-        float zjLzi = zjzi + img_coords[jL*3+2];
-        float rr_ij = xjLxi * xjLxi + yjLyi * yjLyi + zjLzi * zjLzi;
+        float xjLxi, yjLyi, zjLzi, rr_ij;
+        if (use_row_cutoff) {
+            if (jL != previous_jL) {
+                bra_x = xjxi + img_coords[jL*3+0];
+                bra_y = yjyi + img_coords[jL*3+1];
+                bra_z = zjzi + img_coords[jL*3+2];
+                bra_d2 = bra_x*bra_x + bra_y*bra_y + bra_z*bra_z;
+                if (cached_estimator.row_image != jL) {
+                    cached_estimator.row_cutoff2 = SRConditionalTail::cutoff_upper2(
+                        cached_estimator.log_amplitude-cached_estimator.mu*bra_d2,
+                        cached_estimator.log_cutoff, cached_estimator.theta,
+                        cached_estimator.gamma);
+                    cached_estimator.row_image = jL;
+                    // Keep the current row across image-pool refills, without
+                    // an O(tasks*images) table or any change to the task ABI.
+                    cached[ijk_id].row_cutoff2 = cached_estimator.row_cutoff2;
+                    cached[ijk_id].row_image = jL;
+                }
+                row_cutoff2 = cached_estimator.row_cutoff2;
+                previous_jL = jL;
+            }
+            if (row_cutoff2 < 0.) {
+                remaining_imgs -= kL; // skip the rest of this wholly rejected row
+                continue;
+            }
+            xjLxi = bra_x; yjLyi = bra_y; zjLzi = bra_z; rr_ij = bra_d2;
+        } else {
+            xjLxi = xjxi + img_coords[jL*3+0];
+            yjLyi = yjyi + img_coords[jL*3+1];
+            zjLzi = zjzi + img_coords[jL*3+2];
+            rr_ij = xjLxi*xjLxi + yjLyi*yjLyi + zjLzi*zjLzi;
+        }
         float theta_ij_rr = theta_ij * rr_ij;
         float xijk = xjLxi * aj_aij + xixkL;
         float yijk = yjLyi * aj_aij + yiykL;
@@ -340,7 +502,22 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
         //        img_count++;
         //    }
         //}
-        if (theta_rr < theta_rr_threshold) {
+        bool keep = theta_rr < theta_rr_threshold;
+        if (screen != nullptr && cached == nullptr) {
+            // Replace ONLY the SR predicate. Global images and the overlap gate
+            // are unchanged. cutoff already equals tau/S_lattice: apply S ONCE.
+            // Direct evaluation intentionally has no cached root or radial prefix.
+            double log_est = estimator.log_value(rr_ij, rr, screen->li, screen->lj, screen->lk);
+            keep = !(log_est < screen->log_cutoff); // retain equality and NaNs
+        }
+        if (use_row_cutoff) {
+            keep = !(double(rr) > row_cutoff2); // retain equality and NaNs
+        } else if (cached != nullptr) {
+            double log_est = cached_estimator.log_value(rr_ij, rr);
+            // Tail mode uses a task-local epsilon; legacy cached modes keep the old epsilon.
+            keep = !(log_est < cached_estimator.log_cutoff);
+        }
+        if (keep) {
             img_pool[ijk_id+POOL_SIZE*img_count] = jL * nimgs + kL;
             img_count++;
         }
