@@ -34,9 +34,10 @@ from gpu4pyscf.lib.cupy_helper import (
     take_last2d, batched_vec_norm2)
 from gpu4pyscf.lib import logger
 from gpu4pyscf.__config__ import num_devices, min_grid_blksize
-from gpu4pyscf.dft.numint import NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD, _contract_rho1_fxc
+from gpu4pyscf.dft.numint import NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD
 import ctypes
 from pyscf import __config__
+from pyscf.gto.mole import ATOM_OF
 MIN_BLK_SIZE = getattr(__config__, 'min_grid_blksize', 4096)
 ALIGNED = getattr(__config__, 'grid_aligned', 16*16)
 
@@ -106,31 +107,121 @@ def _get_exc_deriv2(hessobj, mo_coeff, mo_occ, dm0, max_memory, atmlst = None, l
         log.info("Calculating grid response for DFT Hessian")
         return _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory)
 
+    de2 = _get_exc_deriv2_orbital_response(hessobj, mo_coeff, mo_occ)
+    if atmlst is not None:
+        # Keep full (natm, natm, 3, 3) shape to match partial_hess_elec
+        atmlst = numpy.asarray(list(atmlst))
+        out = cupy.zeros_like(de2)
+        n = len(atmlst)
+        if n > 0:
+            out[:n, :n] = de2[atmlst][:, atmlst]
+        return out
+    return de2
+
+def _get_exc_deriv2_orbital_response_task(hessobj, grids, mo_coeff, mo_occ, device_id=0, verbose=0):
+    '''d2E_xc/dAdB without grid response, on the grids assigned to device_id.
+
+    Same kernels as _get_exc_deriv2_grid_response with with_grid_response=False:
+    the fxc term is one contraction sum_g drho/dA fxc drho/dB over all atom
+    pairs, the vxc term is contract_d2rho_dAdB_sparse.
+    '''
     mol = hessobj.mol
     mf = hessobj.base
+    ni = mf._numint
+    opt = ni.gdftopt
+    xctype = ni._xc_type(mf.xc)
+    _sorted_mol = opt._sorted_mol
+    nao = _sorted_mol.nao
+    natm = mol.natm
+    ngrids_glob = grids.coords.shape[0]
+    grid_start, grid_end = numint.gen_grid_range(ngrids_glob, device_id)
 
-    de2 = cupy.zeros([mol.natm, mol.natm, 3, 3])
+    with cupy.cuda.Device(device_id):
+        log = logger.new_logger(mol, verbose)
+        t0 = log.init_timer()
+        mo_occ = cupy.asarray(mo_occ)
+        mo_coeff = cupy.asarray(mo_coeff)
+        dm0 = mf.make_rdm1(mo_coeff, mo_occ)
+        dm0_sorted = opt.sort_orbitals(dm0, axis=[0,1])
+        dm_mask_buf = cupy.empty(nao * nao)
+        ao_loc_sorted = _sorted_mol.ao_loc
+        i_atom_of_aos = numpy.repeat(_sorted_mol._bas[:,ATOM_OF],
+                                     ao_loc_sorted[1:] - ao_loc_sorted[:-1])
+        i_atom_of_aos = cupy.asarray(i_atom_of_aos, dtype=cupy.int32)
 
-    mem_now = lib.current_memory()[0]
-    max_memory = max(2000, mf.max_memory*.9-mem_now)
-    veff_diag = _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory)
+        d2e = cupy.zeros([natm, natm, 3, 3])
+        deriv = 2 if xctype == 'LDA' else 3
+        for ao, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, deriv,
+                                                grid_range=(grid_start, grid_end)):
+            if ao.size == 0:
+                continue
+            mu = ao[0]
+            dmu_dr = ao[1:4]
+            d2mu_dr2 = get_d2mu_dr2(ao)
+            dm0_masked = take_last2d(dm0_sorted, idx, out=dm_mask_buf)
+            masked_i_atom_of_aos = i_atom_of_aos[idx]
 
-    aoslices = mol.aoslice_by_atom()
-    vxc_dm = _get_vxc_deriv2(hessobj, mo_coeff, mo_occ, max_memory)
-    if atmlst is None:
-        atmlst = range(mol.natm)
-    for i0, ia in enumerate(atmlst):
-        p0, p1 = aoslices[ia,2:]
-        veff = vxc_dm[ia]
-        de2[i0,i0] += contract('xypq,pq->xy', veff_diag[:,:,p0:p1], dm0[p0:p1])*2
-        for j0, ja in enumerate(atmlst[:i0+1]):
-            q0, q1 = aoslices[ja][2:]
-            de2[i0,j0] += 2.0 * veff[:,:,q0:q1].sum(axis=2)
+            ao_rho = ao[0] if xctype == 'LDA' else ao[:4]
+            rho = numint.eval_rho(_sorted_mol, ao_rho, dm0_masked, xctype=xctype, hermi=1)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho, deriv=2, xctype=xctype, spin=0)[1:3]
+            del rho
+            fwxc = fxc * weight
+            del fxc
 
-        for j0 in range(i0):
-            de2[j0,i0] = de2[i0,j0].T
+            drho_dA = get_drho_dA_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, None,
+                                         mu, dmu_dr, d2mu_dr2, with_grid_response=False)[0]
+            if xctype == 'LDA':
+                d2e += contract("Adg,BDg->ABdD", drho_dA, drho_dA * fwxc[0,0])
+                del drho_dA, fwxc
+                d2e += contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, None,
+                                                  mu, dmu_dr, d2mu_dr2, None, vxc[0] * weight,
+                                                  with_grid_response=False)
+            else:
+                drhodA_fwxc = contract("xyg,Adyg->Adxg", fwxc, drho_dA)
+                d2e += contract("Adxg,BDxg->ABdD", drho_dA, drhodA_fwxc)
+                # Free fxc intermediates before allocating d3mu_dr3 (27*nao*blk) to lower peak VRAM
+                del drho_dA, drhodA_fwxc, fwxc
+                d3mu_dr3 = get_d3mu_dr3(ao)
+                wv_tau = vxc[4] * weight if xctype == 'MGGA' else None
+                d2e += contract_d2rho_dAdB_sparse(dm0_masked, xctype, natm, masked_i_atom_of_aos, None,
+                                                  mu, dmu_dr, d2mu_dr2, d3mu_dr3,
+                                                  vxc[0] * weight, vxc[1:4] * weight, wv_tau,
+                                                  with_grid_response=False)
+                del d3mu_dr3
+            del d2mu_dr2, vxc
+        log.timer_debug1(f'exc_deriv2 on Device {device_id}', *t0)
+    return d2e
 
-    return de2
+def _get_exc_deriv2_orbital_response(hessobj, mo_coeff, mo_occ):
+    mol = hessobj.mol
+    mf = hessobj.base
+    if mf._numint._xc_type(mf.xc) not in ('LDA', 'GGA', 'MGGA'):
+        # e.g. xc='HF': no XC functional, no XC contribution
+        return cupy.zeros((mol.natm, mol.natm, 3, 3))
+    if hessobj.grids is not None:
+        grids = hessobj.grids
+    else:
+        grids = mf.grids
+    if grids.coords is None:
+        grids.build(with_non0tab=True)
+
+    ni = mf._numint
+    if getattr(ni, 'gdftopt', None) is None:
+        ni.build(mol, grids.coords)
+    # Pre-populate the lazy AO-index cache on one thread before launching multi-GPU workers
+    grids.get_non0ao_idx(ni.gdftopt)
+
+    futures = []
+    cupy.cuda.get_current_stream().synchronize()
+    with ThreadPoolExecutor(max_workers=num_devices) as executor:
+        for device_id in range(num_devices):
+            future = executor.submit(
+                _get_exc_deriv2_orbital_response_task,
+                hessobj, grids, mo_coeff, mo_occ,
+                device_id=device_id, verbose=mol.verbose)
+            futures.append(future)
+    d2e_dist = [future.result() for future in futures]
+    return reduce_to_device(d2e_dist, inplace=True)
 
 def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
     mol = hessobj.mol
@@ -183,151 +274,6 @@ YX, YY, YZ = 5, 7, 8
 ZX, ZY, ZZ = 6, 8, 9
 XXX, XXY, XXZ, XYY, XYZ, XZZ = 10, 11, 12, 13, 14, 15
 YYY, YYZ, YZZ, ZZZ = 16, 17, 18, 19
-
-def _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory):
-    mol = hessobj.mol
-    mf = hessobj.base
-    if hessobj.grids is not None:
-        grids = hessobj.grids
-    else:
-        grids = mf.grids
-    if grids.coords is None:
-        grids.build(with_non0tab=False)
-
-    # move data to GPU
-    mo_occ = cupy.asarray(mo_occ)
-    mo_coeff = cupy.asarray(mo_coeff)
-    mocc = mo_coeff[:,mo_occ>0]
-    nocc = mocc.shape[1]
-
-    ni = mf._numint
-    xctype = ni._xc_type(mf.xc)
-
-    opt = getattr(ni, 'gdftopt', None)
-    if opt is None:
-        ni.build(mol, grids.coords)
-        opt = ni.gdftopt
-    _sorted_mol = opt._sorted_mol
-    mo_coeff = opt.sort_orbitals(mo_coeff, axis=[0])
-    nao = mo_coeff.shape[0]
-
-    if xctype == 'LDA':
-        ncomp = 1
-    elif xctype == 'GGA':
-        ncomp = 4
-    else:
-        ncomp = 5
-    rho_buf = cupy.empty(ncomp*MIN_BLK_SIZE)
-    vtmp_buf = cupy.empty((6, nao, nao))
-    vmat = cupy.zeros((6,nao,nao))
-    if xctype == 'LDA':
-        ao_deriv = 2
-        aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao,1*nocc))
-        for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
-            blk_size = len(weight)
-            nao_sub = len(mask)
-            rho = cupy.ndarray((blk_size), memptr=rho_buf.data)
-            vtmp = cupy.ndarray((6, nao_sub, nao_sub), memptr=vtmp_buf.data)
-
-            mo_coeff_mask = mo_coeff[mask,:]
-            rho = numint.eval_rho2(_sorted_mol, ao[0], mo_coeff_mask, mo_occ, mask, xctype, buf=aow_buf, out=rho)
-            vxc = ni.eval_xc_eff(mf.xc, rho, 1, xctype=xctype, spin=0)[1][0]
-            wv = cupy.multiply(weight, vxc)
-            aow  = cupy.ndarray((nao_sub, blk_size), memptr=aow_buf.data)
-            aow = numint._scale_ao(ao[0], wv, out=aow)
-            vtmp = contract('bik,lk->bil', ao[4:10], aow, out=vtmp)
-            for i in range(6):                                     ### 4 XX, 5 XY, 6 XZ, 7 YX, 8 YY, 9 ZZ
-                add_sparse(vmat[i], vtmp[i], mask)
-            aow = None
-
-    elif xctype == 'GGA':
-        def contract_ao(ao, aoidx, wv, buf, aow, out):
-            aow = numint._scale_ao(ao[aoidx[0]], wv[1], out=aow)
-            aow+= numint._scale_ao(ao[aoidx[1]], wv[2], out=buf)
-            aow+= numint._scale_ao(ao[aoidx[2]], wv[3], out=buf)
-            return contract('ik,lk->il', aow, ao[0], beta=1, out=out)
-
-        ao_deriv = 3
-        aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao,2*nocc))
-        buf = cupy.empty(MIN_BLK_SIZE * nao)
-        for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
-            blk_size = len(weight)
-            nao_sub = len(mask)
-            rho = cupy.ndarray((ncomp, blk_size), memptr=rho_buf.data)
-            vtmp = cupy.ndarray((6, nao_sub, nao_sub), memptr=vtmp_buf.data)
-            buf = cupy.ndarray((nao_sub, blk_size), memptr=buf.data)
-
-            mo_coeff_mask = mo_coeff[mask,:]
-            rho = numint.eval_rho2(_sorted_mol, ao[:4], mo_coeff_mask, mo_occ, mask, xctype, buf=aow_buf, out=rho)
-            vxc = ni.eval_xc_eff(mf.xc, rho, 1, xctype=xctype, spin=0)[1]
-            wv = cupy.multiply(weight, vxc)
-            aow  = cupy.ndarray((nao_sub, blk_size), memptr=aow_buf.data)
-            aow = numint._scale_ao(ao[:4], wv[:4], out=aow)
-
-            vtmp = contract('bik,lk->bil', ao[4:10], aow, out=vtmp)
-
-            contract_ao(ao, [XXX,XXY,XXZ], wv, buf, aow, vtmp[0])
-            contract_ao(ao, [XXY,XYY,XYZ], wv, buf, aow, vtmp[1])
-            contract_ao(ao, [XXZ,XYZ,XZZ], wv, buf, aow, vtmp[2])
-            contract_ao(ao, [XYY,YYY,YYZ], wv, buf, aow, vtmp[3])
-            contract_ao(ao, [XYZ,YYZ,YZZ], wv, buf, aow, vtmp[4])
-            contract_ao(ao, [XZZ,YZZ,ZZZ], wv, buf, aow, vtmp[5])
-
-            for i in range(6):
-                add_sparse(vmat[i], vtmp[i], mask)
-
-    elif xctype == 'MGGA':
-        def contract_ao(ao, aoidx, wv, buf, aow, out):
-            aow = numint._scale_ao(ao[aoidx[0]], wv[1], out=aow)
-            aow+= numint._scale_ao(ao[aoidx[1]], wv[2], out=buf)
-            aow+= numint._scale_ao(ao[aoidx[2]], wv[3], out=buf)
-            return contract('ik,lk->il', aow, ao[0], beta=1, out=out)
-
-        ao_deriv = 3
-        aow_buf = cupy.empty(MIN_BLK_SIZE * max(3 *nao,2*nocc))
-        for ao, mask, weight, coords \
-                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory):
-            blk_size = len(weight)
-            nao_sub = len(mask)
-            rho = cupy.ndarray((ncomp, blk_size), memptr=rho_buf.data)
-            vtmp = cupy.ndarray((6, nao_sub, nao_sub), memptr=vtmp_buf.data)
-
-            mo_coeff_mask = mo_coeff[mask,:]
-            rho = numint.eval_rho2(_sorted_mol, ao[:10], mo_coeff_mask, mo_occ, mask, xctype, buf=aow_buf, out=rho)
-            vxc = ni.eval_xc_eff(mf.xc, rho, 1, xctype=xctype, spin=0)[1]
-            wv = cupy.multiply(weight, vxc)
-            wv[4] *= .5  # for the factor 1/2 in tau
-            aow  = cupy.ndarray((3, nao_sub, blk_size), memptr=aow_buf.data)
-            numint._scale_ao(ao[:4], wv[:4], out=aow[0])
-            vtmp = contract('bik,lk->bil', ao[4:10], aow[0], out=vtmp)
-
-            contract_ao(ao, [XXX,XXY,XXZ], wv, aow[0], aow[1], vtmp[0])
-            contract_ao(ao, [XXY,XYY,XYZ], wv, aow[0], aow[1], vtmp[1])
-            contract_ao(ao, [XXZ,XYZ,XZZ], wv, aow[0], aow[1], vtmp[2])
-            contract_ao(ao, [XYY,YYY,YYZ], wv, aow[0], aow[1], vtmp[3])
-            contract_ao(ao, [XYZ,YYZ,YZZ], wv, aow[0], aow[1], vtmp[4])
-            contract_ao(ao, [XZZ,YZZ,ZZZ], wv, aow[0], aow[1], vtmp[5])
-
-            for i in range(0, 3):
-                numint._scale_ao(ao[i+1], wv[4], out=aow[i])
-            for i, j in enumerate([XXX, XXY, XXZ, XYY, XYZ, XZZ]):
-                contract('ik,lk->il', ao[j], aow[0], beta=1, out=vtmp[i])
-            for i, j in enumerate([XXY, XYY, XYZ, YYY, YYZ, YZZ]):
-                contract('ik,lk->il', ao[j], aow[1], beta=1, out=vtmp[i])
-            for i, j in enumerate([XXZ, XYZ, XZZ, YYZ, YZZ, ZZZ]):
-                contract('ik,lk->il', ao[j], aow[2], beta=1, out=vtmp[i])
-
-            for i in range(6):
-                add_sparse(vmat[i], vtmp[i], mask)
-
-    vmat = vmat[[0,1,2,
-                 1,3,4,
-                 2,4,5]]
-
-    vmat = opt.unsort_orbitals(vmat, axis=[1,2])
-    return vmat.reshape(3,3,nao,nao)
 
 def _make_dR_rho1(ao, ao_dm0, atm_id, aoslices, xctype, buf=None, out=None):
     p0, p1 = aoslices[atm_id][2:]
@@ -383,291 +329,6 @@ def _make_dR_rho1(ao, ao_dm0, atm_id, aoslices, xctype, buf=None, out=None):
     # *2 for |mu> DM <d_X nu|
     rho1 *= 2
     return rho1
-
-def _d1d2_dot_(vmat, mol, ao1, ao2, mask, ao_loc, dR1_on_bra=True):
-    if dR1_on_bra:  # (d/dR1 bra) * (d/dR2 ket)
-        for d1 in range(3):
-            for d2 in range(3):
-                contract('ik,lk->il', ao1[d1], ao2[d2], beta=1, out=vmat[d1,d2])
-        #vmat += contract('xig,yjg->xyij', ao1, ao2)
-    else:  # (d/dR2 bra) * (d/dR1 ket)
-        for d1 in range(3):
-            for d2 in range(3):
-                contract('ik,lk->il', ao1[d2], ao2[d1], beta=1, out=vmat[d1,d2])
-        #vmat += contract('yig,xjg->xyij', ao1, ao2)
-
-def _get_vxc_deriv2_task(hessobj, grids, mo_coeff, mo_occ, max_memory, device_id=0, verbose=0):
-    mol = hessobj.mol
-    mf = hessobj.base
-    ni = mf._numint
-    nao = mol.nao
-    opt = ni.gdftopt
-
-    _sorted_mol = opt._sorted_mol
-    xctype = ni._xc_type(mf.xc)
-    aoslices = mol.aoslice_by_atom()
-    ao_loc = mol.ao_loc_nr()
-
-    ngrids_glob = grids.coords.shape[0]
-    grid_start, grid_end = numint.gen_grid_range(ngrids_glob, device_id)
-
-    with cupy.cuda.Device(device_id):
-        log = logger.new_logger(mol, verbose)
-        t1 = t0 = log.init_timer()
-        mo_occ = cupy.asarray(mo_occ)
-        mo_coeff = cupy.asarray(mo_coeff)
-        dm0 = mf.make_rdm1(mo_coeff, mo_occ)
-        dm0_sorted = opt.sort_orbitals(dm0, axis=[0,1])
-        coeff = cupy.asarray(opt.coeff)
-        mocc = mo_coeff[:,mo_occ>0]
-        nocc = mocc.shape[1]
-
-        vmat_dm = cupy.zeros((_sorted_mol.natm,3,3,nao))
-        ipip = cupy.zeros((3,3,nao,nao))
-
-        if xctype == 'LDA':
-            ncomp = 1
-        elif xctype == 'GGA':
-            ncomp = 4
-        else:
-            ncomp = 5
-        rho_buf = cupy.empty(ncomp*MIN_BLK_SIZE)
-
-        if xctype == 'LDA':
-            ao_deriv = 1
-            nd = (ao_deriv+1)*(ao_deriv+2)*(ao_deriv+3)//6
-            aow_buf = cupy.empty(max(3*nao,1*nocc)* MIN_BLK_SIZE)
-            wv_buf = cupy.empty(3* MIN_BLK_SIZE)
-            ao1_buf = cupy.empty(nd*nao*MIN_BLK_SIZE)
-            ao_dm_mask_buf = cupy.empty(4 * nao * MIN_BLK_SIZE)
-            ao_dm0_buf = cupy.empty(nao * MIN_BLK_SIZE)
-            dm_mask_buf = cupy.empty(nao*nao)
-
-            t1 = log.init_timer()
-            for ao_mask, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                          grid_range=(grid_start, grid_end)):
-                nao_sub = len(mask)
-                blk_size = len(weight)
-                ao1 = cupy.ndarray((nd, nao, blk_size), memptr=ao1_buf.data)
-                rho = cupy.ndarray((blk_size), memptr=rho_buf.data)
-                ao_dm_mask = cupy.ndarray((4, nao_sub, blk_size), memptr=ao_dm_mask_buf.data)
-                ao_dm0 = cupy.ndarray((nao, blk_size), memptr=ao_dm0_buf.data)
-                wv = cupy.ndarray((3, blk_size), memptr=wv_buf.data)
-
-                ao1 = contract('nip,ij->njp', ao_mask, coeff[mask], out=ao1)
-
-                rho = numint.eval_rho2(_sorted_mol, ao1[0], mo_coeff, mo_occ, mask, xctype, buf=aow_buf, out=rho)
-                t1 = log.timer_debug2('eval rho', *t1)
-                vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype, spin=0)[1:3]
-                t1 = log.timer_debug2('eval vxc', *t1)
-                wv1 = cupy.multiply(weight, vxc[0])
-                wf = cupy.multiply(weight, fxc[0,0])
-                aow  = cupy.ndarray((3, nao, blk_size), memptr=aow_buf.data)
-                for i in range(1, 4):
-                    numint._scale_ao(ao1[i], wv1, out=aow[i-1])
-                _d1d2_dot_(ipip, mol, aow, ao1[1:4], mask, ao_loc, False)
-                dm_mask = dm_mask_buf[:nao_sub**2].reshape(nao_sub,nao_sub)
-                dm_mask = take_last2d(dm0_sorted, mask, out=dm_mask)
-                ao_dm_mask = contract('nig,ij->njg', ao_mask[:4], dm_mask, out=ao_dm_mask)
-                ao_dm0 = contract('ik,il->kl', dm0, ao1[0], out=ao_dm0)
-                aow = aow[:,:nao_sub]
-                for ia in range(_sorted_mol.natm):
-                    p0, p1 = aoslices[ia][2:]
-                    # *2 for \nabla|ket> in rho1
-                    wv = contract('xig,ig->xg', ao1[1:,p0:p1,:], ao_dm0[p0:p1,:], out=wv)
-                    wv *= 2
-                    # aow ~ rho1 ~ d/dR1
-                    wv = cupy.multiply(wf, wv)
-                    for i in range(3):
-                        numint._scale_ao(ao_dm_mask[0], wv[i], out=aow[i])
-                    vmat_dm[ia][:,:,mask] += contract('yjg,xjg->xyj', ao_mask[1:4], aow)
-                t1 = log.timer_debug2('integration', *t1)
-
-            vmat_dm = opt.unsort_orbitals(vmat_dm, axis=[3])
-            for ia in range(_sorted_mol.natm):
-                p0, p1 = aoslices[ia][2:]
-                contract('xypq,pq->xyp', ipip[:,:,:,p0:p1], dm0[:,p0:p1], beta=1, out=vmat_dm[ia])
-        elif xctype == 'GGA':
-            ao_deriv = 2
-            t1 = log.init_timer()
-            nd = (ao_deriv+1)*(ao_deriv+2)*(ao_deriv+3)//6
-            aow_buf = cupy.empty(max(3*nao,2*nocc)* MIN_BLK_SIZE)
-            wv_buf = cupy.empty(3* ncomp* MIN_BLK_SIZE)
-            ao1_buf = cupy.empty(nd*nao*MIN_BLK_SIZE)
-            ao_dm_mask_buf = cupy.empty(4 * nao * MIN_BLK_SIZE)
-            ao_dm0_buf = cupy.empty(4 * nao * MIN_BLK_SIZE)
-            dm_mask_buf = cupy.empty(nao*nao)
-            vmat_dm_buf = cupy.empty(3*3*nao)
-            dR_rho1_buf = cupy.empty(3*ncomp*MIN_BLK_SIZE)
-            for ao_mask, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                          grid_range=(grid_start, grid_end)):
-                nao_sub = len(mask)
-                blk_size = len(weight)
-                ao1 = cupy.ndarray((nd, nao, blk_size), memptr=ao1_buf.data)
-                rho = cupy.ndarray((ncomp, blk_size), memptr=rho_buf.data)
-
-                ao_dm_mask = cupy.ndarray((4, nao_sub, blk_size), memptr=ao_dm_mask_buf.data)
-                ao_dm0 = cupy.ndarray((4, nao, blk_size), memptr=ao_dm0_buf.data)
-                wv = cupy.ndarray((3, ncomp, blk_size), memptr=wv_buf.data)
-                dR_rho1 =  cupy.ndarray((3, ncomp, blk_size), memptr=dR_rho1_buf.data)
-                vmat_dm_tmp = cupy.ndarray((3,3,nao_sub), memptr=vmat_dm_buf.data)
-
-                ao = contract('nip,ij->njp', ao_mask, coeff[mask], out=ao1)
-                rho = numint.eval_rho2(_sorted_mol, ao[:4], mo_coeff, mo_occ, mask, xctype, buf=aow_buf, out=rho)
-                t1 = log.timer_debug2('eval rho', *t1)
-                vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype, spin=0)[1:3]
-                t1 = log.timer_debug2('eval vxc', *t1)
-                wv1 = cupy.multiply(weight, vxc)
-                wf = cupy.multiply(weight, fxc)
-                wv1[0] *= .5
-                aow  = cupy.ndarray((3, nao, blk_size), memptr=aow_buf.data)
-                aow = rks_grad._make_dR_dao_w(ao, wv1, out=aow)
-                _d1d2_dot_(ipip, mol, aow, ao[1:4], mask, ao_loc, False)
-                contract('ki,nkl->nil', dm0, ao[:4], out=ao_dm0)
-                dm_mask = dm_mask_buf[:nao_sub**2].reshape(nao_sub,nao_sub)
-                dm_mask = take_last2d(dm0_sorted, mask, out=dm_mask)
-                ao_dm_mask = contract('nig,ij->njg', ao_mask[:4], dm_mask, out=ao_dm_mask)
-                aow  = cupy.ndarray((3, nao_sub, blk_size), memptr=aow_buf.data)
-                for ia in range(_sorted_mol.natm):
-                    dR_rho1 = _make_dR_rho1(ao, ao_dm0, ia, aoslices, xctype,
-                                            buf=wv[0,0], out=dR_rho1)
-                    wv = _contract_rho1_fxc(dR_rho1, wf)
-                    wv[:,0] *= .5
-                    for i in range(3):
-                        aow = rks_grad._make_dR_dao_w(ao_mask, wv[i], out=aow)
-                        contract('xjg,jg->xj', aow, ao_dm_mask[0], out=vmat_dm_tmp[i])
-                    for i in range(3):
-                        numint._scale_ao(ao_dm_mask[:4], wv[i,:4], out=aow[i])
-                    vmat_dm_tmp = contract('yjg,xjg->xyj', ao_mask[1:4], aow, beta=1, out=vmat_dm_tmp)
-                    vmat_dm[ia][:,:,mask] += vmat_dm_tmp
-                t1 = log.timer_debug2('integration', *t1)
-            vmat_dm = opt.unsort_orbitals(vmat_dm, axis=[3])
-            for ia in range(_sorted_mol.natm):
-                p0, p1 = aoslices[ia][2:]
-                contract('xypq,pq->xyp', ipip[:,:,:,p0:p1], dm0[:,p0:p1], beta=1, out=vmat_dm[ia])
-                contract('yxqp,pq->xyp', ipip[:,:,p0:p1], dm0[:,p0:p1],  beta=1, out=vmat_dm[ia])
-        elif xctype == 'MGGA':
-            ao_deriv = 2
-            t1 = log.init_timer()
-
-            nd = (ao_deriv+1)*(ao_deriv+2)*(ao_deriv+3)//6
-            aow_buf = cupy.empty(max(6*nao,2*nocc)* MIN_BLK_SIZE)
-            wv_buf = cupy.empty(3* ncomp* MIN_BLK_SIZE)
-            ao1_buf = cupy.empty(nd*nao*MIN_BLK_SIZE)
-            ao_dm_mask_buf = cupy.empty(4 * nao * MIN_BLK_SIZE)
-            ao_dm0_buf = cupy.empty(4 * nao * MIN_BLK_SIZE)
-            dm_mask_buf = cupy.empty(nao*nao)
-            vmat_dm_buf = cupy.empty(3*3*nao)
-            dR_rho1_buf = cupy.empty(3*ncomp*MIN_BLK_SIZE)
-
-            for ao_mask, mask, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
-                                                          grid_range=(grid_start, grid_end)):
-                nao_sub = len(mask)
-                blk_size = len(weight)
-                ao1 = cupy.ndarray((nd, nao, blk_size), memptr=ao1_buf.data)
-                rho = cupy.ndarray((ncomp, blk_size), memptr=rho_buf.data)
-                ao_dm_mask = cupy.ndarray((4, nao_sub, blk_size), memptr=ao_dm_mask_buf.data)
-                ao_dm0 = cupy.ndarray((4, nao, blk_size), memptr=ao_dm0_buf.data)
-                wv = cupy.ndarray((3, ncomp, blk_size), memptr=wv_buf.data)
-                dR_rho1 =  cupy.ndarray((3, ncomp, blk_size), memptr=dR_rho1_buf.data)
-                vmat_dm_tmp = cupy.ndarray((3,3,nao_sub), memptr=vmat_dm_buf.data)
-
-                ao = contract('nip,ij->njp', ao_mask, coeff[mask], out=ao1)
-                rho = numint.eval_rho2(_sorted_mol, ao[:10], mo_coeff, mo_occ, mask, xctype, buf=aow_buf, out=rho)
-                t1 = log.timer_debug2('eval rho', *t1)
-                vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype, spin=0)[1:3]
-                t1 = log.timer_debug2('eval vxc', *t1)
-                wv1 = cupy.multiply(weight, vxc)
-                wf = cupy.multiply(weight, fxc)
-                wv1[0] *= .5
-                wv1[4] *= .25
-                aow  = cupy.ndarray((3, nao, blk_size), memptr=aow_buf.data)
-                aow = rks_grad._make_dR_dao_w(ao, wv1, out=aow)
-                _d1d2_dot_(ipip, mol, aow, ao[1:4], mask, ao_loc, False)
-                aow  = cupy.ndarray((6, nao, blk_size), memptr=aow_buf.data)
-                for i in range(4,10):
-                    numint._scale_ao(ao[i], wv1[4], out=aow[i-4])
-                _d1d2_dot_(ipip, mol, [aow[0], aow[1], aow[2]], [ao[XX], ao[XY], ao[XZ]], mask, ao_loc, False)
-                _d1d2_dot_(ipip, mol, [aow[1], aow[3], aow[4]], [ao[YX], ao[YY], ao[YZ]], mask, ao_loc, False)
-                _d1d2_dot_(ipip, mol, [aow[2], aow[4], aow[5]], [ao[ZX], ao[ZY], ao[ZZ]], mask, ao_loc, False)
-                dm_mask = dm_mask_buf[:nao_sub**2].reshape(nao_sub,nao_sub)
-                dm_mask = take_last2d(dm0_sorted, mask, out=dm_mask)
-                contract('ki,nkl->nil', dm0, ao[:4], out=ao_dm0)
-                ao_dm_mask = contract('nig,ij->njg', ao_mask[:4], dm_mask, out=ao_dm_mask)
-                aow  = cupy.ndarray((3, nao_sub, blk_size), memptr=aow_buf.data)
-                for ia in range(_sorted_mol.natm):
-                    dR_rho1 = _make_dR_rho1(ao, ao_dm0, ia, aoslices, xctype,
-                                            buf=wv[0,0], out=dR_rho1)
-                    wv = _contract_rho1_fxc(dR_rho1, wf)
-                    wv[:,0] *= .5
-                    wv[:,4] *= .5  # for the factor 1/2 in tau
-                    for i in range(3):
-                        aow = rks_grad._make_dR_dao_w(ao_mask, wv[i], out=aow)
-                        contract('xjg,jg->xj', aow, ao_dm_mask[0], out=vmat_dm_tmp[i])
-
-                    for i in range(3):
-                        numint._scale_ao(ao_dm_mask[:4], wv[i,:4], out=aow[i])
-                    contract('yjg,xjg->xyj', ao_mask[1:4], aow, beta=1, out=vmat_dm_tmp)
-
-                    for i in range(3):
-                        numint._scale_ao(ao_dm_mask[1], wv[i,4], out=aow[i])
-                    contract('jg,xjg->xj', ao_mask[XX], aow, beta=1, out=vmat_dm_tmp[:,0])
-                    contract('jg,xjg->xj', ao_mask[XY], aow, beta=1, out=vmat_dm_tmp[:,1])
-                    contract('jg,xjg->xj', ao_mask[XZ], aow, beta=1, out=vmat_dm_tmp[:,2])
-
-                    for i in range(3):
-                        numint._scale_ao(ao_dm_mask[2], wv[i,4], out=aow[i])
-                    contract('jg,xjg->xj', ao_mask[YX], aow, beta=1, out=vmat_dm_tmp[:,0])
-                    contract('jg,xjg->xj', ao_mask[YY], aow, beta=1, out=vmat_dm_tmp[:,1])
-                    contract('jg,xjg->xj', ao_mask[YZ], aow, beta=1, out=vmat_dm_tmp[:,2])
-
-                    for i in range(3):
-                        numint._scale_ao(ao_dm_mask[3], wv[i,4], out=aow[i])
-                    contract('jg,xjg->xj', ao_mask[ZX], aow, beta=1, out=vmat_dm_tmp[:,0])
-                    contract('jg,xjg->xj', ao_mask[ZY], aow, beta=1, out=vmat_dm_tmp[:,1])
-                    contract('jg,xjg->xj', ao_mask[ZZ], aow, beta=1, out=vmat_dm_tmp[:,2])
-
-                    vmat_dm[ia][:,:,mask] += vmat_dm_tmp
-                t1 = log.timer_debug2('integration', *t1)
-            vmat_dm = opt.unsort_orbitals(vmat_dm, axis=[3])
-            for ia in range(_sorted_mol.natm):
-                p0, p1 = aoslices[ia][2:]
-                contract('xypq,pq->xyp', ipip[:,:,:,p0:p1], dm0[:,p0:p1], beta=1, out=vmat_dm[ia])
-                contract('yxqp,pq->xyp', ipip[:,:,p0:p1], dm0[:,p0:p1], beta=1, out=vmat_dm[ia])
-        t0 = log.timer_debug1(f'vxc_deriv2 on Device {device_id}', *t0)
-
-    return vmat_dm
-
-def _get_vxc_deriv2(hessobj, mo_coeff, mo_occ, max_memory):
-    '''Partially contracted vxc*dm'''
-    mol = hessobj.mol
-    mf = hessobj.base
-    if hessobj.grids is not None:
-        grids = hessobj.grids
-    else:
-        grids = mf.grids
-
-    if grids.coords is None:
-        grids.build()
-
-    ni = mf._numint
-    opt = getattr(ni, 'gdftopt', None)
-    if opt is None:
-        ni.build(mol, grids.coords)
-        opt = ni.gdftopt
-
-    futures = []
-    cupy.cuda.get_current_stream().synchronize()
-    with ThreadPoolExecutor(max_workers=num_devices) as executor:
-        for device_id in range(num_devices):
-            future = executor.submit(
-                _get_vxc_deriv2_task,
-                hessobj, grids, mo_coeff, mo_occ, max_memory,
-                device_id=device_id, verbose=mol.verbose)
-            futures.append(future)
-    vmat_dm_dist = [future.result() for future in futures]
-    vmat_dm = reduce_to_device(vmat_dm_dist, inplace=True)
-    return vmat_dm
 
 def get_d2mu_dr2(ao):
     assert ao.ndim == 3
