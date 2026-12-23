@@ -188,7 +188,7 @@ class KnownValues(unittest.TestCase):
         # At fixed density, removing the sheet removes its dipole contribution.
         v = mf.get_veff(dm=dm)
         self.assertAlmostEqual(mf.dipole_offset, 0., delta=1e-14)
-        self.assertEqual(mf.dipole_z0, mf.z0)
+        self.assertAlmostEqual(mf.dipole_z0, (mf.cut+11.) % 22.)
         cell.charge = 0
         no_sheet = mf.get_veff(dm=dm)
         cell.charge = 2
@@ -210,7 +210,7 @@ class KnownValues(unittest.TestCase):
                          dipole_gap=.1, barrier=True)
         self.assertEqual(mf.gate_side, -1)
         self.assertAlmostEqual(mf.cut, 16.7)
-        self.assertAlmostEqual(mf.z0, 5.7)
+        self.assertIsNone(mf.dipole_z0)
         self.assertAlmostEqual(mf.barrier_start, 16.5)
         self.assertAlmostEqual(mf.barrier_end, 18.7)
         self.assertEqual(mf.barrier_width, mf.dipole_width)
@@ -219,14 +219,14 @@ class KnownValues(unittest.TestCase):
                                   dipole_gap=.1, barrier=True), mf)
         self.assertEqual(mf.gate_side, 1)
         self.assertAlmostEqual(mf.cut, 17.3)
-        self.assertAlmostEqual(mf.z0, 6.3)
+        self.assertIsNone(mf.dipole_z0)
         self.assertAlmostEqual(mf.barrier_start, 15.3)
         self.assertAlmostEqual(mf.barrier_end, 17.5)
         mf.reset()
         self.assertEqual(mf.zgate, 17.)
         self.assertEqual(mf.gate_side, 1)
         self.assertAlmostEqual(mf.cut, 17.3)
-        self.assertAlmostEqual(mf.z0, 6.3)
+        self.assertIsNone(mf.dipole_z0)
         self.assertAlmostEqual(mf.barrier_start, 15.3)
         self.assertAlmostEqual(mf.barrier_end, 17.5)
 
@@ -351,8 +351,7 @@ class KnownValues(unittest.TestCase):
                 # tails, on the vacuum side of the gate. Do not use its default
                 # location immediately next to the gate for this comparison.
                 cut = (-length/3) % length
-                slab_dipole_correction(mf_3d, cut=cut, width=1.,
-                                       z0=(cut+length/2) % length)
+                slab_dipole_correction(mf_3d, cut=cut, width=1.)
                 self.assertNotIsInstance(mf_2d, SlabDipoleCorrection)
                 self.assertIsInstance(mf_3d, SlabDipoleCorrection)
 
@@ -382,7 +381,7 @@ class KnownValues(unittest.TestCase):
         self.assertEqual(mf.xc, 'pbe0')
 
 
-def make_fractional_cell(nelectron=7.7):
+def make_fractional_cell(nelectron=7.7, explicit=True):
     cell = gto.M(
         a=np.diag([7., 8., 22.]), unit='Bohr',
         atom='O 3 4 10; H 3 2.57 11.1; H 3 5.43 11.1',
@@ -392,7 +391,8 @@ def make_fractional_cell(nelectron=7.7):
         cell.charge = 2
     else:
         cell.charge = 8 - nelectron
-        cell.nelectron = nelectron
+        if explicit:
+            cell.nelectron = nelectron
     return cell
 
 
@@ -423,7 +423,8 @@ class FractionalOccupations(unittest.TestCase):
                  ('KRKS', 2, 7.7), ('KRKS', 2, 8.3), ('KRKS', 20, 7.7)]
         for name, nkpts, target in cases:
             with self.subTest(name=name, nkpts=nkpts, target=target):
-                mf = gate_charge(make_fractional_mf(make_fractional_cell(target), name, nkpts),
+                cell = make_fractional_cell(target, explicit=False)
+                mf = gate_charge(make_fractional_mf(cell, name, nkpts),
                                  fractional_electrons=True)
                 energy = energies(name, nkpts)
                 occ = mf.get_occ(energy)
@@ -439,7 +440,7 @@ class FractionalOccupations(unittest.TestCase):
                                     ('KRKS', 2, 'gaussian')]:
             for gate_first in (False, True):
                 with self.subTest(name=name, method=method, gate_first=gate_first):
-                    mf = make_fractional_mf(make_fractional_cell(), name, nkpts)
+                    mf = make_fractional_mf(make_fractional_cell(explicit=False), name, nkpts)
                     if gate_first:
                         mf = gate_charge(mf, fractional_electrons=True)
                         mf = mf.smearing(.03, method=method)
@@ -465,10 +466,17 @@ class FractionalOccupations(unittest.TestCase):
         mf.cell.charge = -.3
         with self.assertRaisesRegex(ValueError, 'match'):
             mf.get_occ(energies('KRKS', 2))
-        cell = make_fractional_cell(None)
-        cell.charge = .3
-        with self.assertRaisesRegex(ValueError, 'explicitly'):
-            gate_charge(make_fractional_mf(cell), fractional_electrons=True)
+        cell = make_fractional_cell(explicit=False)
+        mf = gate_charge(make_fractional_mf(cell), fractional_electrons=True)
+        self.assertAlmostEqual(mf._gate_nelectron(), 7.7)
+        cell.charge = -.3
+        self.assertAlmostEqual(float(mf.get_occ(energies('RKS', 1)).sum()), 8.3)
+        self.assertIsNone(cell._nelectron)
+        self.assertEqual(cell.charge, -.3)
+        for charge in (np.nan, np.inf, 9.):
+            cell.charge = charge
+            with self.assertRaisesRegex(ValueError, 'finite and nonnegative'):
+                mf.get_occ(energies('RKS', 1))
 
         mf = make_fractional_mf(make_fractional_cell())
         mf.cell.spin = 1
@@ -494,8 +502,10 @@ class FractionalOccupations(unittest.TestCase):
                 cell.charge = charge
                 with self.assertRaisesRegex(ValueError, 'fractional_electrons=True'):
                     gate_charge(make_fractional_mf(cell), fractional_electrons=False)
-        with self.assertRaisesRegex(ValueError, 'explicitly'):
-            gate_charge(make_fractional_mf(make_fractional_cell(None)), fractional_electrons=True)
+        mf = gate_charge(make_fractional_mf(make_fractional_cell(None)),
+                         fractional_electrons=True)
+        self.assertEqual(mf._gate_nelectron(), 6.)
+        self.assertIsNone(mf.cell._nelectron)
 
         # Legacy explicit N must match charge/Nk, not charge per cell.
         cell = make_fractional_cell(None)
@@ -530,11 +540,36 @@ class FractionalOccupations(unittest.TestCase):
                     cp.testing.assert_allclose(mf.get_grad(coeff, occ, fock), expected,
                                                atol=1e-12, rtol=0)
 
+    def test_fermi_scf_near_degenerate_frontier(self):
+        # Example 44: zero-T holes switch between the F px/py bands at the two
+        # k-points. Test actual convergence, not just a finite two-cycle energy.
+        cell = gto.M(
+            a=np.diag([8., 8., 28.]), unit='Bohr',
+            atom='F 3 3 6.; H 3 3 7.7',
+            basis='gth-szv', pseudo='gth-pade', mesh=[41, 41, 141],
+            charge=-1, spin=1, precision=1e-10, verbose=0)
+        cell.charge, cell.spin = .3, 0
+        mf = gate_charge(
+            dft.KRKS(cell, cell.make_kpts([2, 1, 1]), xc='pbe'),
+            fractional_electrons=True, zgate=14., gate_side=1,
+            dipole_gap=1e-4, barrier=True, barrier_height=.05)
+        mf = mf.smearing(sigma=.01, method='fermi')
+        mf.chkfile = None
+        mf.conv_tol = 1e-10
+        mf.kernel()
+        self.assertTrue(mf.converged)
+        self.assertAlmostEqual(float(mf.mo_occ.sum())/2, 7.7, delta=1e-10)
+        self.assert_density_count(mf.make_rdm1(), mf.get_ovlp(), 2)
+        self.assertIsNone(cell._nelectron)
+        self.assertGreater(mf.entropy, 0.)
+        self.assertAlmostEqual(mf.e_free, mf.e_tot-mf.sigma*mf.entropy, delta=1e-12)
+
     def test_scf_run(self):
         for name, nkpts, sigma in [('RKS', 1, 0.), ('KRKS', 2, .03)]:
             with self.subTest(name=name):
-                mf = gate_charge(make_fractional_mf(make_fractional_cell(), name, nkpts), zgate=17.,
-                                 fractional_electrons=True)
+                mf = gate_charge(
+                    make_fractional_mf(make_fractional_cell(explicit=False), name, nkpts),
+                    zgate=17., fractional_electrons=True)
                 if sigma:
                     mf = mf.smearing(sigma)
                 overlap = mf.get_ovlp()
@@ -547,6 +582,7 @@ class FractionalOccupations(unittest.TestCase):
                 self.assertAlmostEqual(float(mf.mo_occ.sum()) / nkpts, 7.7, delta=1e-10)
                 self.assert_density_count(mf.make_rdm1(), overlap, nkpts)
                 self.assertTrue(np.isfinite(mf.scf_summary['egate']))
+                self.assertIsNone(mf.cell._nelectron)
 
 
 if __name__ == '__main__':
