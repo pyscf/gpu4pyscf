@@ -67,42 +67,12 @@ MAX_IMGS_PER_TASK = 31
 GOUT_WIDTH = 54
 SHM_SIZE = __config__.shm_size - 1024
 
-def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False,
-              *, estimator_scale=None, angular_cache='direct', aux_contraction=False,
-              lattice_tail=None):
+def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     r'''
     Short-range 3-center integrals (ij|k). The auxiliary basis functions are
-    placed at the second electron.
-
-    estimator_scale : float or None
-        None retains the production screen. A positive value opts into the
-        experimental direct SR estimator (1 for the raw formula, 3 for a 3x
-        cushion). This is NOT a certified error bound or a performance option:
-        it evaluates angular factors per image and can violate cell.precision
-        after reconstruction. It leaves the lattice penalty and image lists
-        unchanged. Direct density/auxiliary contractions use the legacy screen.
-    angular_cache : str
-        'direct' evaluates the proposed angular expression per image. The cached
-        research modes 'threshold', 'fixed', 'refine1', 'refine2' instead use the
-        original angular expression, evaluated once per shell task. Only the
-        setup radius differs: legacy threshold seed, 6/sqrt(theta), or one/two
-        complete-estimator fixed-point updates of the threshold seed. All use
-        the same prefactor and radial denominator; none is a certified bound.
-    aux_contraction : bool
-        Cached estimators only. If True, account for contracted auxiliary s shells
-        with a setup-only absolute primitive-prefactor sum and their true minimum
-        exponent. Higher-l auxiliary shells and the overlap screen are unchanged.
-        This is an experimental sss-derived allowance, not a bound for higher-l
-        bra functions, rational radial interpolation, or final lattice sums.
-    lattice_tail : str or None
-        Gamma-only experimental 'leading' or 'envelope' conditional-tail budget.
-        Requires angular_cache='fixed' and estimator_scale. Uses actual absolute
-        reconstruction weights, without an added S0 or an S0 threshold cap.
-        'envelope' solves a continuum upper estimate including wholly discarded
-        bra rows; neither mode bounds the discrete lattice or earlier omissions.
-        'leading_radius' uses the same leading-T threshold but brackets the full
-        rational radial cutoff once per bra image; the image loop then only
-        compares squared distances. It does not freeze the radial denominator.
+    placed at the second electron. Gamma SR integrals use cached radial cutoffs
+    with a reconstruction-aware leading-tail budget. Other BvK meshes retain
+    their existing screening.
     '''
     from gpu4pyscf.pbc.df.rsdf_builder import _unpack_cderi_v2
     input_kpts = kpts
@@ -124,9 +94,7 @@ def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False,
     auxcell = int3c2e_opt.auxcell
     bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
-    eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator(
-        estimator_scale=estimator_scale, angular_cache=angular_cache,
-        aux_contraction=aux_contraction, lattice_tail=lattice_tail)
+    eval_j3c, batches, _ = int3c2e_opt.int3c2e_evaluator()
     recontract_params, pair_address, _ = _pair_recontraction_info(
         cell, batches, cell.cell.cart, bvk_ncells)
     inp_idx, offsets, coef, output_ids = recontract_params[0]
@@ -578,9 +546,7 @@ class SRInt3c2eOpt:
             batches.append((bas_ij_idx[p0:p1], shl_pair_offsets[b0:b1+1]-int(p0)))
         return batches
 
-    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
-                        *, estimator_scale=None, angular_cache='direct', aux_contraction=False,
-                        _screening_profile=None, lattice_tail=None, _tail_budget_scale=1.):
+    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None):
         '''Return the SR evaluator, primitive shell-pair batches and aux offsets.
 
         evaluate_j3c(shl_pair_batch_id, aux_batch_id, out=None) returns a
@@ -588,40 +554,10 @@ class SRInt3c2eOpt:
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
         aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
         Pair recontraction is set up separately with _pair_recontraction_info.
-        estimator_scale optionally enables the unvalidated direct SR screen;
-        see sr_aux_e2. None preserves the legacy kernel and its task allocation.
+        Gamma SR screening uses fixed cached angular factors, an auxiliary-s
+        contraction allowance and the leading-tail budget. Non-Gamma/Coulomb
+        and direct contractions retain their existing screening.
         '''
-        _tail_budget_scale = float(_tail_budget_scale)
-        if not math.isfinite(_tail_budget_scale) or _tail_budget_scale <= 0:
-            raise ValueError('tail budget scale must be finite and positive')
-        if lattice_tail is None and _tail_budget_scale != 1.:
-            raise ValueError('tail budget scale requires lattice_tail')
-        if lattice_tail not in (None, 'leading', 'envelope', 'leading_radius'):
-            raise ValueError('unknown lattice_tail')
-        if lattice_tail is not None and (angular_cache != 'fixed' or estimator_scale is None):
-            raise ValueError('lattice_tail requires the fixed cached estimator')
-        if lattice_tail is not None and np.prod(self.bvkmesh) != 1:
-            raise ValueError('lattice_tail currently supports Gamma BvK only')
-        cache_modes = {'direct': 0, 'threshold': 1, 'fixed': 2, 'refine1': 3, 'refine2': 4}
-        if angular_cache not in cache_modes:
-            raise ValueError(f'unknown angular_cache: {angular_cache}')
-        cache_mode = cache_modes[angular_cache]
-        if aux_contraction and not cache_mode:
-            raise ValueError('aux_contraction requires a cached angular estimator')
-        if aux_contraction:
-            cache_mode += 4
-        if cache_mode and estimator_scale is None:
-            raise ValueError('cached angular estimators require estimator_scale')
-        if _screening_profile not in (None, 'setup', 'screen'):
-            raise ValueError('unknown screening profile')
-        if _screening_profile is not None and not cache_mode and estimator_scale is not None:
-            raise ValueError('screening profiles require legacy or cached screening')
-        if estimator_scale is not None:
-            estimator_scale = float(estimator_scale)
-            if not math.isfinite(estimator_scale) or estimator_scale <= 0:
-                raise ValueError('estimator_scale must be finite and positive')
-            if not math.isfinite(self.omega) or self.omega == 0:
-                raise ValueError('the experimental SR estimator requires nonzero omega')
         if self.bvkmesh_Ls is None:
             self.build()
 
@@ -673,44 +609,18 @@ class SRInt3c2eOpt:
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
         kern = libpbc.PBCsr_int3c2e_latsum23
-        estimator_args = []
-        cached_pool = profile_stats = None
-        if cache_mode:
-            kern = libpbc.PBCsr_int3c2e_latsum23_cached
-            kern.restype = ctypes.c_int
-            # Seven double-sized words per task, including persistent bra-row cutoff.
+        cached_pool = None
+        tail_budget = 0.
+        if bvk_ncells == 1 and self.omega != 0:
+            # Seven double-sized words, including the current bra-row cutoff.
             cached_pool = cp.empty((workers, POOL_SIZE, 7), dtype=np.float64)
-            profile_stats = cp.zeros(3, dtype=np.uint64)
-            profile_mode = {None: 0, 'setup': 1, 'screen': 2}[_screening_profile]
-            estimator_args = [ctypes.c_double(estimator_scale), ctypes.c_int(cache_mode),
-                              ctypes.c_int(profile_mode),
-                              ctypes.c_void_p(cached_pool.data.ptr),
-                              ctypes.c_void_p(profile_stats.data.ptr)]
-            if lattice_tail is not None:
-                # Absolute column sums bound reconstruction in the original AO
-                # tensor. Factor two covers the explicit transpose accumulation.
-                orbital_gain = float(cp.abs(cell.ctr_coeff).sum(axis=0).max().get())
-                aux_gain = float(cp.abs(auxcell.ctr_coeff).sum(axis=0).max().get())
-                gain = max(1., 2*orbital_gain**2*aux_gain)
-                # Research-only budget relaxation; never changes cell.precision,
-                # global images, overlap epsilon, or the old epsilon that seeds T.
-                tail_budget = _tail_budget_scale*min(cell.precision, auxcell.precision)/gain
-                self.tail_reconstruction_gain = gain
-                self.tail_native_budget = tail_budget
-                kern = libpbc.PBCsr_int3c2e_latsum23_tail
-                kern.restype = ctypes.c_int
-                estimator_args += [ctypes.c_int({'leading': 1, 'envelope': 2, 'leading_radius': 3}[lattice_tail]),
-                                   ctypes.c_double(tail_budget), ctypes.c_double(cell.vol)]
-        elif estimator_scale is not None:
-            kern = libpbc.PBCsr_int3c2e_latsum23_estimator
-            kern.restype = ctypes.c_int
-            estimator_args = [ctypes.c_double(estimator_scale)]
-        elif _screening_profile is not None:
-            kern = libpbc.PBCsr_int3c2e_latsum23_profile
-            kern.restype = ctypes.c_int
-            profile_stats = cp.zeros(3, dtype=np.uint64)
-            estimator_args = [ctypes.c_int({'setup': 1, 'screen': 2}[_screening_profile]),
-                              ctypes.c_void_p(profile_stats.data.ptr)]
+            # Absolute column sums transport native error through reconstruction;
+            # factor two covers transpose accumulation. The tested tail budget is
+            # 5*tau/G; this is distinct from the native estimator's 3x cushion.
+            orbital_gain = float(cp.abs(cell.ctr_coeff).sum(axis=0).max().get())
+            aux_gain = float(cp.abs(auxcell.ctr_coeff).sum(axis=0).max().get())
+            gain = max(1., 2*orbital_gain**2*aux_gain)
+            tail_budget = 5*min(cell.precision, auxcell.precision)/gain
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
             bas_ij_idx, shl_pair_offsets = bas_ij_batches[shl_pair_batch_id]
@@ -723,13 +633,7 @@ class SRInt3c2eOpt:
             aux_group = aux_groups[aux_batch_id]
             aux_ao_offset = aux_group.ao_range[0]
             naux = aux_group.ao_range[1] - aux_ao_offset
-            # Private benchmark mode returns [tasks, candidate images, survivors].
-            # Setup profile executes task scheduling/initialization only; screen
-            # profile additionally scans images, without evaluating any integrals.
-            if _screening_profile is None:
-                out = ndarray((nao_pair, bvk_ncells, naux), buffer=out)
-            else:
-                out = cp.zeros(1)
+            out = ndarray((nao_pair, bvk_ncells, naux), buffer=out)
             # The output buffer must be initialized because integral screening
             # based on SR integrals is performed in the kernel, and certain ~0
             # shell-tritets are not evaluated, leaving the output buffer untouched
@@ -761,14 +665,15 @@ class SRInt3c2eOpt:
                 ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
                 ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
                 ctypes.c_float(log_cutoff),
-                *estimator_args,
+                ctypes.c_void_p(cached_pool.data.ptr if cached_pool is not None else 0),
+                ctypes.c_double(tail_budget), ctypes.c_double(cell.vol),
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err != 0:
                 raise RuntimeError('fill_int3c2e kernel')
             # Keep cached_pool alive for every asynchronous kernel invocation.
             if cached_pool is not None:
                 assert cached_pool.shape == (workers, POOL_SIZE, 7)
-            return out if _screening_profile is None else profile_stats
+            return out
 
         return evaluate_j3c, bas_ij_batches, aux_offsets
 

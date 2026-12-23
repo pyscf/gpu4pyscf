@@ -20,9 +20,11 @@ This study separates three questions:
 3. **Filter:** how can the same model be evaluated cheaply inside the image loop?
 
 The selected candidate is a cached angular/radial model with a leading
-conditional-tail allowance and a per-bra-image cutoff. It is opt-in: the global
-image radius, overlap lists, production defaults and direct-contraction screen
-are unchanged. The formulas below are estimates unless explicitly stated
+conditional-tail allowance and a per-bra-image cutoff. This is now the default for Gamma SR tensor
+integrals, with a 5x internal budget. The global image radius and overlap lists
+are unchanged; non-Gamma/Coulomb calls and direct contractions retain their
+existing screening. The candidates below describe the study, not selectable
+production modes. The formulas below are estimates unless explicitly stated
 otherwise; continuum tails do not certify discrete-lattice errors.
 
 ## 1. Physical structure of an SR three-center integral
@@ -363,11 +365,12 @@ The four principal crystal schemes can now be read as combinations:
 | Leading T | Same fixed-cache model | `tau_native/T(epsilon0)` | Can explicit bra-boundary counting control accumulation cheaply? |
 | Continuum envelope | Same fixed-cache model | Solve `sum_j B_j(epsilon)<=tau_native` | Do self-consistency and wholly discarded rows matter? |
 
-`leading_radius` uses the leading-T threshold with the root-based filter;
-`leading` evaluates the same cached model with per-image `log1p`.
-`threshold`, `fixed`, `refine1`, `refine2`, and `direct` label angular controls,
-not five different lattice allowances. Gaussian-count/partition pilots are not
-exposed native modes.
+In the study, `leading_radius` used the root-based filter and `leading` the
+exact per-image logarithm. The angular controls were `threshold`, `fixed`,
+`refine1`, `refine2`, and `direct`. These selectors and all profiling modes have
+been removed from production: normal `sr_aux_e2`/`int3c2e_evaluator` calls use
+the selected Gamma SR algorithm automatically. The 3x estimator cushion and 5x
+tail budget are fixed implementation constants, not user-facing controls.
 
 The important observations are conceptual: auxiliary amplitude correction did
 not repair bra-image multiplicity; increasing an angular radius cannot repair
