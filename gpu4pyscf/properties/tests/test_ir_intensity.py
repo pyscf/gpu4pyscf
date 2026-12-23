@@ -17,6 +17,7 @@ import numpy as np
 import pyscf
 from pyscf import lib
 from pyscf.dft import rks as rks_cpu
+from pyscf.hessian import thermo
 from gpu4pyscf.dft import rks, uks
 from gpu4pyscf.properties import ir
 
@@ -121,6 +122,22 @@ class KnownValues(unittest.TestCase):
         qchem_intensity = np.array([69.334, 4.675, 47.943])
         assert np.allclose(freq, qchem_freq, rtol=1e-03)
         assert np.allclose(intensity, qchem_intensity, rtol=1e-02)
+
+    def test_rks_ecp_masses(self):
+        mol_ecp = pyscf.M(
+            atom=atom,
+            basis={'O': 'crenbl', 'H': 'def2-svp'},
+            ecp={'O': 'crenbl'},
+            verbose=0,
+        )
+        mf = rks.RKS(mol_ecp, xc='b3lyp').density_fit()
+        mf.kernel()
+        h = mf.Hessian()
+        freq, _ = ir.eval_ir_freq_intensity(mf, h)
+        ref = thermo.harmonic_analysis(
+            mol_ecp, h.de, imaginary_freq=False
+        )['freq_wavenumber']
+        assert np.allclose(freq.get(), ref, atol=1e-2)
 
     @unittest.skipIf(infrared is None, "Skipping test if pyscf.properties is not installed")
     def test_cpu(self):
