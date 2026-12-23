@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 import numpy as np
 import cupy as cp
 import pyscf
@@ -21,6 +22,7 @@ from pyscf.df.incore import aux_e2
 from gpu4pyscf.df import int3c2e_bdiv as int3c2e
 from gpu4pyscf.df.grad import rhf as df_rhf_grad
 from gpu4pyscf.df.grad import uhf as df_uhf_grad
+from gpu4pyscf.df.grad import tdrhf as df_tdrhf_grad
 from gpu4pyscf.df.grad.rhf import _jk_energy_per_atom
 from gpu4pyscf.lib.cupy_helper import tag_array
 
@@ -390,6 +392,32 @@ class KnownValues(unittest.TestCase):
         dm_uhf = np.array([.6*dm, .4*dm])
         ref = df_uhf_grad._jk_energy_per_atom(opt_ref, dm_uhf, hermi=1)
         grad = df_uhf_grad._jk_energy_per_atom(opt, dm_uhf, hermi=1)
+        assert abs(grad - ref).max() < 1e-8
+
+    # issue 1040
+    def test_low_avail_mem_jk_energy_per_atom(self):
+        aux = pyscf.df.addons.make_auxmol(mol_sph, auxbasis0)
+        opt = int3c2e.Int3c2eOpt(mol_sph, aux).build()
+        nao = mol_sph.nao
+        rng = np.random.default_rng(1040)
+        c = rng.standard_normal((nao, 4)) * .1
+        dm = c @ c.T
+
+        ref = df_rhf_grad._jk_energy_per_atom(opt, dm, hermi=1)
+        with mock.patch.object(df_rhf_grad, 'get_avail_mem', return_value=0):
+            grad = df_rhf_grad._jk_energy_per_atom(opt, dm, hermi=1)
+        assert abs(grad - ref).max() < 1e-8
+
+        dm_uhf = np.array([.6 * dm, .4 * dm])
+        ref = df_uhf_grad._jk_energy_per_atom(opt, dm_uhf, hermi=1)
+        with mock.patch.object(df_uhf_grad, 'get_avail_mem', return_value=0):
+            grad = df_uhf_grad._jk_energy_per_atom(opt, dm_uhf, hermi=1)
+        assert abs(grad - ref).max() < 1e-8
+
+        dm_td = np.array([dm, .5 * dm])
+        ref = df_tdrhf_grad._jk_energy_per_atom(opt, dm_td, j_factor=[1., 1.], k_factor=[.5, .5], hermi=1)
+        with mock.patch.object(df_tdrhf_grad, 'get_avail_mem', return_value=0):
+            grad = df_tdrhf_grad._jk_energy_per_atom(opt, dm_td, j_factor=[1., 1.], k_factor=[.5, .5], hermi=1)
         assert abs(grad - ref).max() < 1e-8
 
     @unittest.skipIf(not cpu_has_only_dfj_grad, 'needs PySCF >= 2.13')
