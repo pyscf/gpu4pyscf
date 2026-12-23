@@ -761,3 +761,27 @@ def test_recontraction_gather_empty_pairs():
             if empty:
                 int3c2e._recontract_cderi_gpu(out, cp.empty((0, 7), dtype=dtype), *gather)
                 np.testing.assert_array_equal(out.get(), 0.)
+
+def test_sr_tail_screen_accuracy():
+    # Exercise the production default, including auxiliary-s contraction and
+    # the non-Gamma compatibility path. References converge in precision.
+    cell = pgto.Cell(atom='He 0 0 0; He 1.2 .7 .3', a=np.eye(3)*7,
+                    unit='Bohr', basis=[[0, [.7, 1.]], [1, [.5, 1.]]],
+                    precision=1e-9, verbose=0).build()
+    aux = cell.copy()
+    aux.basis = [[0, [.3, .7], [1.2, .3]], [1, [.6, 1.]], [2, [.7, 1.]]]
+    aux.build()
+    for omega in (.1, .3):
+        for kmesh in ([1, 1, 1], [2, 1, 1]):
+            kpts = None if kmesh == [1, 1, 1] else cell.make_kpts(kmesh)
+            references = []
+            for precision in (1e-12, 1e-13):
+                c, a = cell.copy(), aux.copy()
+                c.precision = a.precision = precision
+                c.build(False, False); a.build(False, False)
+                references.append(sr_aux_e2(c, a, omega, kpts, kmesh))
+            delta = float(cp.max(cp.abs(references[0]-references[1])).get())
+            actual = sr_aux_e2(cell, aux, omega, kpts, kmesh)
+            error = float(cp.max(cp.abs(actual-references[1])).get())
+            assert delta < .1*cell.precision, (omega, kmesh, delta)
+            assert error+delta <= cell.precision, (omega, kmesh, error, delta)

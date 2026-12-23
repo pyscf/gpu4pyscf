@@ -70,7 +70,9 @@ SHM_SIZE = __config__.shm_size - 1024
 def sr_aux_e2(cell, auxcell, omega, kpts=None, bvkmesh=None, j_only=False):
     r'''
     Short-range 3-center integrals (ij|k). The auxiliary basis functions are
-    placed at the second electron.
+    placed at the second electron. Gamma SR integrals use cached radial cutoffs
+    with a reconstruction-aware leading-tail budget. Other BvK meshes retain
+    their existing screening.
     '''
     from gpu4pyscf.pbc.df.rsdf_builder import _unpack_cderi_v2
     input_kpts = kpts
@@ -552,6 +554,9 @@ class SRInt3c2eOpt:
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
         aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
         Pair recontraction is set up separately with _pair_recontraction_info.
+        Gamma SR screening uses fixed cached angular factors, an auxiliary-s
+        contraction allowance and the leading-tail budget. Non-Gamma/Coulomb
+        and direct contractions retain their existing screening.
         '''
         if self.bvkmesh_Ls is None:
             self.build()
@@ -604,6 +609,18 @@ class SRInt3c2eOpt:
         img_idx = cp.asarray(self.img_idx)
         img_offsets = cp.asarray(self.img_offsets)
         kern = libpbc.PBCsr_int3c2e_latsum23
+        cached_pool = None
+        tail_budget = 0.
+        if bvk_ncells == 1 and self.omega != 0:
+            # Seven double-sized words, including the current bra-row cutoff.
+            cached_pool = cp.empty((workers, POOL_SIZE, 7), dtype=np.float64)
+            # Absolute column sums transport native error through reconstruction;
+            # factor two covers transpose accumulation. The tested tail budget is
+            # 5*tau/G; this is distinct from the native estimator's 3x cushion.
+            orbital_gain = float(cp.abs(cell.ctr_coeff).sum(axis=0).max().get())
+            aux_gain = float(cp.abs(auxcell.ctr_coeff).sum(axis=0).max().get())
+            gain = max(1., 2*orbital_gain**2*aux_gain)
+            tail_budget = 5*min(cell.precision, auxcell.precision)/gain
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
             bas_ij_idx, shl_pair_offsets = bas_ij_batches[shl_pair_batch_id]
@@ -648,9 +665,14 @@ class SRInt3c2eOpt:
                 ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
                 ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
                 ctypes.c_float(log_cutoff),
+                ctypes.c_void_p(cached_pool.data.ptr if cached_pool is not None else 0),
+                ctypes.c_double(tail_budget), ctypes.c_double(cell.vol),
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err != 0:
                 raise RuntimeError('fill_int3c2e kernel')
+            # Keep cached_pool alive for every asynchronous kernel invocation.
+            if cached_pool is not None:
+                assert cached_pool.shape == (workers, POOL_SIZE, 7)
             return out
 
         return evaluate_j3c, bas_ij_batches, aux_offsets

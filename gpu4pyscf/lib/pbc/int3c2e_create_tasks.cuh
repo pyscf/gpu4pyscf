@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include "gpu_compat.h"
 #include "warp_size.h"
+#include "sr_int3c2e_estimator.cuh"
 
 #define THREADS         256
 #define LMAX            4
@@ -44,6 +45,76 @@ typedef struct {
     float yiyk;
     float zizk;
 } ShellTripletTaskInfo;
+
+// Leading-tail setup inputs. Keep the shared 16-word task ABI unchanged;
+// derivative and direct-contraction kernels continue to use the legacy screen.
+struct SRInt3c2eScreen {
+    const uint32_t *bas_ij_idx;
+    const float *exps, *coefs;
+    int li, lj, lk;
+    double omega, log_cutoff, tail_budget, volume;
+};
+
+// Sum conditional auxiliary tails over the SAME overlap-retained bra images.
+// Gamma only for now; there is no dense AO-pair threshold table.
+__device__ inline
+double conditional_tail_sum(const ShellTripletTaskInfo &t, const SRCachedEstimator &e,
+                            double logeps, PBCIntEnvVars &envs, const int *img_idx,
+                            double volume)
+{
+    constexpr double pi = 3.14159265358979323846;
+    double sum = 0.;
+    for (int j=0; j<t.nimgs_j; ++j) {
+        int img = img_idx[t.img_j_offset+j];
+        // Match the image loop's single-precision translated bra distance.
+        float x = t.xjxi+envs.img_coords[img*3];
+        float y = t.yjyi+envs.img_coords[img*3+1];
+        float z = t.zjzi+envs.img_coords[img*3+2];
+        float d2 = x*x+y*y+z*z;
+        double logamp = e.log_amplitude-e.mu*d2;
+        double r2 = SRConditionalTail::radius2(logamp,logeps,e.theta,e.gamma);
+        sum += 2*pi*sqrt(r2)/(volume*e.theta);
+    }
+    return sum;
+}
+
+// Cached angular work is performed once per shell task, never per image/chunk.
+__device__ inline
+void initialize_cached_sr(SRCachedEstimator *cached, ShellTripletTaskInfo *tasks,
+                          int ntasks, PBCIntEnvVars &envs, const SRInt3c2eScreen &screen,
+                          const int *img_idx)
+{
+    setup_context();
+    int bvk_nbas = envs.nbas * envs.bvk_ncells;
+    for (int id=threadIdx_x; id<ntasks; id+=THREADS) {
+        ShellTripletTaskInfo t = tasks[id];
+        uint32_t ij = screen.bas_ij_idx[t.pair_ij];
+        int i = ij/bvk_nbas, j = ij%bvk_nbas, k = t.ksh;
+        double a=screen.exps[i], b=screen.exps[j], c=screen.exps[k];
+        double ci=screen.coefs[i], cj=screen.coefs[j], ck=screen.coefs[k];
+        int nprim=envs.bas[k*BAS_SLOTS+NPRIM_OF];
+        if (screen.lk == 0 && nprim > 1) {
+            const double *exps=envs.env+envs.bas[k*BAS_SLOTS+PTR_EXP];
+            const double *coeffs=envs.env+envs.bas[k*BAS_SLOTS+PTR_COEFF];
+            c=exps[0];
+            for (int n=1; n<nprim; ++n) c=fmin(c,exps[n]);
+            // Undo s normalization: make() applies it to the radial coefficient.
+            ck=SRInt3c2eEstimator::aux_s_coefficient(a+b,screen.omega,c,
+                exps,coeffs,nprim,sqrt(4*3.14159265358979323846));
+        }
+        auto e = SRInt3c2eEstimator::make(a,b,c,ci,cj,ck,
+                    screen.li,screen.lj,screen.lk,screen.omega);
+        double dref = sqrt(double(t.xjxi)*t.xjxi+double(t.yjyi)*t.yjyi+double(t.zjzi)*t.zjzi);
+        double log_a = e.cached_log_angular(screen.li,screen.lj,screen.lk,screen.omega,dref);
+        cached[id] = {e.mu,e.theta,e.gamma,e.log_k+log_a,screen.log_cutoff,0.,-1};
+        // The old epsilon seeds T but neither caps it nor supplies another S0.
+        double mult = conditional_tail_sum(t,cached[id],screen.log_cutoff,envs,
+                                          img_idx,screen.volume);
+        cached[id].log_cutoff = mult > 0. ? log(screen.tail_budget)-log(mult)
+                                          : cached[id].log_amplitude+1.;
+    }
+    __syncthreads();
+}
 
 // np.where(threads_mask)[0]
 __device__ inline
@@ -255,7 +326,8 @@ void _select_sub_ijk(uint32_t *sub_task_idx, int &num_sub_tasks,
 __device__ inline
 void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
                        int num_ijk_tasks, ShellTripletTaskInfo *ijk_tasks_info,
-                       PBCIntEnvVars &envs, int *sp_img_idx)
+                       PBCIntEnvVars &envs, int *sp_img_idx,
+                       SRCachedEstimator *cached = nullptr)
 {
     setup_context();
     int thread_id = threadIdx_x;
@@ -275,6 +347,11 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
     float xjxi, yjyi, zjzi;
     float xixk, yiyk, zizk;
     uint32_t img0;
+    SRCachedEstimator cached_estimator;
+    const bool use_row_cutoff = cached != nullptr;
+    int previous_jL = -1;
+    float bra_x = 0.f, bra_y = 0.f, bra_z = 0.f, bra_d2 = 0.f;
+    double row_cutoff2 = 0.;
     while (1) {
         if (img_count == MAX_IMGS_PER_TASK || remaining_imgs <= 0) {
             if (task_id < 0) { // the first iteration, nothing needs to be updated
@@ -288,6 +365,7 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
             if (task_id >= num_ijk_tasks) break;
 
             img_count = 0;
+            previous_jL = -1; // coordinates must be reloaded for each task
             ijk_id = rem_task_idx[task_id];
             ShellTripletTaskInfo cur_task = ijk_tasks_info[ijk_id];
             remaining_imgs = cur_task.remaining_imgs;
@@ -303,6 +381,8 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
             xixk = cur_task.xixk;
             yiyk = cur_task.yiyk;
             zizk = cur_task.zizk;
+            if (cached != nullptr) cached_estimator = cached[ijk_id];
+
         }
 
         remaining_imgs--;
@@ -312,35 +392,48 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
         float xixkL = xixk - img_coords[kL*3+0];
         float yiykL = yiyk - img_coords[kL*3+1];
         float zizkL = zizk - img_coords[kL*3+2];
-        float xjLxi = xjxi + img_coords[jL*3+0];
-        float yjLyi = yjyi + img_coords[jL*3+1];
-        float zjLzi = zjzi + img_coords[jL*3+2];
-        float rr_ij = xjLxi * xjLxi + yjLyi * yjLyi + zjLzi * zjLzi;
+        float xjLxi, yjLyi, zjLzi, rr_ij;
+        if (use_row_cutoff) {
+            if (jL != previous_jL) {
+                bra_x = xjxi + img_coords[jL*3+0];
+                bra_y = yjyi + img_coords[jL*3+1];
+                bra_z = zjzi + img_coords[jL*3+2];
+                bra_d2 = bra_x*bra_x + bra_y*bra_y + bra_z*bra_z;
+                if (cached_estimator.row_image != jL) {
+                    cached_estimator.row_cutoff2 = SRConditionalTail::cutoff_upper2(
+                        cached_estimator.log_amplitude-cached_estimator.mu*bra_d2,
+                        cached_estimator.log_cutoff, cached_estimator.theta,
+                        cached_estimator.gamma);
+                    cached_estimator.row_image = jL;
+                    // Keep the current row across image-pool refills, without
+                    // an O(tasks*images) table or any change to the task ABI.
+                    cached[ijk_id].row_cutoff2 = cached_estimator.row_cutoff2;
+                    cached[ijk_id].row_image = jL;
+                }
+                row_cutoff2 = cached_estimator.row_cutoff2;
+                previous_jL = jL;
+            }
+            if (row_cutoff2 < 0.) {
+                remaining_imgs -= kL; // skip the rest of this wholly rejected row
+                continue;
+            }
+            xjLxi = bra_x; yjLyi = bra_y; zjLzi = bra_z; rr_ij = bra_d2;
+        } else {
+            xjLxi = xjxi + img_coords[jL*3+0];
+            yjLyi = yjyi + img_coords[jL*3+1];
+            zjLzi = zjzi + img_coords[jL*3+2];
+            rr_ij = xjLxi*xjLxi + yjLyi*yjLyi + zjLzi*zjLzi;
+        }
         float theta_ij_rr = theta_ij * rr_ij;
         float xijk = xjLxi * aj_aij + xixkL;
         float yijk = yjLyi * aj_aij + yiykL;
         float zijk = zjLzi * aj_aij + zizkL;
         float rr = xijk * xijk + yijk * yijk + zijk * zijk;
         float theta_rr = theta * rr + theta_ij_rr;
-        //if (theta_rr < REMOTE_THRESHOLD) {
-        //    // theta*rr ~ log_cutoff would be the largest rr we need to consider
-        //    // dri_fac and drj_fac at this rr would be the upper limit of the
-        //    // contribution from these factors.
-        //    // The approx value of dri_fac and drj_fac are estimated and
-        //    // cached in the ijk_tasks_info
-        //    float rt_aij = omega_aij * sqrtf(rr);
-        //    float dr = sqrtf(rr_ij);
-        //    float dri = aj_aij * dr + rt_aij;
-        //    float drj = ai_aij * dr + rt_aij;
-        //    float dri_fac = .5f*li * logf(dri*dri + li*u + 1e-9f);
-        //    float drj_fac = .5f*lj * logf(drj*drj + lj*u + 1e-9f);
-        //    float estimator = dri_fac + drj_fac - theta_rr;
-        //    if (estimator > log_cutoff) {
-        //        img_pool[img_count*POOL_SIZE+task_id] = jL * nimgs + kL;
-        //        img_count++;
-        //    }
-        //}
-        if (theta_rr < theta_rr_threshold) {
+        // Non-Gamma/Coulomb and direct-contraction callers keep their screen.
+        bool keep = use_row_cutoff ? !(double(rr) > row_cutoff2)
+                                   : theta_rr < theta_rr_threshold;
+        if (keep) {
             img_pool[ijk_id+POOL_SIZE*img_count] = jL * nimgs + kL;
             img_count++;
         }
