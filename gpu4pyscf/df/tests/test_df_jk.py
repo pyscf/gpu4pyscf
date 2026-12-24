@@ -246,6 +246,32 @@ class SmallMetricAndResponse(unittest.TestCase):
     def setUp(self):
         self.mol = pyscf.M(atom='H .1 0 0; H -.1 .2 .8', basis='6-31g', verbose=0)
 
+    def test_jk_low_driver_memory(self):
+        dfobj = DF(self.mol, 'weigend').build()
+        rng = np.random.default_rng(3)
+        left, right = cp.asarray(rng.random((2, 3, self.mol.nao, 2)))
+        factors = ((left, None), (left, right), (left[0], right), (left, right[0]))
+        for mode, (factor_l, factor_r) in enumerate(factors):
+            right_for_dm = factor_l if factor_r is None else factor_r
+            dm = factor_l @ right_for_dm.swapaxes(-1, -2)
+            dm = tag_array(dm, factor_l=factor_l, factor_r=factor_r)
+            refj, refk = dfobj.get_jk(dm, hermi=0)
+            with self.subTest(mode=mode):
+                with lib.temporary_env(df_jk, get_avail_mem=lambda **kw: 0):
+                    vj, vk = dfobj.get_jk(dm, hermi=0)
+                    cp.testing.assert_allclose(vj, refj, atol=1e-12, rtol=0)
+                    cp.testing.assert_allclose(vk, refk, atol=1e-12, rtol=0)
+
+    def test_jk_empty_batch(self):
+        dfobj = DF(self.mol, 'weigend')
+        dm = cp.empty((0, self.mol.nao, self.mol.nao))
+        for with_j, with_k in ((True, True), (True, False), (False, True)):
+            with self.subTest(with_j=with_j, with_k=with_k):
+                vj, vk = df_jk.get_jk(dfobj, dm, with_j=with_j, with_k=with_k)
+                self.assertIs(vj, dm if with_j else None)
+                self.assertIs(vk, dm if with_k else None)
+        self.assertIsNone(dfobj._cderi)
+
     def test_mixed_exchange_ratio_limit(self):
         mf = gpu_scf.RHF(self.mol).density_fit(auxbasis='weigend')
         dm = cp.eye(self.mol.nao)
