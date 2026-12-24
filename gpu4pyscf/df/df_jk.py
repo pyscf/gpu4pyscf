@@ -503,6 +503,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     '''
     get jk with density fitting
     '''
+    if getattr(dms, 'size', 1) == 0:
+        return (dms if with_j else None), (dms if with_k else None)
+
     log = logger.new_logger(dfobj.mol, dfobj.verbose)
     t1 = t0 = log.init_timer()
     if dfobj._cderi is None:
@@ -565,8 +568,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             dm_batch_size = int(mem_avail * 0.6 / (blksize*nao*nocc * 8))
             if dm_factor_mode == 1:
                 dm_batch_size = dm_batch_size // 2
-            dm_batch_size = min(dm_batch_size, n_dm)
-            assert dm_batch_size > 0
+            # The memory pool may still have room for a batch.
+            dm_batch_size = min(max(dm_batch_size, 1), n_dm)
             log.debug1('blksize=%d, dm_batch_size=%d', blksize, dm_batch_size)
 
             if dm_factor_mode == 0:
