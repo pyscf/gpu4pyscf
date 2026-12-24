@@ -185,9 +185,9 @@ class ROHF(hf.RHF):
 # To Get orbital energy in get_occ, we saved alpha and beta fock, because
 # Roothaan effective Fock cannot provide correct orbital energy with `eig`
 # TODO, check other treatment  J. Chem. Phys. 133, 141102
-        focka = h1e + vhf[0]
-        fockb = h1e + vhf[1]
-        f = get_roothaan_fock((focka,fockb), dm, s1e)
+        fock_ab = h1e + (cupy.stack(vhf) if isinstance(vhf, (tuple, list)) else vhf)
+        focka, fockb = fock_ab
+        f = get_roothaan_fock((focka, fockb), dm, s1e)
         if cycle < 0 and diis is None:  # Not inside the SCF iteration
             return f
 
@@ -199,8 +199,12 @@ class ROHF(hf.RHF):
         dm_tot = dm[0] + dm[1]
         if damp_factor is not None:
             raise NotImplementedError('ROHF Fock-damping')
+        # Pass spin-resolved Fock matrices for ODA directional derivatives.
         if diis and cycle >= diis_start_cycle:
-            f = diis.update(s1e, dm_tot, f, self, h1e, vhf, f_prev=fock_last)
+            oda = dict(oda_dm=dm, oda_fock=fock_ab) if getattr(diis, 'needs_spin_fock', False) else {}
+            f = diis.update(s1e, dm_tot, f, self, h1e, vhf, f_prev=fock_last, **oda)
+        elif diis and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
+            diis.record_raw_fock(dm_tot, f, self, h1e, vhf, oda_dm=dm, oda_fock=fock_ab)
 
         if level_shift_factor is None:
             level_shift_factor = self.level_shift
@@ -257,6 +261,8 @@ class ROHF(hf.RHF):
 
 class HF1e(ROHF):
     def kernel(self, *args):
+        from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+        _validate_direct_odiis_entry(self)
         logger.info(self, '\n')
         logger.info(self, '******** 1 electron system ********')
         h = self.get_hcore()

@@ -17,6 +17,9 @@ from .hf_lowmem import RHF as LRHF
 from .uhf import UHF
 from .ghf import GHF
 from .rohf import ROHF
+from .odiis import ODIIS, ODIIS_SCF, odiis
+from .ssscf_fast import SSSCF_FAST, ssscf_fast
+from .ssscf import SSSCF, ssscf
 from . import dispersion
 
 def HF(mol, *args):

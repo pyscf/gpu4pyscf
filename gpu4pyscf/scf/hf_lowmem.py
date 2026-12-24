@@ -33,6 +33,8 @@ __all__ = [
 
 def kernel(mf, dm0=None, conv_tol=1e-10, conv_tol_grad=None,
           dump_chk=True, callback=None, conv_check=True, **kwargs):
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     mol = mf.mol
     verbose = mf.verbose
     log = logger.new_logger(mol, verbose)

@@ -45,6 +45,8 @@ def get_jk(mol, dm, hermi=1):
 
 def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
            dump_chk=True, dm0=None, callback=None, conv_check=True, **kwargs):
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     conv_tol = mf.conv_tol
     mol = mf.mol
     verbose = mf.verbose

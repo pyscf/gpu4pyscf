@@ -167,6 +167,62 @@ def get_hcore(mol):
         h += get_ecp(mol)
     return h
 
+def _is_s_orthonormal_corth(corth, s1e):
+    """Check whether an external orthogonalizer matches the current overlap."""
+    if s1e.ndim not in (2, 3) or corth.shape[:-1] != s1e.shape[:-1]:
+        return False
+    nao, nmo = corth.shape[-2:]
+    if not 0 < nmo <= nao:
+        return False
+    if s1e.ndim == 2:
+        tol = min(3 * np.sqrt(max(np.finfo(corth.dtype).eps, np.finfo(s1e.dtype).eps)), 1e-2)
+        gram = sandwich_dot(s1e, corth)
+        err = float(cupy.max(cupy.abs(gram - cupy.eye(nmo))))
+        return bool(err <= tol)
+
+    max_nmo = 0
+    for ck, sk in zip(corth, s1e):
+        nonzero = np.flatnonzero(cupy.asnumpy(cupy.any(cupy.asarray(ck) != 0, axis=0)))
+        if not nonzero.size or not _is_s_orthonormal_corth(ck[:, :nonzero[-1] + 1], sk):
+            return False
+        max_nmo = max(max_nmo, int(nonzero[-1] + 1))
+    return max_nmo == nmo
+
+
+def _refresh_diis_corth(mf_diis, x_orth, s1e):
+    """Preserve a valid external orthogonalizer; reset DIIS if the overlap changed."""
+    if not isinstance(mf_diis, diis.CDIIS):
+        return
+    if mf_diis.Corth is not None:
+        if _is_s_orthonormal_corth(mf_diis.Corth, s1e):
+            if mf_diis._corth_id is not None and id(mf_diis.Corth) != mf_diis._corth_id:
+                mf_diis._on_corth_change()
+                mf_diis._corth_id = id(mf_diis.Corth)
+            return
+        mf_diis.reset()
+    x_arr = stack_with_padding(x_orth) if isinstance(x_orth, list) else cupy.array(x_orth, copy=True)
+    mf_diis.Corth = x_arr
+    mf_diis._corth_id = id(x_arr)
+
+
+_ORIG_SCF_DIIS_SPACE = hf_cpu.SCF.diis_space
+
+
+def _has_custom_diis_space(mf):
+    """Return True when ``diis_space`` was explicitly configured by the caller."""
+    if 'diis_space' in mf.__dict__:
+        return True
+    from pyscf import __config__ as pyscf_config
+    if hasattr(pyscf_config, 'scf_hf_SCF_diis_space') or hasattr(__config__, 'scf_hf_SCF_diis_space'):
+        return True
+    for cls in type(mf).__mro__:
+        if cls is SCF:
+            return SCF.diis_space != _ORIG_SCF_DIIS_SPACE
+        if 'diis_space' in cls.__dict__:
+            return True
+    return False
+
+
 def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
              diis_start_cycle=None, level_shift_factor=None, damp_factor=None,
              fock_last=None):
@@ -186,10 +242,14 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         diis_start_cycle = mf.diis_start_cycle
     if damp_factor is None:
         damp_factor = mf.damp
+    f_raw = f
     if damp_factor is not None and 0 <= cycle < diis_start_cycle-1 and fock_last is not None:
         f = damping(f, fock_last, damp_factor)
     if diis is not None and cycle >= diis_start_cycle:
         f = diis.update(s1e, dm, f, mf, h1e, vhf, f_prev=fock_last)
+    elif diis is not None and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
+        diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
+    f_raw = None
 
     if level_shift_factor is None:
         level_shift_factor = mf.level_shift
@@ -216,6 +276,26 @@ def energy_elec(mf, dm=None, h1e=None, vhf=None):
     logger.debug(mf, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s', e1, e2, ecoul, exx)
     return e1+e2, e2
 
+def _normalize_init_dm(mf, dm0):
+    """Ensure C-contiguous spin layout and preserve orbital tags on ``dm0``."""
+    dm = dm0 if (isinstance(dm0, cupy.ndarray) and dm0.flags.c_contiguous) else cupy.asarray(dm0, order='C')
+    split = dm.ndim == 2 and (mf.istype('UHF') or mf.istype('ROHF'))
+    if split:
+        dm = cupy.repeat(dm[None] * .5, 2, axis=0)
+    elif dm is dm0:
+        return dm
+    if hasattr(dm0, 'mo_coeff') and hasattr(dm0, 'mo_occ'):
+        c = cupy.asarray(dm0.mo_coeff)
+        occ = cupy.asarray(dm0.mo_occ)
+        if split:
+            if c.ndim != 2 or occ.ndim != 1:
+                return dm
+            c = cupy.stack((c, c))
+            occ = cupy.repeat(occ[None] * .5, 2, axis=0)
+        dm = tag_array(dm, mo_coeff=c, mo_occ=occ)
+    return dm
+
+
 def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
            dump_chk=True, dm0=None, callback=None, conv_check=True, **kwargs):
     conv_tol = mf.conv_tol
@@ -231,17 +311,8 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         dm0 = mf.get_init_guess(mol, mf.init_guess)
         t1 = log.timer_debug1('generating initial guess', *t1)
 
-    if hasattr(dm0, 'mo_coeff') and hasattr(dm0, 'mo_occ'):
-        mo_coeff = cupy.asarray(dm0.mo_coeff)
-        mo_occ = cupy.asarray(dm0.mo_occ)
-        dm0 = cupy.asarray(dm0, order='C')
-        dm0 = tag_array(dm0, mo_occ=mo_occ, mo_coeff=mo_coeff)
-    else:
-        dm0 = cupy.asarray(dm0, order='C')
-
-    assert isinstance(dm0, cupy.ndarray)
-
-    dm, dm0 = dm0, None
+    dm = _normalize_init_dm(mf, dm0)
+    dm0 = None
     # Call get_veff before get_hcore. In PBC, the initialization for
     # two-electron integrals can be reused by get_hcore, avoiding redundant
     # initialization.
@@ -265,19 +336,28 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
 
     if isinstance(mf.diis, lib.diis.DIIS):
         mf_diis = mf.diis
+        _refresh_diis_corth(mf_diis, x_orth, s1e)
     elif mf.diis:
         assert issubclass(mf.DIIS, lib.diis.DIIS)
         mf_diis = mf.DIIS(mf, mf.diis_file)
-        mf_diis.space = mf.diis_space
+        has_custom_space = _has_custom_diis_space(mf)
+        if has_custom_space or not hasattr(mf_diis, 'default_space'):
+            mf_diis.space = mf.diis_space
+            if has_custom_space and hasattr(mf_diis, '_auto_space'):
+                mf_diis._auto_space = False
         mf_diis.rollback = mf.diis_space_rollback
         mf_diis.damp = mf.diis_damp
         # CDIIS just require a C that's orthonormal (C.T@S@C==I), and X satisfies that.
         if isinstance(x_orth, list): # k point
             mf_diis.Corth = stack_with_padding(x_orth)
+        elif callable(callback) or callable(mf.check_convergence):
+            mf_diis.Corth = cupy.array(x_orth, copy=True)
         else:
             mf_diis.Corth = cupy.asarray(x_orth)
     else:
         mf_diis = None
+    if hasattr(mf_diis, 'begin_trajectory'):
+        mf_diis.begin_trajectory(float(e_tot))
 
     dump_chk = dump_chk and mf.chkfile is not None
     if dump_chk:
@@ -293,6 +373,8 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         dm_last = dm
         last_hf_e = e_tot
 
+        if hasattr(mf_diis, 'begin_trajectory'):
+            mf_diis._e_curr = float(e_tot)
         fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis, fock_last=fock_last)
         t1 = log.timer_debug1('DIIS', *t0)
         mo_energy, mo_coeff = mf.eig(fock, s1e, x=x_orth)
@@ -402,6 +484,8 @@ def energy_tot(mf, dm=None, h1e=None, vhf=None):
     return e_tot
 
 def scf(mf, dm0=None, **kwargs):
+    from gpu4pyscf.scf.odiis import _validate_direct_odiis_entry
+    _validate_direct_odiis_entry(mf)
     cput0 = logger.init_timer(mf)
 
     mf.dump_flags()
@@ -859,6 +943,7 @@ def _init_guess_by_qchem_sad(mol, mf_template, uhf_for_atom=False, high_spin=Tru
             mf_atom = mf_atom.undo_solvent()
 
         mf_atom = mf_atom.reset(mol_atom)
+        mf_atom.chkfile = None
 
         mf_atom.kernel()
 
@@ -1227,7 +1312,9 @@ class SCF(pyscf_lib.StreamObject):
         elif self.diis:
             log.info('DIIS = %s', self.DIIS)
             log.info('diis_start_cycle = %d', self.diis_start_cycle)
-            log.info('diis_space = %d', self.diis_space)
+            diis_space = (self.diis_space if _has_custom_diis_space(self)
+                          else getattr(self.DIIS, 'default_space', self.diis_space))
+            log.info('diis_space = %d', diis_space)
             log.info('diis_damp = %g', self.diis_damp)
         else:
             log.info('DIIS disabled')

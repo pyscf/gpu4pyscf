@@ -95,6 +95,7 @@ class DIIS(object):
     '''
 
     incore = getattr(__config__, 'lib_diis_DIIS_incore', True)
+    real_coeff = False
 
     def __init__(self, dev=None, filename=None, incore=None):
         '''
@@ -138,7 +139,7 @@ class DIIS(object):
         x = x.ravel()
 
         if len(self._bookkeep) >= self.space:
-            self._bookkeep = self._bookkeep[1-self.space:]
+            del self._bookkeep[:len(self._bookkeep) - self.space + 1]
 
         if self._err_vec_touched:
             self._bookkeep.append(self._head)
@@ -193,19 +194,28 @@ class DIIS(object):
         self.push_vec(x)
 
         nd = self.get_num_vec()
-        if nd < self.min_space:
+        if nd == 0:
             return x
 
         dt = self.get_err_vec(self._head-1)
         if self._H is None:
             self._H = np.zeros((self.space+1,self.space+1), dt.dtype)
             self._H[0,1:] = self._H[1:,0] = 1
+        elif (np.iscomplexobj(dt) != np.iscomplexobj(self._H) or
+              np.iscomplexobj(x) != np.iscomplexobj(self.get_vec(0))):
+            raise TypeError('DIIS vector dtype changed between real and complex; call reset() first')
         for i in range(nd):
             dti = self.get_err_vec(i)
             tmp = cupy.asnumpy(dt.conj().dot(dti))
             self._H[self._head,i+1] = tmp
             self._H[i+1,self._head] = tmp.conjugate()
         dt = None
+
+        if nd < self.min_space:
+            if self._xprev is not None:
+                self._xprev = x.ravel()
+                self._store('xprev', self._xprev)
+            return x
 
         if self._xprev is None:
             xnew = cupy.asarray(self.extrapolate(nd))
@@ -223,6 +233,8 @@ class DIIS(object):
             raise RuntimeError('No vector found in DIIS object.')
 
         h = self._H[:nd+1,:nd+1]
+        if self.real_coeff:
+            h = h.real
         g = np.zeros(nd+1, h.dtype)
         g[0] = 1
 
@@ -239,7 +251,10 @@ class DIIS(object):
                 raise e
         logger.debug1(self, 'diis-c %s', c)
 
-        xnew = 0.
-        for i, ci in enumerate(c[1:]):
-            xnew += self.get_vec(i) * ci
+        return self._combine(c[1:])
+
+    def _combine(self, c):
+        xnew = self.get_vec(0) * c[0]
+        for i in range(1, len(c)):
+            xnew += self.get_vec(i) * c[i]
         return xnew

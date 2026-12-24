@@ -86,6 +86,7 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
         diis_start_cycle = mf.diis_start_cycle
     if damp_factor is None:
         damp_factor = mf.damp
+    f_raw = f
     if damp_factor is not None and 0 <= cycle < diis_start_cycle-1 and fock_last is not None:
         if isinstance(damp_factor, (tuple, list, np.ndarray)):
             dampa, dampb = damp_factor
@@ -95,6 +96,9 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
                           asarray(damping(f[1], fock_last[1], dampb))))
     if diis and cycle >= diis_start_cycle:
         f = diis.update(s1e, dm, f, mf, h1e, vhf, f_prev=fock_last)
+    elif diis and 0 <= cycle < diis_start_cycle and hasattr(diis, 'record_raw_fock'):
+        diis.record_raw_fock(dm, f_raw, mf, h1e, vhf)
+    f_raw = None
 
     if level_shift_factor is None:
         level_shift_factor = mf.level_shift
@@ -271,36 +275,31 @@ class UHF(hf.SCF):
         nmo = len(e_idx_a)
         n_a, n_b = self.nelec
 
-        if n_a < nmo and n_b < nmo:
-            homo = homo_a = mo_energy[0, e_idx_a[n_a-1]].item()
-            homo_b = None
-            if n_b > 0:
-                homo_b = mo_energy[1, e_idx_b[n_b-1]].item()
-                homo = max(homo, homo_b)
-            lumo = lumo_b = mo_energy[1, e_idx_b[n_b]].item()
-            lumo_a = None
-            if n_a < nmo:
-                lumo_a = mo_energy[0, e_idx_a[n_a]].item()
-                lumo = min(lumo, lumo_a)
+        if n_a > nmo or n_b > nmo:
+            raise RuntimeError('Failed to assign mo_occ. '
+                               f'nelec ({n_a}, {n_b}) > Nmo ({nmo})')
+        elif (n_a > 0 or n_b > 0) and (n_a < nmo or n_b < nmo):
+            homo_a = mo_energy[0, e_idx_a[n_a-1]].item() if n_a > 0 else None
+            homo_b = mo_energy[1, e_idx_b[n_b-1]].item() if n_b > 0 else None
+            lumo_a = mo_energy[0, e_idx_a[n_a]].item() if n_a < nmo else None
+            lumo_b = mo_energy[1, e_idx_b[n_b]].item() if n_b < nmo else None
+            homo = max(x for x in (homo_a, homo_b) if x is not None)
+            lumo = min(x for x in (lumo_a, lumo_b) if x is not None)
             gap = (lumo - homo) * HARTREE2EV
             self.scf_summary['gap'] = gap
             if self.verbose >= logger.INFO:
-                if lumo_a is not None:
-                    logger.info(self, 'alpha HOMO = %.12g  LUMO = %.12g', homo_a, lumo_a)
-                else:
-                    logger.info(self, 'alpha HOMO = %.12g  (no LUMO because of small basis) ', homo_a)
-                if homo_b is not None:
-                    logger.info(self, 'beta HOMO = %.12g  LUMO = %.12g', homo_b, lumo_b)
-                else:
-                    logger.info(self, 'beta               LUMO = %.12g', lumo_b)
+                for label, h_s, l_s in (('alpha', homo_a, lumo_a), ('beta', homo_b, lumo_b)):
+                    if h_s is not None and l_s is not None:
+                        logger.info(self, '%s HOMO = %.12g  LUMO = %.12g', label, h_s, l_s)
+                    elif h_s is not None:
+                        logger.info(self, '%s HOMO = %.12g  (no LUMO because of small basis) ', label, h_s)
+                    elif l_s is not None:
+                        logger.info(self, '%-5s              LUMO = %.12g', label, l_s)
                 if homo+1e-3 > lumo:
                     logger.warn(self, 'HOMO %.15g >= LUMO %.15g', homo, lumo)
                 else:
                     logger.info(self, '  HOMO = %.15g  LUMO = %.15g  gap/eV = %.5f',
                                 homo, lumo, gap)
-        elif n_a > nmo or n_b > nmo:
-            raise RuntimeError('Failed to assign mo_occ. '
-                               f'nelec ({n_a}, {n_b}) > Nmo ({nmo})')
 
         mo_occ = cupy.zeros((2, nmo))
         mo_occ[0, e_idx_a[:n_a]] = 1
