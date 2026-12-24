@@ -45,8 +45,8 @@ void GDFTcontract_rho_kernel(double *rho, const double *bra, const double *ket, 
     size_t Ngrids = ngrids;
     double v = 0;
     if (active){
-        for (int ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
-            int ket_idx = grid_id + ao_id * Ngrids;
+        for (int64_t ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
+            size_t ket_idx = grid_id + ao_id * Ngrids;
             v += (bra[ket_idx] * ket[ket_idx]);
         }
     }
@@ -70,14 +70,15 @@ void GDFTcontract_rho4_kernel(double *rho, double *bra, double *ket, int ngrids,
     int ix = threadIdx_x;
     int iy = threadIdx_y;
     const bool active = grid_id < ngrids;
-    size_t ket_stride = nao * ngrids;
-    size_t rho_stride = count * ngrids;
+    size_t Ngrids = ngrids;
+    size_t ket_stride = nao * Ngrids;
+    size_t rho_stride = count * Ngrids;
 
     for (int ia = 0; ia < count; ia++){
         double v[4] = {0.0, 0.0, 0.0, 0.0};
         if (active){
-            for (int ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
-                int ket_idx = grid_id + ao_id * ngrids;
+            for (int64_t ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
+                size_t ket_idx = grid_id + ao_id * Ngrids;
                 double bra_tmp = bra[ket_idx + ia * ket_stride];
                 v[0] += bra_tmp * ket[0*ket_stride + ket_idx];
                 v[1] += bra_tmp * ket[1*ket_stride + ket_idx];
@@ -92,7 +93,7 @@ void GDFTcontract_rho4_kernel(double *rho, double *bra, double *ket, int ngrids,
             REDUCE_Y(buf, ixy, iy);
 
             if (iy == 0 && active) {
-                rho[grid_id + ia * ngrids + rho_stride * i] = buf[ix];
+                rho[grid_id + ia * Ngrids + rho_stride * i] = buf[ix];
             }
         }
     }
@@ -109,11 +110,11 @@ void GDFTcontract_rho_gga_kernel(double *rho, double *bra, double *ket, int ngri
     const bool active = grid_id < ngrids;
 
     size_t Ngrids = ngrids;
-    size_t ket_stride = nao * ngrids;
+    size_t ket_stride = nao * Ngrids;
 
     double v[4] = {0.0, 0.0, 0.0, 0.0};
     if (active){
-        for (int ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
+        for (int64_t ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
             size_t ket_idx = grid_id + ao_id * Ngrids;
             double bra_tmp = bra[ket_idx];
             double ket_tmp = ket[ket_idx];
@@ -141,7 +142,7 @@ void GDFTcontract_rho_gga_kernel(double *rho, double *bra, double *ket, int ngri
         REDUCE_Y(buf, ixy, iy);
 
         if (iy == 0 && active) {
-            rho[grid_id + ngrids * i] = buf[ix];
+            rho[grid_id + Ngrids * i] = buf[ix];
         }
     }
 }
@@ -158,11 +159,11 @@ void GDFTcontract_rho_mgga_kernel(double *rho, double *bra, double *ket, int ngr
     const bool active = grid_id < ngrids;
 
     size_t Ngrids = ngrids;
-    size_t ket_stride = nao * ngrids;
+    size_t ket_stride = nao * Ngrids;
 
     double v[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     if (active){
-        for (int ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
+        for (int64_t ao_id = threadIdx_y; ao_id < nao; ao_id += BLKSIZEY) {
             size_t ket_idx = grid_id + ao_id * Ngrids;
             double bra_tmp0 = bra[ket_idx];
             double ket_tmp0 = ket[ket_idx];
@@ -202,7 +203,7 @@ void GDFTcontract_rho_mgga_kernel(double *rho, double *bra, double *ket, int ngr
         REDUCE_Y(buf, ixy, iy);
 
         if (iy == 0 && active) {
-            rho[grid_id + ngrids * i] = buf[ix];
+            rho[grid_id + Ngrids * i] = buf[ix];
         }
     }
 }
@@ -224,7 +225,7 @@ void dscale_ao_kernel(double *out, double *ket, double *wv,
     double val = 0;
     int n;
     for (n = 0; n < nvar; ++n) {
-        val += ket[ixy + Nag * n] * wv[grid_id + ngrids * n];
+        val += ket[ixy + Nag * n] * wv[grid_id + Ngrids * n];
     }
     out[ixy] = val;
 }
@@ -248,7 +249,7 @@ void zscale_ao_kernel(double *out, double *ket, double *wv,
     int n;
     for (n = 0; n < nvar; ++n) {
         size_t ket_off = ixy + Nag * n;
-        size_t wv_off = grid_id + ngrids * n;
+        size_t wv_off = grid_id + Ngrids * n;
         double aR = ket[ket_off*2+0];
         double aI = ket[ket_off*2+1];
         double bR = wv[wv_off*2+0];
@@ -275,10 +276,10 @@ void GDFT_make_dR_dao_w_kernel(double *out, double *ket, double *wv,
     size_t Nag = nao * Ngrids;
     size_t ixy = grid_id + ao_id * Ngrids;
 
-    double wv0 = wv[grid_id + ngrids * 0];
-    double wv1 = wv[grid_id + ngrids * 1];
-    double wv2 = wv[grid_id + ngrids * 2];
-    double wv3 = wv[grid_id + ngrids * 3];
+    double wv0 = wv[grid_id + Ngrids * 0];
+    double wv1 = wv[grid_id + Ngrids * 1];
+    double wv2 = wv[grid_id + Ngrids * 2];
+    double wv3 = wv[grid_id + Ngrids * 3];
 
     double ket5 = ket[ixy + Nag * 5];
     double ket6 = ket[ixy + Nag * 6];
@@ -309,7 +310,7 @@ __host__
 int GDFTcontract_rho(double *rho, const double *bra, const double *ket, int ngrids, int nao, cudaStream_t stream)
 {
     auto threads = make_block(BLKSIZEX, BLKSIZEY);
-    auto blocks = make_grid((ngrids+BLKSIZEX-1)/BLKSIZEX);
+    auto blocks = make_grid(((size_t)ngrids + BLKSIZEX - 1) / BLKSIZEX);
     LAUNCH_KERNEL(GDFTcontract_rho_kernel, blocks, threads, 0, stream,
                   rho, bra, ket, ngrids, nao);
     cudaError_t err = cudaGetLastError();
@@ -323,7 +324,7 @@ int GDFTcontract_rho(double *rho, const double *bra, const double *ket, int ngri
 int GDFTcontract_rho4(double *rho, double *bra, double *ket, int ngrids, int nao, int count, cudaStream_t stream)
 {
     auto threads = make_block(BLKSIZEX, BLKSIZEY);
-    auto blocks = make_grid((ngrids+BLKSIZEX-1)/BLKSIZEX);
+    auto blocks = make_grid(((size_t)ngrids + BLKSIZEX - 1) / BLKSIZEX);
     LAUNCH_KERNEL(GDFTcontract_rho4_kernel, blocks, threads, 0, stream,
                   rho, bra, ket, ngrids, nao, count);
     cudaError_t err = cudaGetLastError();
@@ -337,7 +338,7 @@ int GDFTcontract_rho4(double *rho, double *bra, double *ket, int ngrids, int nao
 int GDFTcontract_rho_gga(double *rho, double *bra, double *ket, int ngrids, int nao, cudaStream_t stream)
 {
     auto threads = make_block(BLKSIZEX, BLKSIZEY);
-    auto blocks = make_grid((ngrids+BLKSIZEX-1)/BLKSIZEX);
+    auto blocks = make_grid(((size_t)ngrids + BLKSIZEX - 1) / BLKSIZEX);
     LAUNCH_KERNEL(GDFTcontract_rho_gga_kernel, blocks, threads, 0, stream,
                   rho, bra, ket, ngrids, nao);
     cudaError_t err = cudaGetLastError();
@@ -351,7 +352,7 @@ int GDFTcontract_rho_gga(double *rho, double *bra, double *ket, int ngrids, int 
 int GDFTcontract_rho_mgga(double *rho, double *bra, double *ket, int ngrids, int nao, cudaStream_t stream)
 {
     auto threads = make_block(BLKSIZEX, BLKSIZEY);
-    auto blocks = make_grid((ngrids+BLKSIZEX-1)/BLKSIZEX);
+    auto blocks = make_grid(((size_t)ngrids + BLKSIZEX - 1) / BLKSIZEX);
     LAUNCH_KERNEL(GDFTcontract_rho_mgga_kernel, blocks, threads, 0, stream,
                   rho, bra, ket, ngrids, nao);
     cudaError_t err = cudaGetLastError();
@@ -366,7 +367,8 @@ int GDFT_make_dR_dao_w(double *out, double *ket, double *wv,
                  int ngrids, int nao, cudaStream_t stream)
 {
     auto threads = make_block(BLKSIZEX, BLKSIZEY);
-    auto blocks = make_grid((ngrids+BLKSIZEX-1)/BLKSIZEX, (nao+BLKSIZEY-1)/BLKSIZEY);
+    auto blocks = make_grid(((size_t)ngrids + BLKSIZEX - 1) / BLKSIZEX,
+                            ((size_t)nao + BLKSIZEY - 1) / BLKSIZEY);
     LAUNCH_KERNEL(GDFT_make_dR_dao_w_kernel, blocks, threads, 0, stream,
                   out, ket, wv, ngrids, nao);
     cudaError_t err = cudaGetLastError();
@@ -381,7 +383,8 @@ int GDFTscale_ao(double *out, double *ket, double *wv,
                  int ngrids, int nao, int nvar, int is_real, cudaStream_t stream)
 {
     auto threads = make_block(BLKSIZEX, BLKSIZEY);
-    auto blocks = make_grid((ngrids+BLKSIZEX-1)/BLKSIZEX, (nao+BLKSIZEY-1)/BLKSIZEY);
+    auto blocks = make_grid(((size_t)ngrids + BLKSIZEX - 1) / BLKSIZEX,
+                            ((size_t)nao + BLKSIZEY - 1) / BLKSIZEY);
     if (is_real) {
         LAUNCH_KERNEL( dscale_ao_kernel, blocks, threads, 0, stream,
                         out, ket, wv, ngrids, nao, nvar);
