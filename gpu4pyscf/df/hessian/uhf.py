@@ -578,21 +578,22 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
     buf = cp.empty((3,naux_in_atm,2,nocc,nao))
     buf1 = cp.empty((naux_in_atm,2,nocc,nao))
     for i, (p0, p1) in enumerate(aux_slices):
-        if mem_sufficient:
-            dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
-            j3c_1 = ndarray((3,p1-p0,2,nocc,nao), buffer=buf)
-            contract('xrs,sniq->xrniq', j2c_10[:,p0:p1], dm_3c, out=j3c_1)
-            contract('xrnip,rniq->xnpq', j3c_1, dm_3c_atm, -k_factor, beta=1, out=vhf_atm_ao[i])
-        else:
-            dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
-            dm_oo_atm = dm_oo[aux_idx[p0:p1]]
+        dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
+        if k_factor != 0 and not mem_sufficient:
             tmp = ndarray((3,p1-p0,2,nocc,nocc), buffer=buf)
             tmp = contract('xrs,snij->xrnij', j2c_10[:,p0:p1], dm_oo, out=tmp)
             contract('rniq,xrnij->xnjq', dm_3c_atm, tmp, -k_factor, beta=1, out=vhf_atm[i])
 
-            j3c_1 = ndarray((3,p1-p0,2,nocc,nao), buffer=buf)
-            contract('xrs,sniq->xrniq', j2c_10[:,p0:p1], dm_3c, out=j3c_1)
-            contract('xrniq,rnij->xnjq', j3c_1, dm_oo_atm, -k_factor, beta=1, out=vhf_atm[i])
+        j3c_1 = ndarray((3,p1-p0,2,nocc,nao), buffer=buf)
+        contract('xrs,sniq->xrniq', j2c_10[:,p0:p1], dm_3c, out=j3c_1)
+        if k_factor != 0:
+            if mem_sufficient:
+                contract('xrnip,rniq->xnpq', j3c_1, dm_3c_atm, -k_factor,
+                         beta=1, out=vhf_atm_ao[i])
+            else:
+                dm_oo_atm = dm_oo[aux_idx[p0:p1]]
+                contract('xrniq,rnij->xnjq', j3c_1, dm_oo_atm, -k_factor,
+                         beta=1, out=vhf_atm[i])
 
         if j_factor != 0:
             contract('xrniq,r->xniq', j3c_1, auxvec_by_atm[p0:p1], j_factor,

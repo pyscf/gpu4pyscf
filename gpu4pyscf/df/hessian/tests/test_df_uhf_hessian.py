@@ -255,6 +255,12 @@ class KnownValues(unittest.TestCase):
             assert abs((e1 - e2)/(2*disp) - ejk[i,:,x]).max() < 1e-5
 
     def test_jk_ip1_finite_diff(self):
+        self._check_jk_ip1_finite_diff(k_factor=1)
+
+    def test_j_ip1_finite_diff(self):
+        self._check_jk_ip1_finite_diff(k_factor=0)
+
+    def _check_jk_ip1_finite_diff(self, k_factor):
         from pyscf.df import incore
         mol2 = mol + mol
         np.random.seed(9)
@@ -265,7 +271,7 @@ class KnownValues(unittest.TestCase):
         mo_occ[1,:nao-6] = 1
 
         opt = int3c2e.Int3c2eOpt(mol2, auxmol).build()
-        veff = df_uhf_hess._get_veff(opt, mo_coeff, mo_occ, j_factor=1, k_factor=1)
+        veff = df_uhf_hess._get_veff(opt, mo_coeff, mo_occ, j_factor=1, k_factor=k_factor)
 
         disp = .5e-3
         mol0 = mol2.copy(deep=True)
@@ -282,8 +288,10 @@ class KnownValues(unittest.TestCase):
             j2c = cp.array(auxmol1.intor('int2c2e'))
             eri = cp.einsum('ijp,pq,klq->ijkl', j3c, cp.linalg.inv(j2c), j3c)
             vj = cp.einsum('ijkl,nji->kl', eri, dm)
-            vk = cp.einsum('ijkl,njk->nil', eri, dm)
-            return vj - vk
+            if k_factor != 0:
+                vk = cp.einsum('ijkl,njk->nil', eri, dm)
+                return vj - k_factor * vk
+            return vj
 
         for i, x in [(0, 0), (0, 1), (0, 2)]:
             v1 = eval_veff(i, x, disp)

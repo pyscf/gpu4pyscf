@@ -1012,24 +1012,23 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
             buf = cp.empty((3,naux_in_atm,nocc_in_batch,nao))
             buf1 = cp.empty((naux_in_atm,nocc_in_batch,nao))
             for i, (p0, p1) in enumerate(aux_slices):
-                if mem_sufficient:
-                    dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
-                    tmp = ndarray((3,p1-p0,nocc_in_batch,nao), buffer=buf)
-                    j3c_1 = contract('xrs,siq->xriq', j2c_10[:,p0:p1], dm_3c, out=tmp)
-                    contract('xrip,riq->xpq', j3c_1, dm_3c_atm, -.5*k_factor,
-                             beta=1, out=vhf_atm_ao[i])
-                else:
-                    dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
-                    dm_oo_atm = dm_oo[aux_idx[p0:p1]]
+                dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
+                if k_factor != 0 and not mem_sufficient:
                     tmp = ndarray((3,p1-p0,nocc_in_batch,nocc), buffer=buf)
                     tmp = contract('xrs,sij->xrij', j2c_10[:,p0:p1], dm_oo, out=tmp)
                     contract('riq,xrij->xjq', dm_3c_atm, tmp, -.5*k_factor,
                              beta=1, out=vhf_atm[i])
 
-                    tmp = ndarray((3,p1-p0,nocc_in_batch,nao), buffer=buf)
-                    j3c_1 = contract('xrs,siq->xriq', j2c_10[:,p0:p1], dm_3c, out=tmp)
-                    contract('xriq,rij->xjq', j3c_1, dm_oo_atm, -.5*k_factor,
-                             beta=1, out=vhf_atm[i])
+                tmp = ndarray((3,p1-p0,nocc_in_batch,nao), buffer=buf)
+                j3c_1 = contract('xrs,siq->xriq', j2c_10[:,p0:p1], dm_3c, out=tmp)
+                if k_factor != 0:
+                    if mem_sufficient:
+                        contract('xrip,riq->xpq', j3c_1, dm_3c_atm, -.5*k_factor,
+                                 beta=1, out=vhf_atm_ao[i])
+                    else:
+                        dm_oo_atm = dm_oo[aux_idx[p0:p1]]
+                        contract('xriq,rij->xjq', j3c_1, dm_oo_atm, -.5*k_factor,
+                                 beta=1, out=vhf_atm[i])
 
                 if j_factor != 0:
                     contract('xriq,r->xiq', j3c_1, auxvec_by_atm[p0:p1], j_factor,
