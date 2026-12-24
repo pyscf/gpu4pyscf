@@ -127,6 +127,10 @@ class KnownValues(unittest.TestCase):
         v1vo_gpu = fx_gpu(mo1)
         assert np.linalg.norm(v1vo_cpu - v1vo_gpu.get()) < 1e-8
 
+        with lib.temporary_env(df_rhf_hess, get_avail_mem=lambda **kw: 0):
+            v1vo_low_mem = fx_gpu(mo1[:2])
+        np.testing.assert_allclose(v1vo_low_mem.get(), v1vo_cpu[:2], rtol=0, atol=1e-8)
+
     def test_partial_hess_elec(self):
         mf = mol1.RHF().density_fit()
         mf.conv_tol = 1e-10

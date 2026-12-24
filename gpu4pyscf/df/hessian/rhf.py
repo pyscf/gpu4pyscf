@@ -1372,7 +1372,7 @@ def _get_jk(dfobj, dms, mo_coeff, mo_occ, hermi=1, with_j=True, with_k=True, ome
         if with_k:
             mem_avail = get_avail_mem(exclude_memory_pool=True)
             dm_batch_size = int(mem_avail * 0.75 / (nspin*blksize*(nao+nocc)*nocc * 8))
-            dm_batch_size = min(dm_batch_size, n_dm)
+            dm_batch_size = max(1, min(dm_batch_size, n_dm))
             buf2 = cp.empty((dm_batch_size+1,nspin,nao,nocc,blksize))
             buf3 = cp.empty((dm_batch_size+1,nspin,nocc,nocc,blksize))
             buf = buf2[-1]
