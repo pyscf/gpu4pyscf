@@ -338,7 +338,7 @@ static void _cart2sph(double *g_cart, double *g_sph, int stride, int grid_id){
 }
 
 template <int ANG> __device__
-static void _memset_cart(double *g_cart, int count, int ngrids, int nao){
+static void _memset_cart(double *g_cart, int count, size_t ngrids, int nao){
     // Set g[:,:,grid_id] = 0
     for (int deriv = 0; deriv < count; deriv++){
         for (int i = 0; i < (ANG+1)*(ANG+2)/2; i++){
@@ -349,7 +349,7 @@ static void _memset_cart(double *g_cart, int count, int ngrids, int nao){
 }
 
 template <int ANG> __device__
-static void _memset_sph(double *g_sph, int count, int ngrids, int nao){
+static void _memset_sph(double *g_sph, int count, size_t ngrids, int nao){
     for (int deriv = 0; deriv < count; deriv++){
         for (int i = 0; i < 2*ANG+1; i++){
             g_sph[i * ngrids] = 0.0;
