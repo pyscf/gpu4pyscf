@@ -162,7 +162,7 @@ template <int ANG, bool cart> __device__
 void _eval_deriv1_strain_tensor(
         double *out, double *img_coords, double *env,
         double xi, double yi, double zi, double rrcutoff,
-        int *bas, int nimgs, int nao, int ngrids)
+        int *bas, int nimgs, int nao, size_t ngrids)
 {
     setup_context();
     int bas_id = blockIdx_y;
@@ -1817,10 +1817,10 @@ int PBCeval_gto_deriv(double *out, PBCIntEnvVars *envs,
     case 2:
         if (cart) {
             LAUNCH_KERNEL(_cart_deriv1_kernel, blocks, threads, 0, stream, out, *envs, grids, ngrids, nao, rcut);
-            LAUNCH_KERNEL(_cart_ip2_kernel, blocks, threads, 0, stream, out+4*nao*ngrids, *envs, grids, ngrids, nao, rcut);
+            LAUNCH_KERNEL(_cart_ip2_kernel, blocks, threads, 0, stream, out + 4 * (size_t)nao * ngrids, *envs, grids, ngrids, nao, rcut);
         } else {
             LAUNCH_KERNEL(_sph_deriv1_kernel, blocks, threads, 0, stream, out, *envs, grids, ngrids, nao, rcut);
-            LAUNCH_KERNEL(_sph_ip2_kernel, blocks, threads, 0, stream, out+4*nao*ngrids, *envs, grids, ngrids, nao, rcut);
+            LAUNCH_KERNEL(_sph_ip2_kernel, blocks, threads, 0, stream, out + 4 * (size_t)nao * ngrids, *envs, grids, ngrids, nao, rcut);
         }
         break;
     default:

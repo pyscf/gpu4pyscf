@@ -175,7 +175,7 @@ static void _screen_index_legacy(int *non0shl_idx, double cutoff, int ang, int n
 }
 
 template <int ANG> __device__
-static void _cart2sph(double *g_cart, double *g_sph, int stride, int grid_id){
+static void _cart2sph(double *g_cart, double *g_sph, size_t stride, int grid_id){
     if (ANG == 0) {
         g_sph[grid_id           ] += g_cart[0];
     } else if (ANG == 1){
@@ -338,7 +338,7 @@ static void _cart2sph(double *g_cart, double *g_sph, int stride, int grid_id){
 }
 
 template <int ANG> __device__
-static void _memset_cart(double *g_cart, int count, int ngrids, int nao){
+static void _memset_cart(double *g_cart, int count, size_t ngrids, int nao){
     // Set g[:,:,grid_id] = 0
     for (int deriv = 0; deriv < count; deriv++){
         for (int i = 0; i < (ANG+1)*(ANG+2)/2; i++){
@@ -349,7 +349,7 @@ static void _memset_cart(double *g_cart, int count, int ngrids, int nao){
 }
 
 template <int ANG> __device__
-static void _memset_sph(double *g_sph, int count, int ngrids, int nao){
+static void _memset_sph(double *g_sph, int count, size_t ngrids, int nao){
     for (int deriv = 0; deriv < count; deriv++){
         for (int i = 0; i < 2*ANG+1; i++){
             g_sph[i * ngrids] = 0.0;
@@ -371,7 +371,7 @@ static void _cart_gto(double *g, double ce, double *fx, double *fy, double *fz){
 template <int ANG> __global__
 static void _cart_kernel_deriv0(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -472,7 +472,7 @@ static void _cart_kernel_deriv0(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _cart_kernel_deriv1(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -724,7 +724,7 @@ static void _cart_kernel_deriv1(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _cart_kernel_deriv2(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -803,7 +803,7 @@ static void _cart_kernel_deriv2(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _cart_kernel_deriv3(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -904,7 +904,7 @@ static void _cart_kernel_deriv3(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _cart_kernel_deriv4(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -1035,7 +1035,7 @@ static void _cart_kernel_deriv4(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _sph_kernel_deriv0(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -1172,7 +1172,7 @@ static void _sph_kernel_deriv0(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _sph_kernel_deriv1(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -1495,7 +1495,7 @@ static void _sph_kernel_deriv1(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _sph_kernel_deriv2(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -1569,7 +1569,7 @@ static void _sph_kernel_deriv2(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _sph_kernel_deriv3(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
@@ -1665,7 +1665,7 @@ static void _sph_kernel_deriv3(BasOffsets offsets, GTOValEnvVars gto_envs)
 template <int ANG> __global__
 static void _sph_kernel_deriv4(BasOffsets offsets, GTOValEnvVars gto_envs)
 {
-    int ngrids = offsets.ngrids;
+    size_t ngrids = offsets.ngrids;
     setup_context();
     const int grid_id = global_x;
     if (grid_id >= ngrids) {
