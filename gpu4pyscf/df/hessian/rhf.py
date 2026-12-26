@@ -47,6 +47,26 @@ from gpu4pyscf.gto.mole import _split_l_ctr_groups
 
 num_devices = multi_gpu.num_devices
 
+_aux_term_kernel = (
+    cp.ElementwiseKernel(
+        'T a, T b, T c, T d',
+        'T out',
+        'out = a * b - c * d',
+        'df_hess_aux_term',
+    )
+    if hasattr(cp, 'ElementwiseKernel') else None
+)
+
+def _eval_aux_term(auxvec_ipauxp, metric_v_blk, j2c_10v_blk, auxvec, out):
+    if _aux_term_kernel is not None:
+        _aux_term_kernel(
+            auxvec_ipauxp[:,:,None], metric_v_blk,
+            j2c_10v_blk, auxvec[:,None], out)
+    else:
+        cp.multiply(j2c_10v_blk, auxvec[:,None], out=out)
+        contract('ys,sr->ysr', auxvec_ipauxp, metric_v_blk, beta=-1, out=out)
+    return out
+
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                         omega=None, lr_factor=None, sr_factor=None, verbose=None):
     r'''Compute the second-order derivatives of the Coulomb and exchange
@@ -495,9 +515,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                                      j_factor, beta=1, out=ejk)
                             # (10|0)(1|00) + (10|0)(1|0)(0|00)
                             tmp = ndarray((3,naux,k1-k0), buffer=work)
-                            cp.multiply(j2c_10v[:,:,v0+k0:v0+k1], _auxvec[:,None], out=tmp)
-                            contract('ys,sr->ysr', auxvec_ipauxp, _metric_v[:,v0+k0:v0+k1],
-                                     beta=-1, out=tmp)
+                            _eval_aux_term(
+                                auxvec_ipauxp, _metric_v[:,v0+k0:v0+k1],
+                                j2c_10v[:,:,v0+k0:v0+k1], _auxvec, tmp)
                             # (10|0)(0|1)(0|00)
                             contract('pxr,ysr->psxy', auxvec_100_atm_w, tmp, j_factor, 1, h_ao_aux)
                             tmp = auxvec_100_atm_w = None

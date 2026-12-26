@@ -290,6 +290,31 @@ class KnownValues(unittest.TestCase):
             veff = df_rhf_hess._get_veff(opt, mo_coeff, mo_occ, j_factor=1, k_factor=1)
             assert abs(ref - veff).max() < 1e-9
 
+    def test_eval_aux_term_odd_metric_stride(self):
+        # Regression test for issue #1064: odd metric_size outer stride with even slice width.
+        rng = np.random.default_rng(7)
+        naux, metric_size, blk = 199, 167, 80
+        auxvec_ipauxp = rng.standard_normal((3, naux))
+        metric_v = rng.standard_normal((naux, metric_size))
+        j2c_10v = rng.standard_normal((3, naux, metric_size))
+        auxvec = rng.standard_normal(naux)
+
+        work = cp.empty(3 * naux * blk, dtype=np.float64)
+        tmp = cp.ndarray((3, naux, blk), dtype=np.float64, memptr=work.data)
+        d_ipauxp = cp.asarray(auxvec_ipauxp)
+        d_metric_v = cp.asarray(metric_v)
+        d_j2c_10v = cp.asarray(j2c_10v)
+        d_auxvec = cp.asarray(auxvec)
+
+        for offset in (0, 3):
+            expected = (auxvec_ipauxp[:, :, None] * metric_v[None, :, offset:offset+blk]
+                        - j2c_10v[:, :, offset:offset+blk] * auxvec[None, :, None])
+            res = df_rhf_hess._eval_aux_term(
+                d_ipauxp, d_metric_v[:, offset:offset+blk],
+                d_j2c_10v[:, :, offset:offset+blk], d_auxvec, tmp)
+            self.assertIs(res, tmp)
+            np.testing.assert_allclose(tmp.get(), expected, rtol=1e-13, atol=1e-13)
+
 if __name__ == "__main__":
     print("Full Tests for DF RHF Hessian")
     unittest.main()

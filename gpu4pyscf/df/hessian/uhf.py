@@ -41,7 +41,7 @@ from gpu4pyscf.df.hessian import rhf as df_rhf_hess
 from gpu4pyscf.df.hessian.rhf import (
     int3c2e_scheme_ip2, int3c2e_scheme_ip1, int3c2e_scheme_ipaux,
     _int3c2e_ip1_evaluator, _bas_atom_labels, _aggregate_to_atoms,
-    _factorize_j2c, _argsort_aux_by_atom, _allocate)
+    _factorize_j2c, _argsort_aux_by_atom, _allocate, _eval_aux_term)
 
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                         omega=None, lr_factor=None, sr_factor=None, verbose=None):
@@ -402,9 +402,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
 
                 # (10|0)(1|00) + (10|0)(1|0)(0|00)
                 tmp = ndarray((3,naux,k1-k0), buffer=work)
-                cp.multiply(j2c_10v[:,:,v0+k0:v0+k1], auxvec[:,None], out=tmp)
-                contract('ys,sr->ysr', auxvec_ipauxp, metric_v[:,v0+k0:v0+k1],
-                         beta=-1, out=tmp)
+                _eval_aux_term(
+                    auxvec_ipauxp, metric_v[:,v0+k0:v0+k1],
+                    j2c_10v[:,:,v0+k0:v0+k1], auxvec, tmp)
                 # (10|0)(0|1)(0|00)
                 contract('pxr,ysr->psxy', auxvec_100_atm_w, tmp, j_factor, 1, h_ao_aux)
                 tmp = auxvec_100_atm_w = None
