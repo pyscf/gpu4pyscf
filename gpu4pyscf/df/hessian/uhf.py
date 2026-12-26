@@ -578,21 +578,22 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
     buf = cp.empty((3,naux_in_atm,2,nocc,nao))
     buf1 = cp.empty((naux_in_atm,2,nocc,nao))
     for i, (p0, p1) in enumerate(aux_slices):
-        if mem_sufficient:
-            dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
-            j3c_1 = ndarray((3,p1-p0,2,nocc,nao), buffer=buf)
-            contract('xrs,sniq->xrniq', j2c_10[:,p0:p1], dm_3c, out=j3c_1)
-            contract('xrnip,rniq->xnpq', j3c_1, dm_3c_atm, -k_factor, beta=1, out=vhf_atm_ao[i])
-        else:
-            dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
-            dm_oo_atm = dm_oo[aux_idx[p0:p1]]
+        dm_3c_atm = cp.take(dm_3c, aux_idx[p0:p1], axis=0, out=buf1[:p1-p0])
+        if k_factor != 0 and not mem_sufficient:
             tmp = ndarray((3,p1-p0,2,nocc,nocc), buffer=buf)
             tmp = contract('xrs,snij->xrnij', j2c_10[:,p0:p1], dm_oo, out=tmp)
             contract('rniq,xrnij->xnjq', dm_3c_atm, tmp, -k_factor, beta=1, out=vhf_atm[i])
 
-            j3c_1 = ndarray((3,p1-p0,2,nocc,nao), buffer=buf)
-            contract('xrs,sniq->xrniq', j2c_10[:,p0:p1], dm_3c, out=j3c_1)
-            contract('xrniq,rnij->xnjq', j3c_1, dm_oo_atm, -k_factor, beta=1, out=vhf_atm[i])
+        j3c_1 = ndarray((3,p1-p0,2,nocc,nao), buffer=buf)
+        contract('xrs,sniq->xrniq', j2c_10[:,p0:p1], dm_3c, out=j3c_1)
+        if k_factor != 0:
+            if mem_sufficient:
+                contract('xrnip,rniq->xnpq', j3c_1, dm_3c_atm, -k_factor,
+                         beta=1, out=vhf_atm_ao[i])
+            else:
+                dm_oo_atm = dm_oo[aux_idx[p0:p1]]
+                contract('xrniq,rnij->xnjq', j3c_1, dm_oo_atm, -k_factor,
+                         beta=1, out=vhf_atm[i])
 
         if j_factor != 0:
             contract('xrniq,r->xniq', j3c_1, auxvec_by_atm[p0:p1], j_factor,
@@ -644,34 +645,35 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
             for x in range(3):
                 j3c[j_addr,i_addr] = compressed_dj[x,:,k0:k1]
                 j3c[i_addr,j_addr] = compressed_di[x,:,k0:k1]
-                tmp = ndarray((2, nao, dk, nocc), buffer=work1)
-                j3c_pri = contract('pqr,nqi->npri', j3c, orbo, out=tmp)
-                contract('npri,rniq->npq', j3c_pri, dm_3c[_aux0:_aux1], -k_factor,
-                         beta=1, out=vhf1[x])
-                if mem_sufficient:
-                    for i, (p0, p1) in enumerate(zip(aoslices[:-1], aoslices[1:])):
-                        if p1 - p0 < nocc:
-                            tmp = ndarray((2, p1-p0, dk, nao), buffer=work1)
-                            contract('nui,rniq->nurq', orbo[:,p0:p1], dm_3c[_aux0:_aux1], out=tmp)
-                            contract('upr,nurq->npq', j3c[p0:p1], tmp,
-                                     -k_factor, beta=1, out=vhf_atm_ao[i,x])
-                        else:
-                            tmp = ndarray((nao, dk, 2, nocc), buffer=work1)
-                            contract('pqr,npi->qrni', j3c[p0:p1], orbo[:,p0:p1], out=tmp)
-                            contract('prni,rniq->npq', tmp, dm_3c[_aux0:_aux1],
-                                     -k_factor, beta=1, out=vhf_atm_ao[i,x])
-                else:
-                    for i, (p0, p1) in enumerate(zip(aoslices[:-1], aoslices[1:])):
-                        tmp, buf2 = _allocate((2, p1-p0, dk, nocc), work1)
-                        tmp1 = ndarray((2, p1-p0, dk, nao), buffer=buf2)
-                        contract('nui,rnij->nurj', orbo[:,p0:p1], dm_oo[_aux0:_aux1], out=tmp)
-                        contract('uqr,nurj->njq', j3c[p0:p1], tmp,
-                                 -k_factor, beta=1, out=vhf_atm[i,x])
+                if k_factor != 0:
+                    tmp = ndarray((2, nao, dk, nocc), buffer=work1)
+                    j3c_pri = contract('pqr,nqi->npri', j3c, orbo, out=tmp)
+                    contract('npri,rniq->npq', j3c_pri, dm_3c[_aux0:_aux1], -k_factor,
+                             beta=1, out=vhf1[x])
+                    if mem_sufficient:
+                        for i, (p0, p1) in enumerate(zip(aoslices[:-1], aoslices[1:])):
+                            if p1 - p0 < nocc:
+                                tmp = ndarray((2, p1-p0, dk, nao), buffer=work1)
+                                contract('nui,rniq->nurq', orbo[:,p0:p1], dm_3c[_aux0:_aux1], out=tmp)
+                                contract('upr,nurq->npq', j3c[p0:p1], tmp,
+                                         -k_factor, beta=1, out=vhf_atm_ao[i,x])
+                            else:
+                                tmp = ndarray((nao, dk, 2, nocc), buffer=work1)
+                                contract('pqr,npi->qrni', j3c[p0:p1], orbo[:,p0:p1], out=tmp)
+                                contract('prni,rniq->npq', tmp, dm_3c[_aux0:_aux1],
+                                         -k_factor, beta=1, out=vhf_atm_ao[i,x])
+                    else:
+                        for i, (p0, p1) in enumerate(zip(aoslices[:-1], aoslices[1:])):
+                            tmp, buf2 = _allocate((2, p1-p0, dk, nocc), work1)
+                            tmp1 = ndarray((2, p1-p0, dk, nao), buffer=buf2)
+                            contract('nui,rnij->nurj', orbo[:,p0:p1], dm_oo[_aux0:_aux1], out=tmp)
+                            contract('uqr,nurj->njq', j3c[p0:p1], tmp,
+                                     -k_factor, beta=1, out=vhf_atm[i,x])
 
-                        contract('uqr,nqj->nurj', j3c[p0:p1], orbo, out=tmp)
-                        contract('nui,rniq->nurq', orbo[:,p0:p1], dm_3c[_aux0:_aux1], out=tmp1)
-                        contract('nurj,nurq->njq', tmp, tmp1,
-                                 -k_factor, beta=1, out=vhf_atm[i,x])
+                            contract('uqr,nqj->nurj', j3c[p0:p1], orbo, out=tmp)
+                            contract('nui,rniq->nurq', orbo[:,p0:p1], dm_3c[_aux0:_aux1], out=tmp1)
+                            contract('nurj,nurq->njq', tmp, tmp1,
+                                     -k_factor, beta=1, out=vhf_atm[i,x])
 
                 if j_factor != 0:
                     contract('pqr,nr->npq', j3c, auxvec_tmp, j_factor, beta=1, out=vhf1[x])
