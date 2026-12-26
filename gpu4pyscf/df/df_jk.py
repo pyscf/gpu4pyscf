@@ -503,6 +503,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     '''
     get jk with density fitting
     '''
+    if getattr(dms, 'size', 1) == 0:
+        return (dms if with_j else None), (dms if with_k else None)
+
     log = logger.new_logger(dfobj.mol, dfobj.verbose)
     t1 = t0 = log.init_timer()
     if dfobj._cderi is None:
@@ -534,7 +537,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
     if nocc == 0:
         # dms equals to 0. vj and vk must be all zeros.
-        return dms, dms
+        return (dms if with_j else None), (dms if with_k else None)
 
     if with_j:
         pair_addresses, diags = dfobj._cderi_idx
@@ -565,8 +568,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             dm_batch_size = int(mem_avail * 0.6 / (blksize*nao*nocc * 8))
             if dm_factor_mode == 1:
                 dm_batch_size = dm_batch_size // 2
-            dm_batch_size = min(dm_batch_size, n_dm)
-            assert dm_batch_size > 0
+            # The memory pool may still have room for a batch.
+            dm_batch_size = min(max(dm_batch_size, 1), n_dm)
             log.debug1('blksize=%d, dm_batch_size=%d', blksize, dm_batch_size)
 
             if dm_factor_mode == 0:
@@ -633,6 +636,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     return vj, vk
 
 def get_j(dfobj, dm, hermi=1):
+    if getattr(dm, 'size', 1) == 0:
+        return dm
     from gpu4pyscf.df.int3c2e_bdiv import int2c2e
     from gpu4pyscf.df import j_engine_3c2e
     if dfobj.intopt is None:
