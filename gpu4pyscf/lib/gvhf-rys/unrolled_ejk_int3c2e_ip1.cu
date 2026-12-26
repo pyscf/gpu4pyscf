@@ -86,14 +86,14 @@ void int3c2e_ip1_000(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 1; k++) {
 #pragma unroll
                         for (int j = 0; j < 1; j++) {
 #pragma unroll
                             for (int i = 0; i < 1; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }
@@ -291,14 +291,14 @@ void int3c2e_ip1_100(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 1; k++) {
 #pragma unroll
                         for (int j = 0; j < 1; j++) {
 #pragma unroll
                             for (int i = 0; i < 3; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }
@@ -542,14 +542,14 @@ void int3c2e_ip1_110(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 1; k++) {
 #pragma unroll
                         for (int j = 0; j < 3; j++) {
 #pragma unroll
                             for (int i = 0; i < 3; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }
@@ -928,14 +928,14 @@ void int3c2e_ip1_200(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 1; k++) {
 #pragma unroll
                         for (int j = 0; j < 1; j++) {
 #pragma unroll
                             for (int i = 0; i < 6; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }
@@ -1245,14 +1245,14 @@ void int3c2e_ip1_001(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 3; k++) {
 #pragma unroll
                         for (int j = 0; j < 1; j++) {
 #pragma unroll
                             for (int i = 0; i < 1; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }
@@ -1500,14 +1500,14 @@ void int3c2e_ip1_101(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 3; k++) {
 #pragma unroll
                         for (int j = 0; j < 1; j++) {
 #pragma unroll
                             for (int i = 0; i < 3; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }
@@ -1885,14 +1885,14 @@ void int3c2e_ip1_002(KERNEL_ARGS)
                     int i0 = envs.ao_loc[ish];
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
-                    double *dm_local = dm + j0 * nao + i0;
+                    double *dm_local = dm + (size_t)j0 * nao + i0;
 #pragma unroll
                     for (int n = 0, k = 0; k < 6; k++) {
 #pragma unroll
                         for (int j = 0; j < 1; j++) {
 #pragma unroll
                             for (int i = 0; i < 1; i++, n++) {
-                                dm_tensor[n] = dm_local[j*nao+i] * density_auxvec[k0+k];
+                                dm_tensor[n] = dm_local[(size_t)j*nao+i] * density_auxvec[k0+k];
                             }
                         }
                     }

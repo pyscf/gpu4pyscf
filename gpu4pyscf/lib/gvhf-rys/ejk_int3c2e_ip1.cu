@@ -188,7 +188,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                     int j0 = envs.ao_loc[jsh];
                     int k0 = envs.ao_loc[ksh] - nao;
                     for (int i_dm = 0; i_dm < n_dm; ++i_dm) {
-                        double *dm_local = dm + (i_dm * nao + j0) * (size_t)nao + i0;
+                        double *dm_local = dm + ((size_t)i_dm * nao + j0) * nao + i0;
 #pragma unroll
                         for (int n = 0; n < GOUT_WIDTH; ++n) {
                             uint32_t ijk = n*gout_stride+gout_id;
@@ -520,7 +520,8 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
             int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
             int ck = bas[ksh*BAS_SLOTS+PTR_COEFF];
             int rk = bas[ksh*BAS_SLOTS+PTR_BAS_COORD];
-            int k0, dm_tensor = 0;
+            int k0;
+            size_t dm_tensor = 0;
             if (density_auxvec == NULL) {
                 if (pair_ij < shl_pair1 && kidx < ksh1) {
                     int k0 = envs.ao_loc[ksh0] - nao - aux_offset + ksh - ksh0;
@@ -531,7 +532,7 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                 int i0 = envs.ao_loc[ish];
                 int j0 = envs.ao_loc[jsh];
                 k0 = envs.ao_loc[ksh] - nao;
-                dm_tensor = j0 * nao + i0;
+                dm_tensor = (size_t)j0 * nao + i0;
             }
 
             double v_kx[DM_BLOCK];
@@ -654,7 +655,8 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                                         size_t Npairs = npairs;
                                         dm_ijk = dm[dm_tensor + (n*Npairs+ij)*naux + k*nksh];
                                     } else {
-                                        dm_ijk = dm[dm_tensor + (n*nao+j)*nao+i] * density_auxvec[n*naux+k0+k];
+                                        size_t dm_idx = dm_tensor + ((size_t)n * nao + j) * nao + i;
+                                        dm_ijk = dm[dm_idx] * density_auxvec[n*naux+k0+k];
                                     }
                                     double prod_xy = Ixy * dm_ijk;
                                     double prod_xz = Ixz * dm_ijk;
@@ -782,7 +784,7 @@ int ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
                     int *ao_pair_loc, int aux_offset,
                     int nao, int npairs, int naux, int natm, cudaStream_t stream)
 {
-    size_t nao2 = nao * nao;
+    size_t nao2 = (size_t)nao * nao;
 
     cudaFuncSetAttribute(ejk_int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
