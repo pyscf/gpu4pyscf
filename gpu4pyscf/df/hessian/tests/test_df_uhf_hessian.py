@@ -291,7 +291,7 @@ class KnownValues(unittest.TestCase):
             if k_factor != 0:
                 vk = cp.einsum('ijkl,njk->nil', eri, dm)
                 return vj - k_factor * vk
-            return vj
+            return cp.broadcast_to(vj, dm.shape)
 
         for i, x in [(0, 0), (0, 1), (0, 2)]:
             v1 = eval_veff(i, x, disp)
