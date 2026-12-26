@@ -267,9 +267,10 @@ class SmallMetricAndResponse(unittest.TestCase):
         dm = cp.empty((0, self.mol.nao, self.mol.nao))
         for with_j, with_k in ((True, True), (True, False), (False, True)):
             with self.subTest(with_j=with_j, with_k=with_k):
-                vj, vk = df_jk.get_jk(dfobj, dm, with_j=with_j, with_k=with_k)
+                vj, vk = dfobj.get_jk(dm, with_j=with_j, with_k=with_k)
                 self.assertIs(vj, dm if with_j else None)
                 self.assertIs(vk, dm if with_k else None)
+        self.assertIsNone(dfobj.intopt)
         self.assertIsNone(dfobj._cderi)
 
     def test_mixed_exchange_ratio_limit(self):

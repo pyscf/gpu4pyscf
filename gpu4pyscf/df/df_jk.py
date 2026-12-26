@@ -537,7 +537,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
     if nocc == 0:
         # dms equals to 0. vj and vk must be all zeros.
-        return dms, dms
+        return (dms if with_j else None), (dms if with_k else None)
 
     if with_j:
         pair_addresses, diags = dfobj._cderi_idx
@@ -636,6 +636,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     return vj, vk
 
 def get_j(dfobj, dm, hermi=1):
+    if getattr(dm, 'size', 1) == 0:
+        return dm
     from gpu4pyscf.df.int3c2e_bdiv import int2c2e
     from gpu4pyscf.df import j_engine_3c2e
     if dfobj.intopt is None:
