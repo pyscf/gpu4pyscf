@@ -23,6 +23,7 @@ from pyscf.gto import ATOM_OF, PTR_COORD, Mole
 from pyscf.pbc import tools as pbctools
 from pyscf.pbc.tools.k2gamma import translation_vectors_for_kmesh
 from pyscf.pbc.lib.kpts_helper import is_zero
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _as_kpts_array
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import contract, asarray, hermi_triu
@@ -42,7 +43,7 @@ libpbc.int2c2e_deriv.restype = ctypes.c_int
 
 def int2c2e(auxcell, kpts=None, bvkmesh=None,
             omega=None, lr_factor=None, sr_factor=None):
-    '''SR 2c2e Coulomb integrals for the auxiliary basis set'''
+    '''Molecular 2c2e or periodic short-range 2c2e integrals for the auxiliary basis'''
     if bvkmesh is None:
         bvkmesh = kpts_to_bvkmesh(auxcell, kpts, bound_by_supmol=True)
     opt = Int2c2eOpt(auxcell, bvkmesh)
@@ -116,7 +117,7 @@ def _estimate_sr_2c2e_rcut(cell, omega, precision=None):
     rcut = (np.log(fac * rcut**(lk*2-1) + 1.) / theta)**.5
     return rcut
 
-def int2c2e_scheme(omega=0, gout_width=None, shm_size=SHM_SIZE, deriv=None,
+def int2c2e_scheme(*, gout_width=None, shm_size=SHM_SIZE, deriv=None,
                    cache_cart_idx=False):
     if deriv is None:
         deriv = (0, 0)
@@ -127,8 +128,6 @@ def int2c2e_scheme(omega=0, gout_width=None, shm_size=SHM_SIZE, deriv=None,
     nfj = (lj + 1) * (lj + 2) // 2
     order = li + lj + i_inc + j_inc
     nroots = order//2 + 1
-    if omega < 0:
-        nroots *= 2 # for short-range
     g_size = (li+1+i_inc) * (lj+1+j_inc)
     unit = g_size*3 + nroots*2 + 4
     if cache_cart_idx:
@@ -205,16 +204,17 @@ class Int2c2eOpt:
 
     def int2c2e(self, kpts=None, sort_output=True,
                 omega=None, lr_factor=None, sr_factor=None):
-        '''SR 2c2e Coulomb integrals for the auxiliary basis set'''
-        kpts = _as_kpts_array(kpts)
+        '''Molecular 2c2e or periodic short-range 2c2e integrals for the auxiliary basis'''
         from gpu4pyscf.pbc.df.int3c2e import fill_triu_bvk
         cell = self.cell
         bvkmesh = self.bvkmesh
         bvk_ncells = len(self.bvkmesh_Ls)
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
+        if sr_factor == 0:
+            omega = abs(omega)
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
-            omega, gout_width=60, cache_cart_idx=True)
+            gout_width=60, cache_cart_idx=True)
         lmax = cell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
@@ -223,12 +223,12 @@ class Int2c2eOpt:
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
         rys_envs = self._rys_envs
+        rys = _get_rys_table(lmax + 1, omega, lr_factor, sr_factor)
         nao = cell.nao
         out = cp.empty((bvk_ncells, nao, nao))
         err = libpbc.fill_int2c2e(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.byref(rys_envs), ctypes.c_double(omega),
-            ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
+            ctypes.byref(rys_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(nbatches_shl_pair),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
@@ -246,6 +246,7 @@ class Int2c2eOpt:
         if kpts is None:
             out = out[0]
         elif not is_zero(kpts):
+            kpts = _as_kpts_array(kpts)
             expLk = cp.exp(1j*asarray(self.bvkmesh_Ls).dot(asarray(kpts).T))
             out = contract('lk,lpq->kpq', expLk, out)
         return out
@@ -261,7 +262,7 @@ class Int2c2eOpt:
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
 
         nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
-            omega, gout_width=20, deriv=(1,0))
+            gout_width=20, deriv=(1,0))
         lmax = cell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
@@ -270,12 +271,12 @@ class Int2c2eOpt:
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
         rys_envs = self._rys_envs
+        rys = _get_rys_table(lmax + 1, omega, lr_factor, sr_factor)
         nao = cell.nao
         out = cp.empty((bvk_ncells*3, nao, nao))
         err = libpbc.fill_int2c2e_ip1(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.byref(rys_envs), ctypes.c_double(omega),
-            ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
+            ctypes.byref(rys_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(nbatches_shl_pair),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
@@ -322,7 +323,8 @@ class Int2c2eOpt:
 
         omega, lr_factor, sr_factor = _check_rsh_factors(cell, omega, lr_factor, sr_factor)
 
-        nsp_per_block, gout_stride, shm_size = int2c2e_scheme(omega, deriv=(1,0))
+        nsp_per_block, gout_stride, shm_size = int2c2e_scheme(
+            deriv=(1,0))
         lmax = cell.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
@@ -331,13 +333,13 @@ class Int2c2eOpt:
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
         rys_envs = self._rys_envs
+        rys = _get_rys_table(lmax + 1, omega, lr_factor, sr_factor)
         grad_sigma = cp.zeros([cell.natm+3, 3])
         err = libpbc.int2c2e_deriv(
             ctypes.cast(grad_sigma[:-3].data.ptr, ctypes.c_void_p),
             ctypes.cast(grad_sigma[-3:].data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-            ctypes.byref(rys_envs), ctypes.c_double(omega),
-            ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
+            ctypes.byref(rys_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(nbatches_shl_pair),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),

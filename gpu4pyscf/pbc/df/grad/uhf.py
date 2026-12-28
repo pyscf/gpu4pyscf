@@ -21,6 +21,7 @@ import ctypes
 import numpy as np
 import cupy as cp
 from pyscf import lib
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, ndarray, get_avail_mem, empty_aligned)
@@ -488,6 +489,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
         head = pool[-1:]
         task_pool = empty_aligned((workers, POOL_SIZE*16), np.int32, alignment=128)
         int3c2e_envs = int3c2e_opt.int3c2e_envs
+        rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, -int3c2e_opt.omega)
         kern = libpbc.PBCsr_ejk_int3c2e_deriv
         aux0 = aux1 = 0
         max_aux_batch = int(np.diff(aux_loc[ksh_offsets_cpu]).max())
@@ -524,8 +526,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, hermi=0, j_factor=1., k_factor=1.,
                 ctypes.cast(ejk_sigma_sr[-3:].data.ptr, ctypes.c_void_p),
                 lib.c_null_ptr(),
                 ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(-int3c2e_opt.omega),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(task_pool.data.ptr, ctypes.c_void_p),
                 ctypes.cast(head.data.ptr, ctypes.c_void_p),

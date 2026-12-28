@@ -19,7 +19,6 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.dft import rks
 from gpu4pyscf.scf import hf, uhf, j_engine
 from gpu4pyscf.lib.cupy_helper import tag_array, asarray
-from gpu4pyscf.dft.numint import VV10EmulationMode
 from gpu4pyscf.lib import utils
 
 
@@ -38,6 +37,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         rks.initialize_grids(ks, mol, dm[0]+dm[1])
 
     ni = ks._numint
+    exx = enlc = 0
     if hermi == 2:  # because rho = 0
         n, exc, vxc = (0,0), 0, 0
     else:
@@ -50,8 +50,7 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
             else:
                 assert ni.libxc.is_nlc(ks.nlc)
                 xc = ks.nlc
-            vv10_emulation_mode = getattr(ks, "_vv10_emulation_mode", VV10EmulationMode.FULL_DOUBLE)
-            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm, vv10_emulation_mode=vv10_emulation_mode)
+            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm)
             exc += enlc
             vxc += vnlc
             log.debug('nelec with nlc grids = %s', n)
@@ -75,16 +74,17 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         if vj_last is not None:
             vhf += asarray(vhf_last.vj)
         vxc += vhf
-        exc += float(cupy.einsum('nij,nji->', dm_orig, vhf).real.get()) * .5
+        exx = float(cupy.einsum('nij,nji->', dm_orig, vhf).real.get()) * .5
         if ecoul is not None:
-            exc -= ecoul
+            exx -= ecoul
+        exc += exx
         log.timer_debug1('vk', *cput2)
     else:
         if vj_last is not None:
             vhf += asarray(vhf_last.vj)
         vxc += vhf
     t0 = log.timer('veff', *t0)
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, vj=vhf)
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=vhf)
     return vxc
 
 

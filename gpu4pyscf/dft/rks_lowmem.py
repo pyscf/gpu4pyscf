@@ -21,7 +21,7 @@ import cupy as cp
 from pyscf import lib as pyscf_lib
 from gpu4pyscf.lib import logger
 from gpu4pyscf.dft import numint, gen_grid, rks
-from gpu4pyscf.scf import hf_lowmem, jk, j_engine
+from gpu4pyscf.scf import hf, hf_lowmem, j_engine
 from gpu4pyscf.lib.cupy_helper import (
     tag_array, pack_tril, asarray)
 from pyscf import __config__
@@ -67,13 +67,8 @@ class RKS(rks.RKS):
         return rks.KohnShamDFT.dump_flags(self, verbose)
 
     def _get_k_sorted_mol(self, dm_or_wfn, hermi, omega, log):
-        mol = self.mol
-        with mol.with_range_coulomb(omega):
-            vhfopt = self._opt_gpu.get(omega)
-            if vhfopt is None:
-                vhfopt = self._opt_gpu[omega] = jk._VHFOpt(
-                    mol, self.direct_scf_tol).build()
-            return vhfopt.get_k(dm_or_wfn, hermi, log)
+        vhfopt = hf._get_vhfopt(self, self.mol, omega)
+        return vhfopt.get_k(dm_or_wfn, hermi, log)
 
     def get_veff(self, mol, dm_or_wfn, dm_last=None, vhf_last=None, hermi=1):
         '''Constructus the lower-triangular part of the Fock matrix.'''
@@ -93,6 +88,7 @@ class RKS(rks.RKS):
 
         ni = self._numint
         n, exc, vxc = ni.nr_rks(mol, self.grids, self.xc, dm)
+        exx = enlc = 0
         if self.do_nlc():
             if ni.libxc.is_nlc(self.xc):
                 xc = self.xc
@@ -108,11 +104,6 @@ class RKS(rks.RKS):
         cput1 = log.timer('vxc', *cput0)
 
         omega = mol.omega
-        if omega in self._opt_gpu:
-            vhfopt = self._opt_gpu[omega]
-        else:
-            self._opt_gpu[omega] = vhfopt = jk._VHFOpt(
-                mol, self.direct_scf_tol).build()
         if omega in self._opt_jengine:
             jopt = self._opt_jengine[omega]
         else:
@@ -137,8 +128,9 @@ class RKS(rks.RKS):
         vk = None
         if ni.libxc.is_hybrid_xc(self.xc):
             omega, alpha, hyb = ni.rsh_and_hybrid_coeff(self.xc, spin=mol.spin)
+            vhfopt = hf._get_vhfopt(self, mol, omega, alpha, hyb)
             dm = lambda: self._delta_rdm1(dm_or_wfn, dm_last, vhfopt)
-            vk = vhfopt.get_k(dm, hermi, log, omega, alpha, hyb)
+            vk = vhfopt.get_k(dm, hermi, log)
             assert vk.ndim == 3
             vk = vhfopt.apply_coeff_CT_mat_C(vk[0])
             vk = pack_tril(vk)
@@ -151,15 +143,15 @@ class RKS(rks.RKS):
                 dm = dm_or_wfn.copy()
             nao = dm.shape[-1]
             dm[cp.diag_indices(nao)] *= .5
-            exc += float(pack_tril(dm).dot(vhf).get())
-            exc -= ecoul
+            exx = float(pack_tril(dm).dot(vhf).get()) - ecoul
+            exc += exx
             log.timer_debug1('vk', *cput2)
         else:
             vxc += vhf
 
         vxc = vxc.get()
         log.timer('veff', *cput0)
-        vxc = pyscf_lib.tag_array(vxc, ecoul=ecoul, exc=exc, vj=vhf.get())
+        vxc = pyscf_lib.tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=vhf.get())
         return vxc
 
     def energy_elec(self, dm_or_wfn, h1e, vhf):
@@ -178,12 +170,16 @@ class RKS(rks.RKS):
         e1 = float(h1e.dot(dm_tril) * 2)
         ecoul = vhf.ecoul
         exc = vhf.exc
+        exx = vhf.exx
+        enlc = vhf.enlc
         e2 = ecoul + exc
         e_tot = e1 + e2
         self.scf_summary['e1'] = e1
         self.scf_summary['e2'] = e2
         self.scf_summary['coul'] = ecoul
         self.scf_summary['exc'] = exc
+        self.scf_summary['exx'] = exx # Attention: exx is also included in exc
+        self.scf_summary['enlc'] = enlc # Attention: enlc is also included in exc
         logger.debug(self, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s', e1, e2, ecoul, exc)
         return e_tot, e2
 

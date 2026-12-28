@@ -16,7 +16,6 @@ import unittest
 import numpy as np
 import pyscf
 from gpu4pyscf.dft import rks
-from gpu4pyscf.dft.numint import XCAOContractionEmulationMode
 from gpu4pyscf.lib.multi_gpu import num_devices
 
 
@@ -41,7 +40,7 @@ def tearDownModule():
     del mol
 
 
-def run_energy_and_grad(mol, xc, emulation_mode, density_fitting=False):
+def run_energy_and_grad(mol, xc, density_fitting=False):
     mf = rks.RKS(mol, xc = xc)
     mf.grids.atom_grid = (99, 590)
     mf.nlcgrids.atom_grid = (50, 194)
@@ -49,7 +48,7 @@ def run_energy_and_grad(mol, xc, emulation_mode, density_fitting=False):
     mf.direct_scf_tol = 1e-14
     if density_fitting:
         mf = mf.density_fit(auxbasis='def2-universal-jkfit')
-    mf._xc_ao_contraction_emulation_mode = emulation_mode
+    mf._numint.mixed_precision = True
     e_tot = mf.kernel()
     assert mf.converged
 
@@ -64,17 +63,12 @@ class KnownValues(unittest.TestCase):
         e_ref = ref['energy']
         g_ref = ref['gradient']
         cyc_ref = ref['cycles']
-        for mode in (
-            XCAOContractionEmulationMode.OZAKI2_AGGRESSIVE,
-            XCAOContractionEmulationMode.OZAKI2_CONSERVATIVE,
-        ):
-            e_emul, g_emul, cyc_emul = run_energy_and_grad(
-                mol_in, xc, mode,
-                density_fitting=density_fitting,
-            )
-            self.assertLess(abs(e_emul - e_ref), 1e-10)
-            self.assertLessEqual(abs(cyc_emul - cyc_ref), 2)
-            self.assertLess(np.max(np.abs(g_emul - g_ref)), 1e-6)
+        e_emul, g_emul, cyc_emul = run_energy_and_grad(
+            mol_in, xc, density_fitting=density_fitting,
+        )
+        self.assertLess(abs(e_emul - e_ref), 1e-10)
+        self.assertLessEqual(abs(cyc_emul - cyc_ref), 2)
+        self.assertLess(np.max(np.abs(g_emul - g_ref)), 1e-6)
 
     @unittest.skipIf(num_devices > 1, '')
     def test_gga_wb97x_rks(self):

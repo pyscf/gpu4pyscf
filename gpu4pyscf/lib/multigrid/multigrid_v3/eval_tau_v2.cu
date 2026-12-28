@@ -55,15 +55,15 @@ void eval_tau_kernel(double *rho_c, double *tau_c, double *dm, PBCIntEnvVars env
     float2 y_range = atom_frac_ranges[nseg  +segment_id];
     float2 z_range = atom_frac_ranges[nseg*2+segment_id];
     if (thread_id == 0) {
-        b_start = ceilf(y_range.x * mesh_b);
-        c_start = ceilf(z_range.x * mesh_c);
-        b_stop = ceilf(y_range.y * mesh_b);
-        c_stop = ceilf(z_range.y * mesh_c);
-        int a_start = ceilf(x_range.x * mesh_a);
+        b_start = ceilf(D2X(y_range) * mesh_b);
+        c_start = ceilf(D2X(z_range) * mesh_c);
+        b_stop = ceilf(D2Y(y_range) * mesh_b);
+        c_stop = ceilf(D2Y(z_range) * mesh_c);
+        int a_start = ceilf(D2X(x_range) * mesh_a);
         a_index = a_start + a_index_id;
     }
     __syncthreads();
-    int a_stop = ceilf(x_range.y * mesh_a);
+    int a_stop = ceilf(D2Y(x_range) * mesh_a);
     if (a_index >= a_stop) {
         return;
     }

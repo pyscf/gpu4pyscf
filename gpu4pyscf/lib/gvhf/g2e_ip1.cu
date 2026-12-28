@@ -40,16 +40,13 @@ static void GINTg0_2e_2d4d_ip1(GINTEnvVars envs, double* __restrict__ g, double 
   double a1 = aij * akl;
   double a0 = a1 / aijkl;
   double omega = envs.omega;
-  double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-  a0 *= theta;
 
   double eij = e12[prim_ij];
   double ekl = e12[prim_kl];
   double fac = eij * ekl * sqrt(a0 / (a1 * a1 * a1));
   double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
   double uw[NROOTS*2];
-  GINTrys_root<NROOTS>(x, uw);
-  GINTscale_u<NROOTS>(uw, theta);
+  GINTrys_root<NROOTS>(a0, x, omega, uw);
 
   double* __restrict__ u = uw;
   double* __restrict__ w = u + NROOTS;

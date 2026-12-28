@@ -15,6 +15,7 @@
 import numpy as np
 import cupy as cp
 import scipy
+from scipy.special import log_ndtr, logsumexp
 from pyscf import __config__, lib
 from pyscf.scf import addons as cpu_addons
 from pyscf.scf.addons import (_fermi_smearing_occ, _gaussian_smearing_occ,
@@ -56,23 +57,66 @@ def smearing_(mf, *args, **kwargs):
 
 
 def _smearing_optimize(f_occ, mo_es, nocc, sigma):
-    def rootfn(m):
-        mo_occ = f_occ(m, mo_es, sigma)
-        return mo_occ.sum() - nocc
+    """Find the chemical potential for one set of orbitals sharing a fixed count.
 
-    # it's okay to set small xtol according to the docs.
-    mu = scipy.optimize.bisect(rootfn, mo_es.min()-10., mo_es.max()+10.,
-                               xtol=1e-16, maxiter=10000)
+    ``mo_es`` is a flat NumPy array of physical orbital energies in Hartree.
+    ``sigma`` is the positive smearing width in Hartree. ``f_occ`` is PySCF's
+    Fermi-Dirac or Gaussian occupation function. Each orbital has unit capacity
+    here: for a spin-restricted calculation the caller passes N/2 as ``nocc``
+    and doubles the returned occupations, even when N is odd.
+
+    Return (mu, occupations) in Hartree and in the original orbital order,
+    respectively. Empty and full channels have no finite solution at positive
+    width; return their limiting chemical potentials and exact occupations.
+    Raise ValueError if the requested count exceeds the available capacity
+    or is negative.
+    """
+    if not 0 <= nocc <= mo_es.size:
+        raise ValueError(f'Cannot fit {nocc} occupations in {mo_es.size} orbitals')
+    if nocc == 0:
+        return -np.inf, np.zeros_like(mo_es)
+    if nocc == mo_es.size:
+        return np.inf, np.ones_like(mo_es)
+
+    if nocc == int(nocc):
+        # For two electrons in [-5, -1, 1, 2] Ha with Fermi smearing
+        # (sigma = 0.01 Ha), the old bisection returned mu = 0.1875 Ha.
+        # The levels at -1 and +1 dominate, so mu should be nearly zero.
+        # But sum(f) rounds to 2 at both values, so bisection stopped early.
+        # Instead, balance electrons above the gap against holes below it
+        # in log space to retain the tiny differences lost in the sum.
+        n = int(nocc)
+        energies = np.partition(mo_es, n)
+        filled, empty = energies[:n], energies[n:]
+
+        def log_occ(x):
+            # x = (mu - energy) / sigma. Both smearings obey 1-f(x) = f(-x),
+            # so the hole probability never requires subtracting from one.
+            if f_occ is _fermi_smearing_occ:
+                return -np.logaddexp(0., -x)
+            # 0.5 * erfc(-x) is the normal CDF at sqrt(2) * x.
+            return log_ndtr(np.sqrt(2.) * x)
+
+        def rootfn(m):
+            electrons = logsumexp(log_occ((m - empty) / sigma))
+            holes = logsumexp(log_occ((filled - m) / sigma))
+            return electrons - holes
+    else:
+        # A fractional target requires partial filling, not equal populations
+        # of electrons and holes across an integer partition.
+        def rootfn(m):
+            return f_occ(m, mo_es, sigma).sum() - nocc
+
+    # Retain the 10 Ha bracket for narrow smearings and extend it for large
+    # sigma. Near mu = 0 the absolute tolerance controls the error in mu/sigma.
+    margin = max(10., 64 * sigma)
+    mu = scipy.optimize.brentq(rootfn, mo_es.min()-margin, mo_es.max()+margin,
+                               xtol=np.finfo(float).eps * sigma, maxiter=10000)
 
     cur_err = abs(rootfn(mu))
 
-    # Check if we can further improve mu by moving it up/down
-    # by the minimum machine-representable amount.
-    # In many cases with Fermi-type smearing and sigma~1e-6,
-    # the minimum possible error is still >1e-11 because the
-    # smearing function is just so sharp. Because xtol is set to 1e-16 above,
-    # this should not take too many iterations.
-
+    # Brent's relative tolerance can leave mu a few floats from the best
+    # representable root. At small sigma even one ULP can change the count.
     iters, maxiter = 0, 1000
 
     while abs(rootfn(np.nextafter(mu, np.inf))) < cur_err and iters < maxiter:
@@ -85,6 +129,8 @@ def _smearing_optimize(f_occ, mo_es, nocc, sigma):
         cur_err = abs(rootfn(mu))
         iters += 1
 
+    # Use the untruncated tails only to locate mu. Returning PySCF's own
+    # occupations preserves its 40-sigma Fermi cutoff for mo_occ > 0 masks.
     return mu, f_occ(mu, mo_es, sigma)
 
 class _SmearingSCF:

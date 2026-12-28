@@ -180,6 +180,29 @@ class KSCFSmearing(unittest.TestCase):
     def tearDownClass(cls):
         del cls.small_kuhf
 
+    def test_krhf_odd_electron_count(self):
+        """Three Li cells require nine electrons, not five doubly filled states."""
+        crystal = self.small_kuhf[0].cell
+        mf = crystal.KRHF(kpts=crystal.make_kpts([3, 1, 1])).to_gpu()
+        # Only the half-filled level contributes appreciably to the entropy.
+        # At mu its contribution per spin is ln(2) or 1/(2 sqrt(pi)).
+        energies = cp.tile(cp.asarray([-2., 0., 2., 3., 4.]), (3, 1))
+        expected = np.tile([2., 1., 0., 0., 0.], (3, 1))
+        for method, entropy in [('fermi', 2*np.log(2)), ('gauss', 1/np.sqrt(np.pi))]:
+            with self.subTest(method=method):
+                gpu = smearing.smearing(mf, .01, method)
+                occ = gpu.get_occ(energies).get()
+                np.testing.assert_allclose(occ, expected, atol=2e-13, rtol=0)
+                self.assertAlmostEqual(occ.sum(), crystal.tot_electrons(3), 12)
+                self.assertAlmostEqual(gpu.entropy, entropy, 12)
+
+    def test_kuhf_insufficient_orbitals(self):
+        _, mf = self.small_kuhf
+        # One orbital per spin and k-point has room for four, not six, electrons.
+        energies = cp.asarray(SMALL_K_ENERGIES[:, :, :1])
+        with self.assertRaisesRegex(ValueError, 'Cannot fit'):
+            smearing.smearing(mf, .12, 'fermi').get_occ(energies)
+
     @unittest.skipIf(Version(pyscf.__version__) < Version('2.9'),
                          'PySCF 2.8: older smearing optimizer and untagged effective potential')
     def test_kuhf_fermi_occupations_and_entropy(self):

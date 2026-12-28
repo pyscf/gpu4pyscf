@@ -22,7 +22,7 @@
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/gxyz_offset.cuh"
 #include "vhf.cuh"
-#include "rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "rys_contract_k.cuh"
 #include "create_tasks.cu"
 #include "build_rys_gxyz.cuh"
@@ -30,7 +30,7 @@
 #define GOUT_WIDTH1     81
 
 __global__ static
-void rys_jk_kernel(RysIntEnvVars envs, JKMatrix jk, BoundsInfo bounds,
+void rys_jk_kernel(RysIntEnvVars envs, RysDesc rys, JKMatrix jk, BoundsInfo bounds,
                    float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                    float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                    uint32_t *pool, int *head, int gout_pattern, int reserved_shm_size)
@@ -113,7 +113,7 @@ while (1) {
     if (pair_kl0 >= bounds.npairs_kl) {
         break;
     }
-    if (jk.omega >= 0) {
+    if (rys.type != RYS_SR) {
         _fill_vjk_tasks(ntasks, pair_kl0, bas_kl_idx, pair_ij, ish, jsh,
                         q_cond_ij, q_cond_kl, dm_penalty,
                         (int *)shared_memory, envs, bounds);
@@ -257,8 +257,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_for_k(nroots, theta, rr, rw, jk.omega, jk.lr_factor, jk.sr_factor,
-                                nsq_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 int lij = li + lj;
                 int lkl = lk + ll;
                 for (int irys = 0; irys < nroots; ++irys) {
@@ -340,20 +339,19 @@ while (1) {
 
 extern void threads_scheme_for_k(int *scheme, BoundsInfo &bounds,
                                  int shm_size, int gout_stride_max);
-extern int rys_jk_unrolled(RysIntEnvVars *envs, JKMatrix *jk, BoundsInfo *bounds,
+extern int rys_jk_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKMatrix *jk, BoundsInfo *bounds,
                            float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                            float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                            uint32_t *pool, int *head, int workers, cudaStream_t stream);
 
 extern "C" {
 int RYS_build_jk(double *vj, double *vk, double *dm, int n_dm, int nao,
-                 double omega, double lr_factor, double sr_factor,
-                 RysIntEnvVars *envs, int *shls_slice, int shm_size,
+                 RysIntEnvVars *envs, const RysDesc *rys, int *shls_slice, int shm_size,
                  int npairs_ij, int npairs_kl,
                  uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                  float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                  float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
-                 uint32_t *pool, int *bas, double *env, cudaStream_t stream)
+                 uint32_t *pool, int *bas, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -377,9 +375,6 @@ int RYS_build_jk(double *vj, double *vk, double *dm, int n_dm, int nao,
     int ntiles_l = (nfl + 2) / 3;
     int order = li + lj + lk + ll;
     int nroots = order / 2 + 1;
-    if (omega < 0) { // SR ERIs
-        nroots *= 2;
-    }
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 1);
@@ -396,8 +391,8 @@ int RYS_build_jk(double *vj, double *vk, double *dm, int n_dm, int nao,
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int)*3, stream);
 
-    JKMatrix jk = {vj, vk, dm, n_dm, 0, omega, lr_factor, sr_factor};
-    if (!rys_jk_unrolled(envs, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
+    JKMatrix jk = {vj, vk, dm, n_dm, 0, rys->omega};
+    if (!rys_jk_unrolled(envs, rys, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
                          s_cond_ij, s_cond_kl, diffuse_exps, pool, head, workers, stream)) {
         const GXYZOffset *gxyz_offset = RYS_get_gxyz_offset(li, lj, lk, ll);
         int gout_pattern = (((li == 0) << 3) |
@@ -427,7 +422,7 @@ int RYS_build_jk(double *vj, double *vk, double *dm, int n_dm, int nao,
                 }
             }
             LAUNCH_KERNEL( rys_jk_kernel, blocks, threads, buflen, stream,
-                *envs, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
+                *envs, *rys, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
                 s_cond_ij, s_cond_kl, diffuse_exps, pool,
                 head + offset/256, gout_pattern, reserved_shm_size);
         };

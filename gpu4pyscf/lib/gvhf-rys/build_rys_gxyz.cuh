@@ -127,9 +127,9 @@
         int nst = nst_per_block; \
         int gx_len = nst * g_size; \
         if (gout_id == 0) { \
-            gx[gx_len*2] = rw[(irys*2+1)*nst]; \
+            gx[gx_len*2] = (active) ? rw[(irys*2+1)*nst] : 0.0; \
         } \
-        double rt = rw[irys*2*nst]; \
+        double rt = (active) ? rw[irys*2*nst] : 0.0; \
         double rt_aa = rt / (aij + ak); \
         double s0x, s1x, s2x; \
         if (lij > 0) { \

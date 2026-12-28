@@ -65,10 +65,12 @@ void GINTdel_basis_prod(BasisProdCache **pbp)
 
 void GINTinit_basis_prod(BasisProdCache **pbp, double diag_fac, int *ao_loc,
                          int *bas_pair2shls, int *bas_pairs_locs, int ncptype,
-                         int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
+                         int *atm, int natm, int *bas, int nbas, double *env,
+                         const double *rys, cudaStream_t stream)
 {
     BasisProdCache *bpcache = (BasisProdCache *)malloc(sizeof(BasisProdCache));
     memset(bpcache, 0, sizeof(BasisProdCache));
+    bpcache->rys = rys;
     *pbp = bpcache;
 
     GINTinit_contraction_types(bpcache, bas_pair2shls, bas_pairs_locs, ncptype,

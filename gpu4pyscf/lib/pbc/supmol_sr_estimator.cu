@@ -20,7 +20,7 @@
 
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 #include "gvhf-rys/rys_contract_k.cuh"
 
 #define THREADS         256
@@ -165,9 +165,9 @@ void fill_s_estimator(float *s_estimator, RysIntEnvVars envs,
 }
 
 __global__ static
-void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
+void q_cond_kernel(float *q_cond, RysIntEnvVars envs, RysDesc rys,
                    int64_t *bas_ij_idx, int *gout_stride_lookup,
-                  uint32_t npairs, double omega)
+                  uint32_t npairs)
 {
     setup_context();
     DYNAMIC_SHARED_PTR(float, shared_memory);
@@ -191,7 +191,7 @@ void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
     int kprim = iprim;
     int lprim = jprim;
     int lij = li + lj;
-    int nroots = (lij + 1) * 2;
+    int nroots = lij + 1;
     int stride_j = li + 1;
     int stride_k = stride_j * (lj + 1);
     int nfij = nfi * nfj;
@@ -297,10 +297,7 @@ void q_cond_kernel(float *q_cond, RysIntEnvVars envs,
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij / (aij + akl) * akl;
-                double lr_factor = 0.;
-                double sr_factor = 1.;
-                rys_roots_for_k(nroots, theta, rr, rw_cache, omega, lr_factor, sr_factor,
-                                nsp_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw_cache, nsp_per_block, gout_id, gout_stride);
                 for (int n = 0; n < nroots*2; ++n) {
                     __syncthreads();
                     if (gout_id == 0) {
@@ -514,15 +511,15 @@ int PBCfill_s_estimator(float *s_estimator, RysIntEnvVars *envs,
     return 0;
 }
 
-int PBCfill_qcond(float *q_cond, RysIntEnvVars *envs, int shm_size,
+int PBCfill_qcond(float *q_cond, RysIntEnvVars *envs, const RysDesc *rys, int shm_size,
                   int64_t *bas_ij_idx, int *gout_stride_lookup,
-                  uint32_t npairs, double omega, cudaStream_t stream)
+                  uint32_t npairs, cudaStream_t stream)
 {
     int sp_blocks = (npairs + SP_BLOCK_SIZE - 1) / SP_BLOCK_SIZE;
     auto blocks = make_grid(sp_blocks);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( q_cond_kernel, blocks, threads, shm_size, stream,
-        q_cond, *envs, bas_ij_idx, gout_stride_lookup, npairs, omega);
+        q_cond, *envs, *rys, bas_ij_idx, gout_stride_lookup, npairs);
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

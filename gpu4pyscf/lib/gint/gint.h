@@ -274,6 +274,7 @@ typedef struct {
     double *z12;
     double *a1;
     double *a2;
+    const double *rys;
 } BasisProdCache;
 
 typedef struct {

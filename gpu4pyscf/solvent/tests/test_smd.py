@@ -123,6 +123,20 @@ class KnownValues(unittest.TestCase):
         e_cds = smdobj.get_cds()
         assert numpy.abs(e_cds - 0.002298448590009083) < 1e-8
 
+    def test_cds_ecp(self):
+        atom = 'Xe 0 0 0; F 0 0 1.98; F 0 0 -1.98'
+        mol = gto.M(atom=atom, basis='def2-svp', ecp={'Xe': 'def2-svp'}, verbose=0)
+        e_cds, grad = smd.get_cds_legacy(smd.SMD(mol, solvent='water'))
+        assert numpy.abs(e_cds - 0.0029855181) < 1e-8
+        assert numpy.isfinite(grad).all()
+
+        # At fixed geometry, the CDS energy and gradient should be
+        # identical with and without the Xe ECP.
+        mol_no_ecp = gto.M(atom=atom, basis='def2-svp', verbose=0)
+        e_ref, grad_ref = smd.get_cds_legacy(smd.SMD(mol_no_ecp, solvent='water'))
+        assert numpy.abs(e_cds - e_ref) < 1e-8
+        assert numpy.abs(grad - grad_ref).max() < 1e-8
+
     def test_smd_solvent(self):
         mf = scf.RHF(mol)
         mf = mf.SMD()

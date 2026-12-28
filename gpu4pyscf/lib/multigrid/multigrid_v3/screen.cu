@@ -211,12 +211,12 @@ void atom_grid_ranges_kernel(float2 *atom_grid_ranges, float2 *grid_frac_ranges,
         float2 x_range = grid_frac_ranges[pair_id];
         float2 y_range = grid_frac_ranges[npairs+pair_id];
         float2 z_range = grid_frac_ranges[npairs*2+pair_id];
-        xfrac_lower = min(xfrac_lower, x_range.x);
-        yfrac_lower = min(yfrac_lower, y_range.x);
-        zfrac_lower = min(zfrac_lower, z_range.x);
-        xfrac_upper = max(xfrac_upper, x_range.y);
-        yfrac_upper = max(yfrac_upper, y_range.y);
-        zfrac_upper = max(zfrac_upper, z_range.y);
+        xfrac_lower = min(xfrac_lower, float(D2X(x_range)));
+        yfrac_lower = min(yfrac_lower, float(D2X(y_range)));
+        zfrac_lower = min(zfrac_lower, float(D2X(z_range)));
+        xfrac_upper = max(xfrac_upper, float(D2Y(x_range)));
+        yfrac_upper = max(yfrac_upper, float(D2Y(y_range)));
+        zfrac_upper = max(zfrac_upper, float(D2Y(z_range)));
     }
     atom_grid_ranges[        seg_id] = {xfrac_lower, xfrac_upper};
     atom_grid_ranges[nsegs  +seg_id] = {yfrac_lower, yfrac_upper};
@@ -236,14 +236,14 @@ void grid_range_to_tiles_kernel(int *grid_tile_idx, int64_t *dressed_bas_ij,
 
     int64_t bas_ij = bas_ij_idx[pair_id];
     float2 range = grid_frac_ranges[pair_id];
-    float xfrac_lower = range.x;
-    float xfrac_upper = range.y;
+    float xfrac_lower = D2X(range);
+    float xfrac_upper = D2Y(range);
     range = grid_frac_ranges[npairs+pair_id];
-    float yfrac_lower = range.x;
-    float yfrac_upper = range.y;
+    float yfrac_lower = D2X(range);
+    float yfrac_upper = D2Y(range);
     range = grid_frac_ranges[npairs*2+pair_id];
-    float zfrac_lower = range.x;
-    float zfrac_upper = range.y;
+    float zfrac_lower = D2X(range);
+    float zfrac_upper = D2Y(range);
 
     int tiles_x = (mesh_x + TILE - 1) / TILE;
     int tiles_y = (mesh_y + TILE - 1) / TILE;

@@ -49,13 +49,23 @@ __all__ = [
 @pyscf_lib.with_doc(jk.get_jk.__doc__)
 def get_jk(mol, dm, hermi=1, vhfopt=None, with_j=True, with_k=True,
            omega=None, lr_factor=None, sr_factor=None, verbose=None):
-    with mol.with_range_coulomb(omega):
-        vj, vk = jk.get_jk(mol, dm, hermi, vhfopt, with_j, with_k, omega,
-                           lr_factor, sr_factor, verbose)
+    vj, vk = jk.get_jk(mol, dm, hermi, vhfopt, with_j, with_k, omega,
+                       lr_factor, sr_factor, verbose)
     if not isinstance(dm, cupy.ndarray):
         if with_j: vj = vj.get()
         if with_k: vk = vk.get()
     return vj, vk
+
+def _get_vhfopt(mf, mol, omega, lr_factor=None, sr_factor=None):
+    """Cache one optimizer per requested operator on the SCF object."""
+    if omega is None:
+        omega = mol.omega
+    key = (omega, lr_factor, sr_factor)
+    if key not in mf._opt_gpu or mf._opt_gpu[key].mol is not mol:
+        mf._opt_gpu[key] = jk._VHFOpt(
+            mol, mf.direct_scf_tol, omega=omega, lr_factor=lr_factor,
+            sr_factor=sr_factor).build()
+    return mf._opt_gpu[key]
 
 def make_rdm1(mo_coeff, mo_occ):
     mo_coeff = cupy.asarray(mo_coeff)
@@ -1146,7 +1156,7 @@ class SCF(pyscf_lib.StreamObject):
         self.cycles = 0
         self.scf_summary = {}
 
-        self._opt_gpu = {None: None}
+        self._opt_gpu = {}
         self._opt_jengine = {None: None}
         self._eri = None # Note: self._eri requires large amount of memory
 
@@ -1507,7 +1517,7 @@ class SCF(pyscf_lib.StreamObject):
     def reset(self, mol=None):
         if mol is not None:
             self.mol = mol
-        self._opt_gpu = {None: None}
+        self._opt_gpu = {}
         self._opt_jengine = {None: None}
         self._eri = None
         self.scf_summary = {}
@@ -1525,16 +1535,16 @@ class SCF(pyscf_lib.StreamObject):
     def get_jk(self, mol, dm=None, hermi=1, with_j=True, with_k=True,
                omega=None, lr_factor=None, sr_factor=None):
         if dm is None: dm = self.make_rdm1()
-        if omega is None:
-            omega = mol.omega
-        vhfopt = self._opt_gpu.get(omega)
-        if vhfopt is None:
-            with mol.with_range_coulomb(omega):
-                vhfopt = self._opt_gpu[omega] = jk._VHFOpt(
-                    mol, self.direct_scf_tol).build()
-
-        return get_jk(mol, dm, hermi, vhfopt, with_j, with_k,
-                      omega, lr_factor, sr_factor)
+        # J follows mol.omega independently of the requested exchange operator.
+        jopt = _get_vhfopt(self, mol, mol.omega) if with_j else None
+        if not with_k:
+            return get_jk(mol, dm, hermi, jopt, with_j, with_k)
+        vhfopt = _get_vhfopt(self, mol, omega, lr_factor, sr_factor)
+        if with_j and jopt.rsh != vhfopt.rsh:
+            vj = get_jk(mol, dm, hermi, jopt, with_k=False)[0]
+            vk = get_jk(mol, dm, hermi, vhfopt, with_j=False)[1]
+            return vj, vk
+        return get_jk(mol, dm, hermi, vhfopt, with_j, with_k)
 
     @pyscf_lib.with_doc(j_engine.get_j.__doc__)
     def get_j(self, mol, dm, hermi=1, omega=None):
@@ -1554,12 +1564,8 @@ class SCF(pyscf_lib.StreamObject):
     def get_k(self, mol, dm, hermi=1, omega=None, lr_factor=None, sr_factor=None):
         if omega is None:
             omega = mol.omega
-        vhfopt = self._opt_gpu.get(omega)
-        with mol.with_range_coulomb(omega):
-            if vhfopt is None:
-                vhfopt = self._opt_gpu[omega] = jk._VHFOpt(
-                    mol, self.direct_scf_tol).build()
-            vk = jk.get_k(mol, dm, hermi, vhfopt, omega, lr_factor, sr_factor)
+        vhfopt = _get_vhfopt(self, mol, omega, lr_factor, sr_factor)
+        vk = jk.get_k(mol, dm, hermi, vhfopt)
         if not isinstance(dm, cupy.ndarray):
             vk = vk.get()
         return vk

@@ -21,14 +21,14 @@
 
 #include "gint/cuda_alloc.cuh"
 #include "gvhf-rys/vhf.cuh"
-#include "gvhf-rys/rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 //#include "gvhf-rys/create_tasks.cu"
 #include "gvhf-rys/rys_contract_k.cuh"
 #include "gvhf-rys/build_rys_gxyz.cuh"
 #include "pbc/create_tasks.cu"
 
 __global__ static
-void rys_ejk_deriv_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
+void rys_ejk_deriv_kernel(RysIntEnvVars envs, RysDesc rys, JKEnergy jk, BoundsInfo bounds,
                         double *sigma, int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                         int *bas_mask_idx, int *Ts_ij_lookup,
                         int nimgs, int nimgs_uniq_pair, int nbas_cell0, int nao,
@@ -353,7 +353,7 @@ while (1) {
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * akl / (aij + akl);
                 int nroots = bounds.nroots;
-                rys_roots_rs(nroots, theta, rr, jk.omega, rw, nsq_per_block, gout_id, gout_stride);
+                rys_roots(rys, nroots, theta, rr, rw, nsq_per_block, gout_id, gout_stride);
                 for (int irys = 0; irys < nroots; ++irys) {
                     BUILD_4C_GXYZ(lj, ll, task_id < ntasks);
                     if (task_id >= ntasks) {
@@ -533,20 +533,20 @@ while (1) {
     atomicAdd(sigma+8, sigma_zz);
 }
 
-//extern int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, JKEnergy *jk, BoundsInfo *bounds,
+//extern int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, const RysDesc *rys, JKEnergy *jk, BoundsInfo *bounds,
 //                        int *pool, double *dd_pool);
 
 extern "C" {
 int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
                        double *sigma, double *dm, int n_dm, int nao,
-                       RysIntEnvVars *envs, int *scheme, int *shls_slice,
+                       RysIntEnvVars *envs, const RysDesc *rys, int *scheme, int *shls_slice,
                        int npairs_ij, int npairs_kl,
                        int64_t *pair_ij_mapping, int64_t *pair_kl_mapping,
                        int *bas_mask_idx, int *Ts_ij_lookup, int nimgs, int nimgs_uniq_pair,
                        float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                        float *diffuse_exps, float *dm_cond, float cutoff,
                        int64_t *pool, double *dd_pool, int nbas_cell0,
-                       int *bas, double omega, cudaStream_t stream)
+                       int *bas, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -566,8 +566,6 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
     int nfl = (ll+1)*(ll+2)/2;
     int order = li + lj + lk + ll;
     int nroots = (order + 1) / 2 + 1;
-    // SR ERIs
-    nroots *= 2;
     int stride_j = li + 2;
     int stride_k = stride_j * (lj + 1);
     int stride_l = stride_k * (lk + 2);
@@ -582,16 +580,14 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
     }
     // *4 for the symmetry (i,j) = (j,i), (k,l) = (l,k) in J contraction
     // Additional factor 1/2 from the two-electron Coulomb operator
-    JKEnergy jk = {ejk, dm, 2.*j_factor, -k_factor, n_dm, omega};
-    jk.lr_factor = 0;
-    jk.sr_factor = 1;
+    JKEnergy jk = {ejk, dm, 2.*j_factor, -k_factor, n_dm, rys->omega};
 
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
 
-    if (1){//!rys_ejk_strain_deriv_unrolled(envs, &jk, &bounds, pool, dd_pool)) {
+    if (1){//!rys_ejk_strain_deriv_unrolled(envs, rys, &jk, &bounds, pool, dd_pool)) {
         int quartets_per_block = scheme[0];
         int gout_stride = scheme[1];
         int ij_prims = iprim * jprim;
@@ -610,7 +606,7 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
             }
         }
         LAUNCH_KERNEL( rys_ejk_deriv_kernel, blocks, threads, buflen, stream,
-                *envs, jk, bounds, sigma, pair_ij_mapping, pair_kl_mapping,
+                *envs, *rys, jk, bounds, sigma, pair_ij_mapping, pair_kl_mapping,
                 bas_mask_idx, Ts_ij_lookup, nimgs, nimgs_uniq_pair, nbas_cell0, nao,
                 q_cond_ij, q_cond_kl, s_cond_ij, s_cond_kl, diffuse_exps,
                 pool, dd_pool, head, reserved_shm_size);

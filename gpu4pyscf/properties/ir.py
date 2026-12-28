@@ -17,7 +17,7 @@ from pyscf.hessian import thermo
 import numpy as np
 import cupy
 from gpu4pyscf.lib.cusolver import eigh_std
-from pyscf.data import elements, nist
+from pyscf.data import nist
 from scipy.constants import physical_constants
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import contract
@@ -51,8 +51,7 @@ def eval_ir_freq_intensity(mf, hessian_obj):
     nao = mf.mol.nao
     dm0 = mf.make_rdm1()
 
-    atom_charges = mf.mol.atom_charges()
-    mass = cupy.array([elements.MASSES[atom_charges[i]] for i in range(natm)])
+    mass = cupy.asarray(mf.mol.atom_mass_list(isotope_avg=True))
     # hessian_mass = contract('ijkl,i,j->ijkl', hessian,
     #                          1/cupy.sqrt(mass), 1/cupy.sqrt(mass))
     hessian_mass = contract('ijkl,i->ijkl', cupy.array(hessian), 1/cupy.sqrt(mass))

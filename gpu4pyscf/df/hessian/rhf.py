@@ -24,6 +24,7 @@ Ref:
 import ctypes
 import numpy as np
 import cupy as cp
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib.cusolver import eigh_std
 from pyscf import lib
 from pyscf.gto import ATOM_OF
@@ -185,7 +186,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
             _auxvec = cp.asarray(auxvec)
 
         # ejk_int3c2e_ip2 contracts the derivatives and the pseudo DM/rho
-        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2(omega)
+        nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2()
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
@@ -214,6 +215,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
 
         # (20|0)(0|0)(0|00) + (10|1)(0|0)(0|00)
         int3c2e_envs = int3c2e_opt.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 2, omega, lr_factor, sr_factor)
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ejk = cp.zeros((natm, natm, 3, 3))
         buf = cp.empty((nao_pair*batch_size))
@@ -244,10 +246,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
                 ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
                 ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
                 lib.c_null_ptr(),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor),
-                ctypes.c_double(sr_factor),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(len(shl_pair_offsets) - 1),
                 ctypes.c_int(kend-kbatch),
@@ -301,10 +300,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1,
         # (00|1)(0|0)(1|00)
         # ...
         eval_ipaux = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ipaux(omega, 27), batch_size,
+            int3c2e_opt, int3c2e_scheme_ipaux(27), batch_size,
             'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
         eval_ip1 = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ip1(omega, 27), batch_size,
+            int3c2e_opt, int3c2e_scheme_ip1(27), batch_size,
             'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
 
         if j_factor != 0:
@@ -596,15 +595,14 @@ def _j_energy_per_atom(int3c2e_opt, dm, verbose=None):
         ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
         int3c2e_envs = int3c2e_opt.int3c2e_envs
+        rys = _get_rys_table()
         kern_ip2 = libvhf_rys.ejk_int3c2e_ip2
         ej = cp.zeros_like(ej_aux)
         err = kern_ip2(
             ctypes.cast(ej.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
-            ctypes.c_double(0.),
-            ctypes.c_double(1.), ctypes.c_double(1.),
-            ctypes.byref(int3c2e_envs),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(len(ksh_offsets_cpu) - 1),
@@ -659,10 +657,10 @@ def _j_energy_per_atom(int3c2e_opt, dm, verbose=None):
 
     omega = 0
     eval_ipaux, aux_sorting, aux_offsets = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ipaux(omega, 27), batch_size,
+        int3c2e_opt, int3c2e_scheme_ipaux(27), batch_size,
         'fill_int3c2e_ipaux', omega)
     eval_ip1 = _int3c2e_ip1_evaluator(
-        int3c2e_opt, int3c2e_scheme_ip1(omega, 27), batch_size,
+        int3c2e_opt, int3c2e_scheme_ip1(27), batch_size,
         'fill_int3c2e_ip1', omega)[0]
     num_aux_batches = len(aux_offsets) - 1
 
@@ -943,10 +941,10 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
             auxmol, _aux_sorting, omega, lr_factor, sr_factor)
 
         eval_ip1 = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ip1(omega, 27), batch_size,
+            int3c2e_opt, int3c2e_scheme_ip1(27), batch_size,
             'fill_int3c2e_ip1', omega, lr_factor, sr_factor)[0]
         eval_ipaux = _int3c2e_ip1_evaluator(
-            int3c2e_opt, int3c2e_scheme_ipaux(omega, 27), batch_size,
+            int3c2e_opt, int3c2e_scheme_ipaux(27), batch_size,
             'fill_int3c2e_ipaux', omega, lr_factor, sr_factor)[0]
 
         vhf_atm = cp.zeros((natm,3,nocc,nao))
@@ -1209,9 +1207,9 @@ def _get_veff(int3c2e_opt, mo_coeff, mo_occ, j_factor=1, k_factor=1,
     t0 = log.timer_debug1('get_veff', *t0)
     return vhf_atm
 
-def int3c2e_scheme_ip2(omega=0, gout_width=None):
+def int3c2e_scheme_ip2(gout_width=None):
     return int3c2e_scheme(
-        short_range=omega<0, gout_width=gout_width, deriv=(1,1,0))
+        gout_width=gout_width, deriv=(1,1,0))
 
 def _int2c2e_ip2_per_atom(mol, dm, omega=None, lr_factor=None, sr_factor=None):
     '''Second order nuclear derivatives of 2c2e Coulomb integrals.
@@ -1224,8 +1222,6 @@ def _int2c2e_ip2_per_atom(mol, dm, omega=None, lr_factor=None, sr_factor=None):
     lj = np.arange(L_AUX_MAX+1)
     order = li + lj + 2
     nroots = order//2 + 1
-    if omega < 0:
-        nroots *= 2 # for short-range
     g_size = (li+3)*(lj+1)
     unit = g_size*3 + nroots*2 + 4
     nsp_max = _nearest_power2(SHM_SIZE // (unit*8))
@@ -1240,16 +1236,14 @@ def _int2c2e_ip2_per_atom(mol, dm, omega=None, lr_factor=None, sr_factor=None):
 
     nbatches_shl_pair = len(shl_pair_offsets) - 1
     rys_envs = opt._rys_envs
+    rys = _get_rys_table(lmax + 2, omega, lr_factor, sr_factor)
     natm = mol.natm
     ejk = cp.zeros((natm, natm, 3, 3))
     libvhf_rys.e_int2c2e_ip2.restype = ctypes.c_int
     err = libvhf_rys.e_int2c2e_ip2(
         ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
         ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-        ctypes.byref(rys_envs),
-        ctypes.c_double(omega),
-        ctypes.c_double(lr_factor),
-        ctypes.c_double(sr_factor),
+        ctypes.byref(rys_envs), ctypes.byref(rys),
         ctypes.c_int(shm_size_max),
         ctypes.c_int(nbatches_shl_pair),
         ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),

@@ -66,3 +66,25 @@ int ECP_type2_ipvip_cart(double *gctr,
             const int *ecpbas, const int *ecploc,
             const int *atm, const int *bas, const double *env,
             const int li, const int lj, const int lc, cudaStream_t stream);
+
+// Fallbacks of ECP_type2_ip_cart, ECP_type2_ipipv_cart and
+// ECP_type2_ipvip_cart for shells whose general kernel needs more shared
+// memory than the device allows (ecp_type2_lowmem.cu).
+int ECP_type2_ip_cart_lowmem(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream);
+int ECP_type2_ipipv_cart_lowmem(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream);
+int ECP_type2_ipvip_cart_lowmem(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream);

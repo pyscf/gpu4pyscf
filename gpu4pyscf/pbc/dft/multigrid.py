@@ -42,22 +42,25 @@ from gpu4pyscf.__config__ import props as gpu_specs
 
 __all__ = ['MultiGridNumInt']
 
-try:
-    libmgrid = load_library('libmgrid')
-    libmgrid.MG_eval_rho_orth.restype = ctypes.c_int
-    libmgrid.MG_eval_mat_lda_orth.restype = ctypes.c_int
-    libmgrid.MG_eval_mat_gga_orth.restype = ctypes.c_int
-    libmgrid.MG_init_constant.restype = ctypes.c_int
-    libmgrid.ovlp_mask_estimation.restype = ctypes.c_int
-    libmgrid.filter_supmol_bas.restype = ctypes.c_int
-    libmgrid.MG_warp_size.restype = ctypes.c_int
+libmgrid = None
+
+def _load_libmgrid():
+    global libmgrid, WARP_SIZE
+    if libmgrid is not None:
+        return
+    mgrid = load_library('libmgrid')
+    mgrid.MG_eval_rho_orth.restype = ctypes.c_int
+    mgrid.MG_eval_mat_lda_orth.restype = ctypes.c_int
+    mgrid.MG_eval_mat_gga_orth.restype = ctypes.c_int
+    mgrid.MG_init_constant.restype = ctypes.c_int
+    mgrid.ovlp_mask_estimation.restype = ctypes.c_int
+    mgrid.filter_supmol_bas.restype = ctypes.c_int
+    mgrid.MG_warp_size.restype = ctypes.c_int
     # Effective wavefront width of the running GPU (32 on RDNA/NVIDIA, 64 on
     # GCN/CDNA), queried from the compiled library so the `pool` scratch sized below
     # matches the per-arch device WARP_SIZE stride in a single multi-arch build.
-    WARP_SIZE = libmgrid.MG_warp_size() if libmgrid is not None else 32
-except OSError:
-    libmgrid = None
-    WARP_SIZE = 32
+    WARP_SIZE = mgrid.MG_warp_size()
+    libmgrid = mgrid
 
 PRIMBAS_ANG = 0
 PRIMBAS_EXP = 1
@@ -578,7 +581,7 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     if len(shape) == 3 and shape[0] != kpts_band.shape[0]:
         shape[0] = kpts_band.shape[0]
     veff = veff.reshape(shape)
-    veff = tag_array(veff, ecoul=ecoul, exc=excsum)
+    veff = tag_array(veff, ecoul=ecoul, exc=excsum, exx=0, enlc=0)
     return nelec, excsum, veff
 
 # Note nr_uks handles only one set of KUKS density matrices (alpha, beta) in
@@ -678,7 +681,7 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     if len(shape) == 4 and shape[1] != kpts_band.shape[1]:
         shape[1] = kpts_band.shape[1]
     veff = veff.reshape(shape)
-    veff = tag_array(veff, ecoul=ecoul, exc=excsum)
+    veff = tag_array(veff, ecoul=ecoul, exc=excsum, exx=0, enlc=0)
     return nelec, excsum, veff
 
 def get_rho(ni, dm, kpts=None):
@@ -1362,6 +1365,7 @@ class MultiGridNumInt(MultiGridNumIntBase):
         warnings.warn(
             'multigrid is deprecated. Use multigrid_v3 instead',
             DeprecationWarning, stacklevel=2)
+        _load_libmgrid()
         self.mesh = cell.mesh
         self.reset(cell)
 

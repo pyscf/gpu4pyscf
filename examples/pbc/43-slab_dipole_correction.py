@@ -22,7 +22,8 @@ Self-consistent dipole correction for a neutral polar slab.
 
 The slab normal is z. Automatic selection places the sawtooth discontinuity
 inside a low-density vacuum window; the cut remains fixed during SCF.
-The default potential gauge has zero volume-weighted average on the grid.
+The potential zero is automatic: the analytic cell average is zero,
+independently of the integration grid.
 Energies, the KS potential and nuclear gradients are supported, but stress is
 not implemented.
 '''
@@ -35,13 +36,11 @@ kpts = cell.make_kpts([2, 2, 1])
 mf = dft.KRKS(cell, kpts, xc='pbe').multigrid_numint()
 slab_dipole_correction(mf)
 
-# IMPORTANT: z0 and cut are always in Bohr, regardless of cell.unit.
-# slab_dipole_correction(mf, z0=10.0)          # automatic cut, v_dip(10) = 0
-# slab_dipole_correction(mf, cut=20.0)         # manual cut, zero-average potential
-# slab_dipole_correction(mf, z0=10.0, cut=20.0)
-# The cut must lie in vacuum; changing z0 leaves this cut fixed.
+# IMPORTANT: cut is always in Bohr, regardless of cell.unit.
+# slab_dipole_correction(mf, cut=20.0)         # manual cut in vacuum
+# The zero is chosen at (cut + L/2) % L.
 # To match PySCF's slab_center=10 Bohr convention:
-# slab_dipole_correction(mf, z0=10.0, cut=10.0+cell.lattice_vectors()[2, 2]/2)
+# slab_dipole_correction(mf, cut=10.0+cell.lattice_vectors()[2, 2]/2)
 
 mf.kernel()
 veff = mf.get_veff()

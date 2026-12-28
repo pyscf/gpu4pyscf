@@ -375,8 +375,6 @@ static void GINTfill_int3c2e_ipvip1_kernel000(GINTEnvVars envs, ERITensor eri, B
         const double aijkl = aij + akl;
         const double a1 = aij * akl;
         double a0 = a1 / aijkl;
-        const double theta = omega > 0.0 ? omega * omega / (omega * omega + a0) : 1.0;
-        a0 *= theta;
         const double x = a0 * (xijxkl * xijxkl + yijykl * yijykl + zijzkl * zijzkl);
         const double fac = norm * eij * ekl * sqrt(a0 / (a1 * a1 * a1));
         //double fac = norm * eij * ekl / (sqrt(aijkl) * a1);
@@ -385,8 +383,7 @@ static void GINTfill_int3c2e_ipvip1_kernel000(GINTEnvVars envs, ERITensor eri, B
         const double aj2 = -2.0*exp_ket[ij];
 
         double rw[4];
-        GINTrys_root<2>(x, rw);
-        GINTscale_u<2>(rw, theta);
+        GINTrys_root<2>(a0, x, omega, rw);
 
         for (int irys = 0; irys < 2; ++irys) {
             const double root0 = rw[irys];

@@ -116,12 +116,16 @@ def energy_elec(mf, dm=None, h1e=None, vhf=None):
     e1 = float(cp.einsum('ij,ji->', h1e, dm).real.get())
     ecoul = vhf.ecoul.real
     exc = vhf.exc.real
+    exx = vhf.exx
+    enlc = vhf.enlc
     E_U = vhf.E_U
     e2 = ecoul + exc + E_U
     mf.scf_summary['e1'] = e1
     mf.scf_summary['e2'] = e2
     mf.scf_summary['coul'] = ecoul
     mf.scf_summary['exc'] = exc
+    mf.scf_summary['exx'] = exx # Attention: exx is also included in exc
+    mf.scf_summary['enlc'] = enlc # Attention: enlc is also included in exc
     mf.scf_summary['E_U'] = E_U
     logger.debug(mf, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s  EU = %s',
                  e1, e2, ecoul, exc, E_U)

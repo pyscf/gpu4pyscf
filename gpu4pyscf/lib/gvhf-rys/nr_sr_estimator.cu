@@ -20,7 +20,7 @@
 
 #include "gint/cuda_alloc.cuh"
 #include "vhf.cuh"
-#include "rys_roots_for_k.cu"
+#include "rys/rsh_rys_roots.cuh"
 //#include "create_tasks.cu"
 #include "rys_contract_k.cuh"
 
@@ -96,9 +96,8 @@ void fill_s_estimator_kernel(float *s_estimator, RysIntEnvVars envs,
 }
 
 static __global__
-void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
-                        int *shl_pair_offsets, int *gout_stride_lookup,
-                          double omega, double lr_factor, double sr_factor)
+void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, RysDesc rys, uint32_t *bas_ij_idx,
+                        int *shl_pair_offsets, int *gout_stride_lookup)
 {
     setup_context();
     int sp_block_id = blockIdx_x;
@@ -139,9 +138,6 @@ void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
         jprim = bas[jsh0*BAS_SLOTS+NPRIM_OF];
         int lij = li + lj;
         nroots = lij + 1;
-        if (omega < 0) {
-            nroots *= 2;
-        }
         gout_stride = gout_stride_lookup[li*LMAX1+lj];
         nsp_per_block = THREADS / gout_stride;
         int stride_j = li + 1;
@@ -248,8 +244,7 @@ void int2e_qcond_kernel(float *q_out, RysIntEnvVars envs, uint32_t *bas_ij_idx,
                 }
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij / (aij + akl) * akl;
-                rys_roots_for_k(nroots, theta, rr, rw_cache, omega, lr_factor, sr_factor,
-                                nsp_per_block, gout_stride, gout_id);
+                rys_roots(rys, nroots, theta, rr, rw_cache, nsp_per_block, gout_id, gout_stride);
                 for (int n = 0; n < nroots*2; ++n) {
                     __syncthreads();
                     if (gout_id == 0) {
@@ -423,19 +418,15 @@ int fill_s_estimator(float *s_estimator, RysIntEnvVars *envs,
     return 0;
 }
 
-int int2e_qcond_estimator(float *q_out, RysIntEnvVars *envs, int shm_size,
+int int2e_qcond_estimator(float *q_out, RysIntEnvVars *envs, const RysDesc *rys, int shm_size,
                           int nbatches_shl_pair, uint32_t *bas_ij_idx,
                           int *shl_pair_offsets, int *gout_stride_lookup,
-                          double omega, double lr_factor, double sr_factor, cudaStream_t stream)
+                          cudaStream_t stream)
 {
-    // NOTE: was 2D in SYCL (threads(1,THREADS)) because rys_roots_for_k()
-    // queried get_nd_item<2>; those helpers now use setup_context(), so a
-    // uniform 3D launch serves both backends (x = THREADS, 1 batch/group).
     auto blocks = make_grid(nbatches_shl_pair);
     auto threads = make_block(THREADS);
     LAUNCH_KERNEL( int2e_qcond_kernel, blocks, threads, shm_size, stream,
-        q_out, *envs, bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
-        omega, lr_factor, sr_factor);
+        q_out, *envs, *rys, bas_ij_idx, shl_pair_offsets, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in int2e_qcond_kernel: %s\n", cudaGetErrorString(err));

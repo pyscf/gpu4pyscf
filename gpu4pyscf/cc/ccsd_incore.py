@@ -34,6 +34,7 @@ from pyscf import __config__
 from gpu4pyscf.lib.cupy_helper import (
     load_library, get_avail_mem, fill_symmetric, contract)
 from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.scf import int4c2e
 
 BLKMIN = getattr(__config__, 'cc_ccsd_blkmin', 4)
@@ -233,6 +234,7 @@ def _direct_ovvv_vvvv(mycc, t1, t2):
         # An additional integer to count for the proccessed pair_ijs
         pool = cp.empty(workers*int4c2e.QUEUE_DEPTH+1, dtype=np.int32)
         rys_envs = vhfopt.rys_envs
+        rys = _get_rys_table()
         kern = int4c2e.libvhf_rys.RYS_fill_int4c2e
         bas_pair_keys = list(bas_pair_cache.keys())
 
@@ -263,9 +265,7 @@ def _direct_ovvv_vvvv(mycc, t1, t2):
                 err = kern(
                     ctypes.cast(eri_tmp[ij0:ij1].data.ptr, ctypes.c_void_p),
                     ctypes.c_int(nao_kl_pairs),
-                    ctypes.c_double(0.),
-                    ctypes.c_double(1.), ctypes.c_double(0.),
-                    ctypes.byref(rys_envs), (ctypes.c_int*8)(*shls_slice),
+                    ctypes.byref(rys_envs), ctypes.byref(rys), (ctypes.c_int*8)(*shls_slice),
                     ctypes.c_int(int4c2e.shm_size),
                     ctypes.c_int(npairs_ij), ctypes.c_int(npairs_kl),
                     ctypes.cast(pair_ij_mapping.data.ptr, ctypes.c_void_p),

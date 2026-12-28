@@ -48,18 +48,15 @@ if (USE_SYCL)
   # a seperate TU and cause multi-definition error from all the
   # `#inlcudes <>` of this file
   set_source_files_properties(
-    ${CMAKE_CURRENT_SOURCE_DIR}/rys_roots_for_k.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/rys_roots.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/rys_contract_k.cuh
     ${CMAKE_CURRENT_SOURCE_DIR}/vhf.cuh
-    ${CMAKE_CURRENT_SOURCE_DIR}/rys_roots.cuh
     PROPERTIES HEADER_FILE_ONLY ON
   )
 
   set_target_properties(gvhf_rys PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
 else()
-  list(APPEND GPU_SRCS rys_constant.cu rys_roots_dat.cu)
+  list(APPEND GPU_SRCS rys_constant.cu)
   add_library(gvhf_rys SHARED ${GPU_SRCS})
 
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --ptxas-options=-v")# -maxrregcount=128")
@@ -77,3 +74,4 @@ endif()
 
 target_link_libraries(gvhf_rys PRIVATE OpenMP::OpenMP_C)
 gpu4pyscf_configure_gpu_target(gvhf_rys)
+add_dependencies(gvhf_rys rys)

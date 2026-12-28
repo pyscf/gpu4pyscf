@@ -26,6 +26,7 @@ from pyscf.lib.parameters import ANGULAR
 from pyscf import gto
 from pyscf.gto.mole import (
     ANG_OF, ATOM_OF, PTR_COORD, PTR_EXP, NPRIM_OF, NCTR_OF, conc_env)
+from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     load_library, contract, dist_matrix, asarray, hermi_triu, transpose_sum,
@@ -180,7 +181,7 @@ class Int3c2eOpt:
         omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            short_range=omega<0, gout_width=54, cache_cart_idx=True)
+            gout_width=54, cache_cart_idx=True)
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
@@ -271,6 +272,7 @@ class Int3c2eOpt:
         pool = cp.empty(workers * POOL_SIZE + 1)
         kern = libvhf_rys.fill_int3c2e
         int3c2e_envs = self.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 1, omega, lr_factor, sr_factor)
 
         def evaluate_j3c(shl_pair_batch_id=0, aux_batch_id=0, out=None):
             pair_split0 = pair_splits[shl_pair_batch_id]
@@ -291,10 +293,8 @@ class Int3c2eOpt:
                 return out
             err = kern(
                 ctypes.cast(out.data.ptr, ctypes.c_void_p),
-                ctypes.byref(int3c2e_envs),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
                 ctypes.cast(pool.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(omega),
-                ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
                 ctypes.c_int(shm_size_max),
                 ctypes.c_int(pair_split1 - pair_split0),
                 ctypes.c_int(aux_split1 - aux_split0),
@@ -363,7 +363,7 @@ class Int3c2eOpt:
         dm = cp.asarray(dm.reshape(n_dm,nao,nao), order='C')
 
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            short_range=mol.omega<0, cache_cart_idx=True)
+            cache_cart_idx=True)
         lmax = mol.uniq_l_ctr[:,0].max()
         laux = auxmol.uniq_l_ctr[:,0].max()
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
@@ -372,13 +372,14 @@ class Int3c2eOpt:
         gout_stride = cp.asarray(gout_stride, dtype=np.int32)
 
         int3c2e_envs = self.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 1, mol.omega)
         naux = auxmol.nao
         vj_aux = cp.zeros((n_dm, naux))
         err = libvhf_rys.contract_int3c2e_dm(
             ctypes.cast(vj_aux.data.ptr, ctypes.c_void_p),
             ctypes.cast(dm.data.ptr, ctypes.c_void_p),
             ctypes.c_int(n_dm), ctypes.c_int(naux),
-            ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size_max),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys), ctypes.c_int(shm_size_max),
             ctypes.c_int(nbas_aux),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
@@ -415,7 +416,7 @@ class Int3c2eOpt:
         sizeof_float64 = 8
         shm_size = SHM_SIZE - dm_batch_size*nfk_max * sizeof_float64
         nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-            short_range=mol.omega<0, shm_size=shm_size,
+            shm_size=shm_size,
             gout_width=36, cache_cart_idx=True)
         shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
         shm_size_max += dm_batch_size*nfk_max * sizeof_float64
@@ -432,13 +433,14 @@ class Int3c2eOpt:
                    len(shl_pair_offsets)-1, len(ksh_offsets)-1, shm_size_max)
 
         int3c2e_envs = self.int3c2e_envs
+        rys = _get_rys_table(lmax + laux // 2 + 1, mol.omega)
         nao = mol.nao
         vj = cp.zeros((n_dm, nao, nao))
         err = libvhf_rys.contract_int3c2e_auxvec(
             ctypes.cast(vj.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
             ctypes.c_int(n_dm), ctypes.c_int(naux),
-            ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size_max),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys), ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(len(ksh_offsets) - 1),
             ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
@@ -565,7 +567,7 @@ class Int3c2eEnvVars(ctypes.Structure):
         return Int3c2eEnvVars.new(self.natm, self.nbas, atm, bas, env, ao_loc,
                                   self.log_cutoff)
 
-def int3c2e_scheme(*, short_range=False, shm_size=SHM_SIZE, gout_width=None,
+def int3c2e_scheme(*, shm_size=SHM_SIZE, gout_width=None,
                    gout_ndim='ijk', deriv=None, cache_cart_idx=False,
                    angular_inc=None):
     if deriv is None:
@@ -582,8 +584,6 @@ def int3c2e_scheme(*, short_range=False, shm_size=SHM_SIZE, gout_width=None,
     nfk = (lk + 1) * (lk + 2) // 2
     order = angular_inc + li + lj + lk
     nroots = order//2 + 1
-    if short_range:
-        nroots *= 2
     g_size = (li+1+i_inc)*(lj+1+j_inc)*(lk+1+k_inc)
     unit = g_size*3 + nroots*2 + 6
     shm_size = shm_size - 1024
@@ -830,17 +830,13 @@ def _recontract_cderi_gpu(cderi, j3c, inp_idx, offsets, coef):
         raise RuntimeError('recontract_ao_pair_gather kernel failed')
     return cderi
 
-def int3c2e_scheme_ip1(omega=0, gout_width=None):
-    if omega is None:
-        omega = 0
+def int3c2e_scheme_ip1(gout_width=None):
     return int3c2e_scheme(
-        short_range=omega<0, gout_width=gout_width, deriv=(1,0,0))
+        gout_width=gout_width, deriv=(1,0,0))
 
-def int3c2e_scheme_ipaux(omega=0, gout_width=None):
-    if omega is None:
-        omega = 0
+def int3c2e_scheme_ipaux(gout_width=None):
     return int3c2e_scheme(
-        short_range=omega<0, gout_width=gout_width, deriv=(0,0,1))
+        gout_width=gout_width, deriv=(0,0,1))
 
 def _int3c2e_ip1_evaluator(int3c2e_opt, scheme, batch_size,
                            kern='fill_int3c2e_ip1',
@@ -876,6 +872,7 @@ def _int3c2e_ip1_evaluator(int3c2e_opt, scheme, batch_size,
     aux_offsets = aux_loc[ksh_offsets_cpu[aux_splits]]
     kern = getattr(libvhf_rys, kern)
     int3c2e_envs = int3c2e_opt.int3c2e_envs
+    rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
 
     def evaluate_j3c(batch_id, out=None):
         aux_split0 = aux_splits[batch_id]
@@ -890,9 +887,7 @@ def _int3c2e_ip1_evaluator(int3c2e_opt, scheme, batch_size,
 
         err = kern(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.byref(int3c2e_envs),
-            ctypes.c_double(omega),
-            ctypes.c_double(lr_factor), ctypes.c_double(sr_factor),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
             ctypes.c_int(shm_size_max),
             ctypes.c_int(len(shl_pair_offsets) - 1),
             ctypes.c_int(aux_split1 - aux_split0),

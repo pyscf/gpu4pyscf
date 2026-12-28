@@ -131,11 +131,11 @@ static void vv10_grad_eval_E_grid_response_offdiagonal_kernel(double* __restrict
                                                               const double* __restrict__ grid_coord, const double* __restrict__ rho_weight,
                                                               const double* __restrict__ omega, const double* __restrict__ kappa,
                                                               const int* __restrict__ grid_associated_atom, const int* __restrict__ grid_offsets_of_atom,
-                                                              const int natoms, const int i_grid_begin, const int ngrids)
+                                                              const int natoms, const int i_grid_begin, const int64_t ngrids)
 {
     setup_context();
     const int i_unoffset = global_x;
-    const int B_atom = blockIdx_y;
+    const int64_t B_atom = blockIdx_y;
     if (i_unoffset >= ngrids || B_atom >= natoms)
         return;
     const int i = i_unoffset + i_grid_begin;
@@ -294,7 +294,7 @@ static void vv10_hess_eval_f_t_offdiagonal_kernel(double* __restrict__ f_rho_t, 
                                                   const double* __restrict__ rho, const double* __restrict__ omega, const double* __restrict__ kappa,
                                                   const double* __restrict__ domega_drho, const double* __restrict__ domega_dgamma, const double* __restrict__ dkappa_drho,
                                                   const double* __restrict__ rho_t, const double* __restrict__ gamma_t,
-                                                  const int ngrids, const int ntrial)
+                                                  const int64_t ngrids, const int ntrial)
 {
     setup_context();
     const int i = global_x;
@@ -380,7 +380,7 @@ static void vv10_hess_eval_f_t_diagonal_kernel(double* __restrict__ f_rho_t, dou
                                                const double* __restrict__ domega_drho, const double* __restrict__ domega_dgamma, const double* __restrict__ dkappa_drho,
                                                const double* __restrict__ d2omega_drho2, const double* __restrict__ d2omega_dgamma2, const double* __restrict__ d2omega_drho_dgamma, const double* __restrict__ d2kappa_drho2,
                                                const double* __restrict__ rho_t, const double* __restrict__ gamma_t,
-                                               const int ngrids, const int ntrial)
+                                               const int64_t ngrids, const int ntrial)
 {
     setup_context();
     const int i = global_x;
@@ -424,11 +424,11 @@ static void vv10_hess_eval_EUW_grid_response_offdiagonal_kernel(double* __restri
                                                                 const double* __restrict__ grid_coord, const double* __restrict__ rho_weight,
                                                                 const double* __restrict__ omega, const double* __restrict__ kappa,
                                                                 const int* __restrict__ grid_associated_atom, const int* __restrict__ grid_offsets_of_atom,
-                                                                const int ngrids, const int natoms)
+                                                                const int64_t ngrids, const int natoms)
 {
     setup_context();
     const int i = global_x;
-    const int B_atom = blockIdx_y;
+    const int64_t B_atom = blockIdx_y;
     if (i >= ngrids || B_atom >= natoms)
         return;
     const int i_associated_atom = grid_associated_atom[i];
@@ -511,7 +511,7 @@ __global__
 static void vv10_hess_eval_EUW_with_weight1_kernel(double* __restrict__ Ew, double* __restrict__ Uw, double* __restrict__ Ww,
                                                    const double* __restrict__ grid_coord, const double* __restrict__ grid_weight1,
                                                    const double* __restrict__ rho, const double* __restrict__ omega, const double* __restrict__ kappa,
-                                                   const int ngrids, const int nderivative)
+                                                   const int64_t ngrids, const int nderivative)
 {
     setup_context();
     const int i = global_x;
@@ -568,11 +568,11 @@ static void vv10_hess_eval_D_B_in_double_grid_response_offdiagonal_kernel(double
                                                                           const double* __restrict__ grid_coord, const double* __restrict__ rho_weight,
                                                                           const double* __restrict__ omega, const double* __restrict__ kappa,
                                                                           const int* __restrict__ grid_associated_atom, const int* __restrict__ grid_offsets_of_atom,
-                                                                          const int ngrids, const int natoms)
+                                                                          const int64_t ngrids, const int natoms)
 {
     setup_context();
     const int i = global_x;
-    const int B_atom = blockIdx_y;
+    const int64_t B_atom = blockIdx_y;
     if (i >= ngrids || B_atom >= natoms)
         return;
     const int i_associated_atom = grid_associated_atom[i];

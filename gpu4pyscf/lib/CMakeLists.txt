@@ -553,6 +553,7 @@ if(BUILD_LIBXC)
   )
 endif()
 
+add_subdirectory(rys)
 add_subdirectory(gint)
 add_subdirectory(gvhf)
 add_subdirectory(gdft)

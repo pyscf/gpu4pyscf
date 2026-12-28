@@ -68,6 +68,26 @@ class KnownValues(unittest.TestCase):
         assert abs(e1_cpu - e1_gpu.get()).max() < 1e-7
         assert abs(e2_cpu - e2_gpu.get()).max() < 1e-7
 
+    def test_rsh_exchange_derivatives(self):
+        from gpu4pyscf.grad.rhf import _jk_energy_per_atom
+        from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
+        from gpu4pyscf.scf.jk import _VHFOpt
+        m = gto.M(atom='H 0 0 0; H .4 .2 .8', basis='6-31g', verbose=0)
+        opt = _VHFOpt(m).build()
+        dm = cp.asarray(m.RHF().get_init_guess(key='1e'))
+
+        for evaluate in (
+            lambda **kw: _jk_energy_per_atom(opt, dm, 0., 1., **kw),
+            lambda **kw: _jk_energies_per_atom(opt, [(dm, dm)], [0.], [1.], **kw),
+            lambda **kw: rhf_gpu._partial_ejk_ip2(m, dm, opt, 0., 1., **kw),
+            lambda **kw: rhf_gpu._get_jk_ip1(m, dm, with_j=False, **kw)[1],
+        ):
+            ref = .65 * evaluate(omega=.35) + .19 * evaluate(omega=-.35)
+            mixed = evaluate(omega=.35, lr_factor=.65, sr_factor=.19)
+            self.assertLess(float(abs(mixed - ref).max()), 1e-11)
+            with self.assertRaisesRegex(ValueError, 'LR/SR'):
+                evaluate(omega=.35, lr_factor=-.2, sr_factor=.7)
+
     def test_ejk_ip2(self):
         mol = gto.M(
             atom = '''
@@ -96,6 +116,20 @@ class KnownValues(unittest.TestCase):
         assert abs(ejk.get() - e2_ref).max() < 1e-8
         mol.stdout.close()
         
+    def test_ejk_ip2_gggg(self):
+        # Two derivatives on four g shells require ten Rys roots.
+        mol = gto.M(atom='He 0 0 0; He 1 .3 -.7', basis={'He': [[4, [.9, 1.]]]}, verbose=0)
+        mf = mol.RHF()
+        mf.mo_coeff = np.eye(mol.nao)
+        mf.mo_occ = np.ones(mol.nao) * 2
+        mf.mo_energy = np.arange(mol.nao) * .1
+        for omega in (0., .3, -.3):
+            with mol.with_range_coulomb(omega):
+                ejk = rhf_gpu._partial_ejk_ip2(mol, mf.make_rdm1())
+                _, ej, ek = rhf_cpu._partial_hess_ejk(
+                    rhf_cpu.Hessian(mf), mf.mo_energy, mf.mo_coeff, mf.mo_occ)
+                assert abs(ejk.get() - (ej - ek)).max() < 1e-8
+
     def test_get_jk(self):
         mol = gto.M(
             atom = '''

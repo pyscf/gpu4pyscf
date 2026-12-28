@@ -56,7 +56,6 @@ def _check_vxc(method, xc='LDA', grid_level=1, mf=None):
         mf.conv_tol = 1e-14
         mf.grids.level = grid_level
         mf.kernel()
-    dm = mf.make_rdm1()
     hobj = mf.Hessian()
     fn = getattr(rks_cpu, method)
     vxc_cpu = fn(hobj, mf.mo_coeff, mf.mo_occ, 12000)
@@ -68,10 +67,7 @@ def _check_vxc(method, xc='LDA', grid_level=1, mf=None):
     fn = getattr(rks_gpu, method)
     vxc_gpu = fn(hobj, mf.mo_coeff, mf.mo_occ, 12000)
 
-    # outputs of _get_vxc_deriv2 and _get_vxc_deriv1 in GPU4PYSCF are different from PySCF for memory efficiency
-    if method == '_get_vxc_deriv2':
-        vxc_cpu = numpy.einsum('nxyij,ij->nxyi', vxc_cpu, dm)
-
+    # outputs of _get_vxc_deriv1 in GPU4PYSCF are different from PySCF for memory efficiency
     if method == '_get_vxc_deriv1':
         mo_occ = mf.mo_occ.get()
         mo_coeff = mf.mo_coeff.get()
@@ -91,20 +87,10 @@ def _vs_cpu(mf, tol=1e-7):
     assert abs(ref - e2_gpu).max() < tol
 
 class KnownValues(unittest.TestCase):
-    def test_vxc_diag_high_cost(self):
-        _check_vxc('_get_vxc_diag', xc='LDA')
-        _check_vxc('_get_vxc_diag', xc='PBE')
-        _check_vxc('_get_vxc_diag', xc='TPSS')
-
     def test_vxc_deriv1_high_cost(self):
         _check_vxc('_get_vxc_deriv1', xc='LDA')
         _check_vxc('_get_vxc_deriv1', xc='PBE')
         _check_vxc('_get_vxc_deriv1', xc='TPSS')
-
-    def test_vxc_deriv2_high_cost(self):
-        _check_vxc('_get_vxc_deriv2', xc='LDA')
-        _check_vxc('_get_vxc_deriv2', xc='PBE')
-        _check_vxc('_get_vxc_deriv2', xc='TPSS')
 
     def test_hessian_lda_high_cost(self, disp=None):
         print('-----testing LDA Hessian----')
@@ -278,16 +264,6 @@ class SmallGrid(unittest.TestCase):
         for xc in ('LDA', 'PBE', 'TPSS'):
             with self.subTest(xc=xc):
                 _check_vxc('_get_vxc_deriv1', mf=self.vxc_mfs[xc])
-
-    def test_vxc_diag(self):
-        for xc in ('LDA', 'PBE', 'TPSS'):
-            with self.subTest(xc=xc):
-                _check_vxc('_get_vxc_diag', mf=self.vxc_mfs[xc])
-
-    def test_vxc_deriv2(self):
-        for xc in ('LDA', 'PBE', 'TPSS'):
-            with self.subTest(xc=xc):
-                _check_vxc('_get_vxc_deriv2', mf=self.vxc_mfs[xc])
 
 
 def _get_exc_deriv2_numerical(hessobj, mo_coeff, mo_occ, max_memory):

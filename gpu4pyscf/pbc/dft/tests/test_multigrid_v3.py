@@ -578,6 +578,92 @@ class KnownValues(unittest.TestCase):
         assert abs(exc0-exc1).max() < 1e-8
         assert abs(ref-vxc).max() < 5e-8
 
+    def test_atoms_outside_cell(self):
+        nao = cell_orth.nao
+        np.random.seed(2)
+        dm = np.random.random((nao,nao)) - .5
+        dm = dm.dot(dm.T)
+        a = cell_orth.lattice_vectors()
+        shifted = cell_orth.copy()
+        coords = cell_orth.atom_coords() + np.array([[2., -1., 0.], [-1., 0., 2.]]).dot(a)
+        shifted.set_geom_(coords, unit='Bohr')
+        ni = multigrid.MultiGridNumInt(cell_orth)
+        n0, exc0, ref = ni.nr_rks(cell_orth, None, 'pbe', dm, with_j=True)
+        de0 = ni.energy_derivatives('pbe', dm, spin=0, with_j=True, with_nuc=True)
+        ni = multigrid.MultiGridNumInt(shifted)
+        n1, exc1, vxc = ni.nr_rks(shifted, None, 'pbe', dm, with_j=True)
+        de1 = ni.energy_derivatives('pbe', dm, spin=0, with_j=True, with_nuc=True)
+        assert abs(n0-n1) < 1e-8
+        assert abs(exc0-exc1) < 1e-8
+        assert abs(ref-vxc).max().get() < 1e-7
+        assert abs(cp.asarray(de0)-cp.asarray(de1)).max().get() < 1e-7
+        assert abs(shifted.atom_coords() - coords).max() < 1e-12
+
+    def test_atoms_outside_cell_kpts(self):
+        nao = cell_orth.nao
+        np.random.seed(2)
+        kmesh = [3, 2, 1]
+        kpts = cell_orth.make_kpts(kmesh)
+        nkpts = len(kpts)
+        dm = np.random.random((nkpts,nao,nao)) - .5
+        phase = fft_matrix(kmesh).get() / np.prod(kmesh)
+        dm = np.einsum('Lpq,Lk->kpq', dm, phase.conj())
+        dm = np.einsum('kpr,kqr->kpq', dm, dm.conj())
+
+        a = cell_orth.lattice_vectors()
+        Ls = np.array([[1., -1., 0.], [-1., 0., 2.]]).dot(a)
+        shifted = cell_orth.copy()
+        shifted.set_geom_(cell_orth.atom_coords() + Ls, unit='Bohr')
+        ao_loc = cell_orth.ao_loc
+        ao_atom = np.repeat(cell_orth._bas[:,0], ao_loc[1:] - ao_loc[:-1])
+        theta = np.exp(1j * kpts.dot(Ls.T))[:,ao_atom]
+        dm_shifted = theta[:,:,None] * dm * theta.conj()[:,None,:]
+        assert abs(dm_shifted - dm).max() > .1
+
+        s0 = np.asarray(cell_orth.pbc_intor('int1e_ovlp', kpts=kpts))
+        s1 = np.asarray(shifted.pbc_intor('int1e_ovlp', kpts=kpts))
+        assert abs(s1 - theta[:,:,None] * s0 * theta.conj()[:,None,:]).max() < 1e-9
+        assert abs(np.einsum('kpq,kqp->', dm_shifted, s1) -
+                   np.einsum('kpq,kqp->', dm, s0)) < 1e-9
+
+        for xc in ('lda,', 'pbe'):
+            ni = multigrid.MultiGridNumInt(cell_orth)
+            n0, exc0, ref = ni.nr_rks(cell_orth, None, xc, dm, with_j=True, kpts=kpts)
+            de0 = ni.energy_derivatives(xc, dm, kpts=kpts, spin=0, with_j=True, with_nuc=True)
+            ref = cp.asarray(theta)[:,:,None] * ref * cp.asarray(theta.conj())[:,None,:]
+            ni = multigrid.MultiGridNumInt(shifted)
+            n1, exc1, vxc = ni.nr_rks(shifted, None, xc, dm_shifted, with_j=True, kpts=kpts)
+            de1 = ni.energy_derivatives(xc, dm_shifted, kpts=kpts, spin=0, with_j=True, with_nuc=True)
+            assert abs(n0-n1) < 1e-8
+            assert abs(exc0-exc1) < 1e-8
+            assert abs(ref-vxc).max().get() < 1e-7
+            assert abs(cp.asarray(de0)-cp.asarray(de1)).max().get() < 1e-7
+            n2 = ni.nr_rks(shifted, None, xc, dm, with_j=True, kpts=kpts)[0]
+            assert abs(n0-n2) > 1e-2
+
+    def test_atoms_outside_cell_2d(self):
+        cell = cell_2d
+        a = cell.lattice_vectors()
+        nao = cell.nao
+        dm = cp.eye(nao) * .4
+        slab = cell.copy()
+        coords = cell.atom_coords() + np.array([[1., -2., 0.], [-1., 1., 0.]]).dot(a)
+        coords[:,2] -= 2.5
+        slab.set_geom_(coords, unit='Bohr')
+        wrap_Ls = multigrid._get_wrap_Ls(slab)
+        assert abs(wrap_Ls - np.array([[1., -2., 0.], [-1., 1., 0.]]).dot(a)).max() < 1e-12
+
+        shifted = cell.copy()
+        coords = cell.atom_coords() + np.array([[1., -2., 0.], [-1., 1., 0.]]).dot(a)
+        shifted.set_geom_(coords, unit='Bohr')
+        ni = multigrid.MultiGridNumInt(cell)
+        n0, exc0, ref = ni.nr_rks(cell, None, 'lda,vwn', dm, with_j=True)
+        ni = multigrid.MultiGridNumInt(shifted)
+        n1, exc1, vxc = ni.nr_rks(shifted, None, 'lda,vwn', dm, with_j=True)
+        assert abs(n0-n1) < 1e-8
+        assert abs(exc0-exc1) < 1e-8
+        assert abs(ref-vxc).max().get() < 1e-7
+
     def test_get_vxc_gga(self):
         nao = cell_orth.nao
         np.random.seed(2)

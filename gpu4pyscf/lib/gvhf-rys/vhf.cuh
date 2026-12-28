@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "rys/rys_desc.h"
 
 // CUDA and SYCL headers plus the backend-agnostic kernel macros (setup_context,
 // DECLARE_SHARED, DYNAMIC_SHARED_PTR, LAUNCH_KERNEL_*), for every C++ TU that
@@ -73,8 +74,6 @@ typedef struct {
     int n_dm;
     int atom_offset;
     double omega;
-    double lr_factor; // Long-range part of HF exchange
-    double sr_factor; // Song-range part of HF exchange
 } JKMatrix;
 
 typedef struct {
@@ -84,8 +83,6 @@ typedef struct {
     double k_factor;
     int n_dm;
     double omega;
-    double lr_factor;
-    double sr_factor;
 } JKEnergy;
 
 typedef struct {

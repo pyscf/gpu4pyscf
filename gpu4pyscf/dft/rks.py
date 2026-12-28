@@ -20,7 +20,6 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.dft import numint, gen_grid
 from gpu4pyscf.scf import hf, j_engine
 from gpu4pyscf.lib.cupy_helper import tag_array, asarray
-from gpu4pyscf.dft.numint import VV10EmulationMode, XCAOContractionEmulationMode
 from pyscf import __config__
 
 __all__ = [
@@ -93,19 +92,18 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
     initialize_grids(ks, mol, dm)
 
     ni = ks._numint
+    exx = enlc = 0
     if hermi == 2:  # because rho = 0
         n, exc, vxc = 0, 0, 0
     else:
-        xc_ao_contraction_emulation_mode = getattr(ks, "_xc_ao_contraction_emulation_mode", XCAOContractionEmulationMode.FULL_DOUBLE)
-        n, exc, vxc = ni.nr_rks(mol, ks.grids, ks.xc, dm, xc_ao_contraction_emulation_mode=xc_ao_contraction_emulation_mode)
+        n, exc, vxc = ni.nr_rks(mol, ks.grids, ks.xc, dm)
         if ks.do_nlc():
             if ni.libxc.is_nlc(ks.xc):
                 xc = ks.xc
             else:
                 assert ni.libxc.is_nlc(ks.nlc)
                 xc = ks.nlc
-            vv10_emulation_mode = getattr(ks, "_vv10_emulation_mode", VV10EmulationMode.FULL_DOUBLE)
-            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm, vv10_emulation_mode = vv10_emulation_mode)
+            n, enlc, vnlc = ni.nr_nlc_vxc(mol, ks.nlcgrids, xc, dm)
 
             exc += enlc
             vxc += vnlc
@@ -131,16 +129,17 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         if vj_last is not None:
             vhf += asarray(vhf_last.vj)
         vxc += vhf
-        exc += float(cupy.einsum('ij,ji', dm_orig, vhf).real.get()) * .5
+        exx = float(cupy.einsum('ij,ji', dm_orig, vhf).real.get()) * .5
         if ecoul is not None:
-            exc -= ecoul
+            exx -= ecoul
+        exc += exx
         log.timer_debug1('vk', *cput2)
     else:
         if vj_last is not None:
             vhf += asarray(vhf_last.vj)
         vxc += vhf
     t0 = log.timer('veff', *t0)
-    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, vj=vhf)
+    vxc = tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=vhf)
     return vxc
 
 def energy_elec(ks, dm=None, h1e=None, vhf=None):
@@ -166,11 +165,15 @@ def energy_elec(ks, dm=None, h1e=None, vhf=None):
     e1 = float(cupy.einsum('ij,ji->', h1e, dm).real.get())
     ecoul = vhf.ecoul.real
     exc = vhf.exc.real
+    exx = vhf.exx
+    enlc = vhf.enlc
     e2 = ecoul + exc
     ks.scf_summary['e1'] = e1
     ks.scf_summary['e2'] = e2
     ks.scf_summary['coul'] = ecoul
     ks.scf_summary['exc'] = exc
+    ks.scf_summary['exx'] = exx # Attention: exx is also included in exc
+    ks.scf_summary['enlc'] = enlc # Attention: enlc is also included in exc
     logger.debug(ks, 'E1 = %s  E2 = %s  Ecoul = %s  Exc = %s', e1, e2, ecoul, exc)
     return e1+e2, e2
 
@@ -283,9 +286,6 @@ class KohnShamDFT(rks.KohnShamDFT):
 ##################################################
 # don't modify the following attributes, they are not input options
         self._numint = numint.NumInt()
-
-        self._vv10_emulation_mode = VV10EmulationMode.FULL_DOUBLE
-        self._xc_ao_contraction_emulation_mode = XCAOContractionEmulationMode.FULL_DOUBLE
 
     @property
     def omega(self):
