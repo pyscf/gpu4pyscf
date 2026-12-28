@@ -157,8 +157,6 @@ class KnownValues(unittest.TestCase):
             dft.UKS(cell).PCM()
         with self.assertRaises(NotImplementedError):
             PCM(cell, method='SCCS')
-        with self.assertRaises(ValueError):
-            mf.with_solvent.kernel(mf.make_rdm1() * 0.9, mf.kpt)
         charged = cell.copy()
         charged.charge = 1
         with self.assertRaises(NotImplementedError):

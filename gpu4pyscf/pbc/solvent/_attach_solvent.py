@@ -87,7 +87,6 @@ class SCFWithSolvent:
 
     def get_veff(self, cell=None, dm=None, dm_last=None, vhf_last=None,
                  hermi=1, kpts=None, kpts_band=None, *, kpt=None):
-        _check_scf(self)
         if hermi != 1 or kpts_band is not None:
             raise NotImplementedError('PCM supports Hermitian ground-state DMs only.')
         if cell is None:

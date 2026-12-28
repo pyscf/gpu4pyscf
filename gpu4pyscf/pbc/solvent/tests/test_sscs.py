@@ -14,29 +14,29 @@
 
 import unittest
 import cupy as cp
+from pyscf.pbc import gto
 from gpu4pyscf.pbc.solvent import lpb_helper, sscs
 
 
 class KnownValues(unittest.TestCase):
     def test_soft_sphere_cavity_geometry(self):
         length = 14.0
-        a = cp.diag([length, length, length])
-        vol = length**3
         mesh = (55, 55, 55)
         r0 = 2.8
         delta = 0.7
 
+        cell_c = gto.M(a=[[length, 0, 0], [0, length, 0], [0, 0, length]],
+                       atom='O 0 0 0; X-H 3 0 0', unit='Bohr', verbose=0)
+        cell_s = gto.M(a=[[length, 0, 0], [0, length, 0], [0, 0, length]],
+                       atom='O 7 7 7', unit='Bohr', verbose=0)
         s_center = sscs.build_soft_sphere_cavity(
-            a, [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
-            atom_symbols=['O', 'X-H'], mesh=mesh, alpha=1.0, delta=delta,
-            radii_bohr=[r0, 0.0])
+            cell_c, mesh=mesh, alpha=1.0, delta=delta, radii_bohr=[r0, 0.0])
         s_shifted = sscs.build_soft_sphere_cavity(
-            a, [[7.0, 7.0, 7.0]], mesh=mesh, alpha=1.0, delta=delta,
-            radii_bohr=[r0])
+            cell_s, mesh=mesh, alpha=1.0, delta=delta, radii_bohr=[r0])
 
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
-        surf_c, vol_c = sscs.quantum_surface_and_volume(s_center, gv1, vol)
-        surf_s, vol_s = sscs.quantum_surface_and_volume(s_shifted, gv1, vol)
+        gv1 = lpb_helper.get_rfft_gvectors(cell_c.lattice_vectors(), mesh)
+        surf_c, vol_c = sscs.quantum_surface_and_volume(s_center, gv1, cell_c.vol)
+        surf_s, vol_s = sscs.quantum_surface_and_volume(s_shifted, gv1, cell_s.vol)
 
         surf_exact = 4.0 * cp.pi * r0**2 + 2.0 * cp.pi * delta**2
         vol_exact = (4.0 / 3.0) * cp.pi * r0**3 + 2.0 * cp.pi * r0 * delta**2
@@ -47,14 +47,12 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(vol_c, vol_s, delta=1e-9)
 
     def test_sscs_vacuum_degeneracy(self):
-        a = cp.diag([10.0, 10.0, 10.0])
-        vol = 1000.0
+        cell = gto.M(a=[[10.0, 0, 0], [0, 10.0, 0], [0, 0, 10.0]],
+                     atom='O 0 0 0; H 1.8 0 0', unit='Bohr', spin=1, verbose=0)
         mesh = (25, 25, 25)
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
-        coords = lpb_helper.uniform_grid_coords(a, mesh)
-        cavity = sscs.build_soft_sphere_cavity(
-            a, [[0.0, 0.0, 0.0], [1.8, 0.0, 0.0]],
-            atom_symbols=['O', 'H'], mesh=mesh)
+        gv1 = lpb_helper.get_rfft_gvectors(cell.lattice_vectors(), mesh)
+        coords = cp.asarray(cell.get_uniform_grids(mesh)).reshape(*mesh, 3)
+        cavity = sscs.build_soft_sphere_cavity(cell, mesh=mesh)
 
         r1 = cp.linalg.norm(coords - cp.asarray([0.0, 0.0, 0.0]), axis=-1)
         r2 = cp.linalg.norm(coords - cp.asarray([1.8, 0.0, 0.0]), axis=-1)
@@ -62,21 +60,20 @@ class KnownValues(unittest.TestCase):
         rho = rho - cp.mean(rho)
 
         e_solv, v_solv, _, info = sscs.evaluate_sscs(
-            rho, cavity, gv1, vol, eps_bulk=1.0,
+            rho, cavity, gv1, cell.vol, eps_bulk=1.0,
             gamma_eff=0.0, pressure=0.0, tol=1e-13)
         self.assertTrue(info['converged'])
         self.assertAlmostEqual(e_solv, 0.0, delta=1e-14)
         cp.testing.assert_allclose(v_solv, 0.0, atol=1e-13)
 
     def test_sscs_variational_potential(self):
-        a = cp.diag([10.0, 10.0, 10.0])
-        vol = 1000.0
+        cell = gto.M(a=[[10.0, 0, 0], [0, 10.0, 0], [0, 0, 10.0]],
+                     atom='O 0 0 0; H 1.8 0 0', unit='Bohr', spin=1, verbose=0)
+        vol = cell.vol
         mesh = (25, 25, 25)
-        gv1 = lpb_helper.get_rfft_gvectors(a, mesh)
-        coords = lpb_helper.uniform_grid_coords(a, mesh)
-        cavity = sscs.build_soft_sphere_cavity(
-            a, [[0.0, 0.0, 0.0], [1.8, 0.0, 0.0]],
-            atom_symbols=['O', 'H'], mesh=mesh)
+        gv1 = lpb_helper.get_rfft_gvectors(cell.lattice_vectors(), mesh)
+        coords = cp.asarray(cell.get_uniform_grids(mesh)).reshape(*mesh, 3)
+        cavity = sscs.build_soft_sphere_cavity(cell, mesh=mesh)
 
         r1 = cp.linalg.norm(coords - cp.asarray([0.0, 0.0, 0.0]), axis=-1)
         r2 = cp.linalg.norm(coords - cp.asarray([1.8, 0.0, 0.0]), axis=-1)
@@ -104,9 +101,6 @@ class KnownValues(unittest.TestCase):
         analytic = float(cp.sum(v_solv * dn)) * dv
         fd = (ep - em) / (2.0 * step)
         self.assertAlmostEqual(fd, analytic, delta=1e-10)
-
-        with self.assertRaises(ValueError):
-            sscs.evaluate_sscs(rho_ion - n_base + 0.01, cavity, gv1, vol)
 
 
 if __name__ == '__main__':

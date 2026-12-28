@@ -15,37 +15,20 @@
 '''
 Uniform-grid FFT differential operators and preconditioned conjugate gradient
 (PCG) solvers for charge-neutral periodic generalized Poisson equations.
-All field arrays are CuPy arrays; a CUDA device is required.
-This is the salt-free limit of LPB; ionic screening is not implemented:
+This is the salt-free limit of the linearized Poisson-Boltzmann (LPB)
+equation; ionic screening is not implemented:
 
     -div(eps(r) * grad(phi(r))) = 4 * pi * rho(r)
+
+References:
+    K. Mathew et al., J. Chem. Phys. 2014, 140, 084106.
+    G. Fisicaro et al., J. Chem. Theory Comput. 2017, 13, 3829-3845.
 '''
 
-import math
 import cupy as cp
+from cupyx.scipy.sparse import linalg as cp_spla
 
 VALID_PRECONDITIONERS = ('flux_inv', 'fft_diag')
-
-
-def uniform_grid_coords(a, mesh, wrap_around=True):
-    '''
-    Cartesian coordinates (nx, ny, nz, 3) of a uniform periodic mesh.
-
-    With wrap_around=True (default), fractional coordinates follow fftfreq in
-    [-0.5, 0.5), matching pyscf.pbc.dft.UniformGrids(cell).coords point-for-point.
-    '''
-    a = cp.asarray(a, dtype=cp.float64)
-    nx, ny, nz = (int(m) for m in mesh)
-    if wrap_around:
-        fx = cp.fft.fftfreq(nx)
-        fy = cp.fft.fftfreq(ny)
-        fz = cp.fft.fftfreq(nz)
-    else:
-        fx = cp.arange(nx, dtype=cp.float64) / nx
-        fy = cp.arange(ny, dtype=cp.float64) / ny
-        fz = cp.arange(nz, dtype=cp.float64) / nz
-    frac = cp.stack(cp.meshgrid(fx, fy, fz, indexing='ij'), axis=-1)
-    return frac @ a
 
 
 def get_rfft_gvectors(a, mesh):
@@ -98,18 +81,8 @@ def _project_active(u, active_mask):
     return cp.fft.irfftn(u_hat, s=u.shape, axes=(0, 1, 2))
 
 
-def _check_neutrality(rho, cell_vol, charge_tol):
-    dv = float(cell_vol) / rho.size
-    q_net = float(cp.sum(rho) * dv)
-    if abs(q_net) > charge_tol:
-        raise ValueError(
-            f'Periodic solver requires a charge-neutral cell '
-            f'(|Q_net| <= {charge_tol}), got Q_net = {q_net:.3e}.')
-
-
-def solve_vacuum_poisson(rho, gv1, cell_vol, charge_tol=1e-6):
-    '''Solve -laplacian(phi_0) = 4*pi*rho for a charge-neutral cell.'''
-    _check_neutrality(rho, cell_vol, charge_tol)
+def solve_vacuum_poisson(rho, gv1):
+    '''Solve -laplacian(phi_0) = 4*pi*(rho - <rho>) with zero mean.'''
     g1_sq = cp.sum(gv1 * gv1, axis=-1)
     inv_g2 = cp.where(g1_sq > 0.0, 1.0 / cp.where(g1_sq > 0.0, g1_sq, 1.0), 0.0)
     rho_hat = cp.fft.rfftn(4.0 * cp.pi * rho, axes=(0, 1, 2))
@@ -117,48 +90,23 @@ def solve_vacuum_poisson(rho, gv1, cell_vol, charge_tol=1e-6):
     return phi0 - cp.mean(phi0)
 
 
-def solve_poisson(rho, eps, gv1, cell_vol, phi0=None,
-                  tol=1e-11, max_iter=200, preconditioner='flux_inv',
-                  charge_tol=1e-6):
-    '''Solve -div(eps * grad(phi)) = 4*pi*rho via FFT-PCG.
+def solve_poisson(rho, eps, gv1, phi0=None,
+                  tol=1e-11, max_iter=200, preconditioner='flux_inv'):
+    '''
+    Solve -div(eps * grad(phi)) = 4*pi*rho via cupyx.scipy.sparse.linalg.cg.
 
-    Requires |integral rho| <= charge_tol (cell_vol in Bohr^3).
-    The potential has zero mean. No compensating charge is added.
-    Nyquist-shell modes are projected out on even meshes, as in the vacuum
-    reference; this is a discretization choice, not charge compensation.
-
-    Scalars in (nx, ny, nz), vectors in (nx, ny, nz, 3)
-
-    === Preconditioned Conjugate Gradient (PCG) ===
-    Solve: A * x = b on the active subspace.
-    A is positive semidefinite on the full grid; A and M are SPD on
-    the active subspace (constant and Nyquist-shell modes excluded).
-
-    [Init]
-        r_0 = b - A * x_0
-        z_0 = M^(-1) * r_0          (solve M * z_0 = r_0)
-        p_0 = z_0
-
-    [Loop: k = 0, 1, 2, ...]
-        Ap_k    = A * p_k
-        alpha_k = (r_k^T * z_k) / (p_k^T * Ap_k)
-        x_{k+1} = x_k + alpha_k * p_k
-        r_{k+1} = r_k - alpha_k * Ap_k
-        if ||r_{k+1}|| / ||b|| <= tol: break
-        z_{k+1} = M^(-1) * r_{k+1}  (solve M * z_{k+1} = r_{k+1})
-        beta_k  = (r_{k+1}^T * z_{k+1}) / (r_k^T * z_k)
-        p_{k+1} = z_{k+1} + beta_k * p_k
+    Constant (G=0) and Nyquist-plane modes (on even meshes) are projected out,
+    yielding a symmetric positive-definite linear system on the active subspace
+    with a zero-mean potential.
 
     Returns:
         phi: Electrostatic potential array of same shape as rho.
         info: Dict with keys ('converged', 'niter', 'rel_residual').
     '''
-
     if preconditioner not in VALID_PRECONDITIONERS:
         raise ValueError(f'Unknown preconditioner: {preconditioner}')
     if bool(cp.any(eps <= 0.0)):
         raise ValueError('Permittivity eps(r) must be strictly positive.')
-    _check_neutrality(rho, cell_vol, charge_tol)
 
     g1_sq = cp.sum(gv1 * gv1, axis=-1)
     inv_g2 = cp.where(g1_sq > 0.0, 1.0 / cp.where(g1_sq > 0.0, g1_sq, 1.0), 0.0)
@@ -189,43 +137,39 @@ def solve_poisson(rho, eps, gv1, cell_vol, phi0=None,
         z_hat = -1j * cp.sum(gv1 * flux_hat, axis=-1) * inv_g2
         return cp.fft.irfftn(z_hat, s=r.shape, axes=(0, 1, 2))
 
-    # initial guess
-    if phi0 is None:
-        # x_0 = 0, so r_0 = b - A x_0 = b.
-        phi = cp.zeros_like(rho)
-        r = rhs.copy()
-    else:
-        phi = _project_active(phi0, active_mask)
-        ap0 = apply_poisson_operator(phi, eps, gv1)
-        r = rhs - _project_active(ap0, active_mask)
+    shape = rho.shape
+    size = rho.size
+    rhs_flat = rhs.ravel()
 
-    rel_res = float(cp.linalg.norm(r)) / rhs_norm
-    if rel_res <= tol:
-        phi = phi - cp.mean(phi)
-        return phi, {'converged': True, 'niter': 0, 'rel_residual': rel_res}
+    def matvec(x_flat):
+        x = _project_active(x_flat.reshape(shape), active_mask)
+        return _project_active(apply_poisson_operator(x, eps, gv1), active_mask).ravel()
 
-    z = apply_precond(r)
-    p = z.copy()
-    rz = float(cp.sum(r * z))
+    def precond(r_flat):
+        return apply_precond(r_flat.reshape(shape)).ravel()
 
-    for it in range(1, max_iter + 1):
-        ap = _project_active(
-            apply_poisson_operator(p, eps, gv1), active_mask)
-        pap = float(cp.sum(p * ap))
-        if pap <= 0.0:
-            raise RuntimeError('Poisson operator lost positive definiteness.')
-        alpha_cg = rz / pap
-        phi = phi + alpha_cg * p
-        r = r - alpha_cg * ap
-        rel_res = float(cp.linalg.norm(r)) / rhs_norm
+    x0 = None if phi0 is None else _project_active(phi0, active_mask).ravel()
+    if x0 is not None:
+        rel_res = float(cp.linalg.norm(rhs_flat - matvec(x0))) / rhs_norm
         if rel_res <= tol:
-            phi = phi - cp.mean(phi)
-            return phi, {'converged': True, 'niter': it, 'rel_residual': rel_res}
-        z = apply_precond(r)
-        rz_new = float(cp.sum(r * z))
-        p = z + (rz_new / rz) * p
-        rz = rz_new
+            phi = x0.reshape(shape)
+            return phi - cp.mean(phi), {'converged': True, 'niter': 0, 'rel_residual': rel_res}
 
-    raise RuntimeError(
-        f'Poisson PCG did not converge in {max_iter} iterations '
-        f'(rel_residual = {rel_res:.3e}, tol = {tol:.3e}).')
+    niter = 0
+
+    def count_iter(_xk):
+        nonlocal niter
+        niter += 1
+
+    lin_op = cp_spla.LinearOperator((size, size), matvec=matvec, dtype=cp.float64)
+    pre_op = cp_spla.LinearOperator((size, size), matvec=precond, dtype=cp.float64)
+    sol_flat, cg_info = cp_spla.cg(
+        lin_op, rhs_flat, x0=x0, tol=tol, atol=0.0, maxiter=max_iter,
+        M=pre_op, callback=count_iter)
+    rel_res = float(cp.linalg.norm(rhs_flat - matvec(sol_flat))) / rhs_norm
+    if cg_info != 0 or rel_res > max(tol * 10.0, 1e-14):
+        raise RuntimeError(
+            f'Poisson PCG did not converge in {max_iter} iterations '
+            f'(rel_residual = {rel_res:.3e}, tol = {tol:.3e}).')
+    phi = sol_flat.reshape(shape)
+    return phi - cp.mean(phi), {'converged': True, 'niter': niter, 'rel_residual': rel_res}
