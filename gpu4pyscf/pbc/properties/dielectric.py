@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Clamped-ion static electronic dielectric tensor of a 3D insulator.
+"""
+Clamped-ion static electronic dielectric tensor of a 3D insulator.
 
 The discrete Berry electric enthalpy is differentiated before solving CPKS
-(PEAD). References: King-Smith and Vanderbilt, Phys. Rev. B 47, 1651 (1993);
+(PEAD). References: 
+King-Smith and Vanderbilt, Phys. Rev. B 47, 1651 (1993);
 Souza, Iniguez and Vanderbilt, Phys. Rev. Lett. 89, 117602 (2002).
 """
 
@@ -30,7 +32,8 @@ __all__ = ['DielectricResult', 'eval_covariant_position', 'eval_dielectric']
 
 @dataclass
 class DielectricResult:
-    """Clamped-ion response in Cartesian coordinates and atomic units.
+    """
+    Clamped-ion response in Cartesian coordinates and atomic units.
 
     epsilon_inf and chi_e: NumPy (3,3), dimensionless, epsilon_inf=I+chi_e.
     chi_e includes 4*pi; dP/dE=chi_e/(4*pi).
@@ -136,8 +139,7 @@ def eval_dielectric(mf, kmesh=None, max_cycle=50, tol=1e-9, level_shift=0,
     mesh (occupations 0/2, positive gap, no smearing). kmesh optionally
     supplies its three dimensions; pass it explicitly for coordinate arrays
     without identifiable mesh metadata. singular_tol guards occupied Berry links.
-    max_cycle, tol and level_shift control cphf.solve_nos1; tol bounds the
-    relative physical response residual, not merely the Krylov estimator.
+    max_cycle, tol and level_shift are passed to cphf.solve_nos1.
 
     Return a real NumPy (3,3) tensor with axes [polarization, field].
     With return_details=True return DielectricResult, retaining the three

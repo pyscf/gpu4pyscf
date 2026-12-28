@@ -33,6 +33,7 @@ from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _normalize_kpts, _get
 __all__ = [
     'KPointMesh',
     'periodic_ao_overlap',
+    'build_ao_links',
     'build_mmn',
 ]
 
@@ -242,6 +243,33 @@ def periodic_ao_overlap(cell, kpt, neighbor_kpt):
         kpti_kptj=np.asarray([kpt, neighbor_kpt]), q=np.zeros(3))[0]
 
 
+def build_ao_links(cell, kpts, kmesh=None, topology=None):
+    """
+    Build the forward cell-periodic AO links in all three directions.
+
+    cell must be three-dimensional. kpts is a full uniform sampling in
+    Bohr^-1; kmesh is its three integer dimensions. An optional KPointMesh
+    topology supplies the same cell and sampling. Shifted meshes must be
+    commensurate with a finite BvK supercell.
+
+    Return a complex128 CuPy array (3, nkpts, nao, nao), with rows at k and
+    columns at k+b_d/N_d, including reciprocal images on closing links.
+    All directions share one analytical Fourier-transform kernel call.
+    """
+    if cell.dimension != 3:
+        raise NotImplementedError('AO Berry links require a 3D cell')
+    if topology is None:
+        topology = KPointMesh.from_ksampling(cell, kpts, kmesh)
+    reciprocal_steps = np.asarray([
+        topology.reciprocal_step(direction) for direction in range(3)])
+    ft_opt = ft_ao.FTOpt(cell, _commensurate_bvkmesh(cell, topology))
+    ft_opt.permutation_symmetry = False
+    ft_kernel = ft_opt.gen_ft_kernel(kpts=topology)
+    # raw[k,d] is <u_mu,k+b_d | u_nu,k>; its adjoint is the forward link.
+    raw = ft_kernel(-reciprocal_steps, q=np.zeros(3))
+    return raw.conj().transpose(1, 0, 3, 2)
+
+
 def build_mmn(cell, mo_coeff_kpts, kpts, kmesh=None, topology=None):
     '''Build M_mn(k,b) = <u_mk | u_n,k+b> for all three mesh directions.
 
@@ -284,18 +312,7 @@ def build_mmn(cell, mo_coeff_kpts, kpts, kmesh=None, topology=None):
 
     neighbor_indices = cp.asarray(np.asarray([
         topology.neighbors(direction)[0] for direction in range(3)]))
-    reciprocal_steps = np.asarray([
-        topology.reciprocal_step(direction) for direction in range(3)])
-
-    bvkmesh = _commensurate_bvkmesh(cell, topology)
-    ft_opt = ft_ao.FTOpt(cell, bvkmesh)
-    ft_opt.permutation_symmetry = False
-    ft_kernel = ft_opt.gen_ft_kernel(kpts=topology)
-
-    # With k_j = k and Gv = -b, raw[k,d] is <f_mu,k+b | f_nu,k>.
-    # Its adjoint gives the forward link while sharing kpts for all directions.
-    raw = ft_kernel(-reciprocal_steps, q=np.zeros(3))
-    s_ao = raw.conj().transpose(1, 0, 3, 2)
+    s_ao = build_ao_links(cell, kpts, kmesh, topology=topology)
     return cp.matmul(
         mo_coeff_kpts.conj().transpose(0, 2, 1)[None],
         cp.matmul(s_ao, mo_coeff_kpts[neighbor_indices]))

@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from gpu4pyscf.pbc.properties import berry
+from gpu4pyscf.pbc.properties import berry, dielectric
