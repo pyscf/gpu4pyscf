@@ -33,7 +33,7 @@ from gpu4pyscf.scf.jk import _check_rsh_factors
 from gpu4pyscf.scf import ghf
 from gpu4pyscf.lib.cupy_helper import asarray, ndarray, get_avail_mem
 from gpu4pyscf.lib import multi_gpu
-from gpu4pyscf.dft.numint import VV10EmulationMode
+from gpu4pyscf.dft.numint import VV10EmulationMode, XCAOContractionEmulationMode
 num_devices = multi_gpu.num_devices
 
 def density_fit(mf, auxbasis=None, with_df=None, only_dfj=False):
@@ -362,7 +362,8 @@ class _DFHF:
 
             elif isinstance(self, hf.RHF):
                 rks.initialize_grids(self, mol, dm)
-                n, exc, vxc = ni.nr_rks(mol, self.grids, self.xc, dm)
+                xc_ao_contraction_emulation_mode = getattr(self, "_xc_ao_contraction_emulation_mode", XCAOContractionEmulationMode.FULL_DOUBLE)
+                n, exc, vxc = ni.nr_rks(mol, self.grids, self.xc, dm, xc_ao_contraction_emulation_mode=xc_ao_contraction_emulation_mode)
                 log.debug('nelec by numeric integration = %s', n)
                 if self.do_nlc():
                     if ni.libxc.is_nlc(self.xc):

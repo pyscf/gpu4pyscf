@@ -55,9 +55,24 @@ libgdft.GDFTdot_ao_dm_sparse.restype = ctypes.c_int
 libgdft.GDFTdot_ao_ao_sparse.restype = ctypes.c_int
 libgdft.GDFTdot_aow_ao_sparse.restype = ctypes.c_int
 
+libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_nbytes.restype = ctypes.c_size_t
+libgdft.VXC_vv10nlc_fock_eval_UWE_emulated.restype = ctypes.c_int
+
+libgdft.GDFTcontract_rho4_to_fock_emulated_workspace_max_nbytes.restype = ctypes.c_size_t
+libgdft.GDFTcontract_rho4_to_fock_emulated_workspace_min_nbytes.restype = ctypes.c_size_t
+libgdft.GDFTcontract_tau_to_fock_emulated_workspace_max_nbytes.restype = ctypes.c_size_t
+libgdft.GDFTcontract_tau_to_fock_emulated_workspace_min_nbytes.restype = ctypes.c_size_t
+libgdft.GDFTcontract_rho4_to_fock_emulated.restype = ctypes.c_int
+libgdft.GDFTcontract_tau_to_fock_emulated.restype = ctypes.c_int
+
 class VV10EmulationMode(Enum):
     FULL_DOUBLE = 0
     FFLOAT_CONSERVATIVE = 1 # SCF energy (per step) error down to 1e-10 guaranteed
+
+class XCAOContractionEmulationMode(Enum):
+    FULL_DOUBLE = 0
+    OZAKI2_AGGRESSIVE = 7
+    OZAKI2_CONSERVATIVE = 15
 
 def eval_ao(mol, coords, deriv=0, shls_slice=None, nao_slice=None, ao_loc_slice=None,
             non0tab=None, out=None, verbose=None, ctr_offsets_slice=None, gdftopt=None,
@@ -410,8 +425,7 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode=VV10Emulat
             ctypes.cast(stream.ptr, ctypes.c_void_p),
         )
     elif vv10_emulation_mode == VV10EmulationMode.FFLOAT_CONSERVATIVE:
-        libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes.restype = ctypes.c_size_t
-        workspace_nbytes = libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes(
+        workspace_nbytes = libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_nbytes(
             ctypes.c_int(ngrids)
         )
         workspace = cupy.empty(workspace_nbytes, dtype=cupy.uint8)
@@ -457,10 +471,12 @@ def gen_grid_range(ngrids, device_id, blksize=MIN_BLK_SIZE):
     return grid_start, grid_end
 
 def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
-                 verbose=None, with_lapl=False, device_id=0, hermi=1):
+                 verbose=None, with_lapl=False, device_id=0, hermi=1,
+                 xc_ao_contraction_emulation_mode=XCAOContractionEmulationMode.FULL_DOUBLE):
     ''' nr_rks task on given device
     '''
     with cupy.cuda.Device(device_id):
+        assert isinstance(xc_ao_contraction_emulation_mode, XCAOContractionEmulationMode)
         if isinstance(dm, cupy.ndarray):
             assert dm.ndim == 2
             # Ensure dm allocated on each device
@@ -544,39 +560,181 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         exc = den = vxc = rho_tot = weights = None
         t0 = log.timer_debug1(f'eval vxc on Device {device_id}', *t0)
 
-        vtmp_buf = cupy.empty(nao*nao)
         vmat = cupy.zeros((nao, nao))
-        p0 = p1 = 0
-        for ao_mask, idx, weight, _ in ni.block_loop(
-                _sorted_mol, grids, nao, ao_deriv, max_memory=None,
-                grid_range=(grid_start, grid_end)):
-            p1 = p0 + weight.size
-            nao_sub = len(idx)
-            vtmp = cupy.ndarray((nao_sub, nao_sub), memptr=vtmp_buf.data)
+        if xc_ao_contraction_emulation_mode != XCAOContractionEmulationMode.FULL_DOUBLE:
             if xctype == 'LDA':
-                aow = _scale_ao(ao_mask, wv[0,p0:p1], out=buf)
-                add_sparse(vmat, ao_mask.dot(aow.T, out=vtmp), idx)
+                raise NotImplementedError('LDA is not supported for XC AO contraction emulation')
             elif xctype == 'GGA':
-                aow = _scale_ao(ao_mask, wv[:,p0:p1], out=buf)
-                add_sparse(vmat, ao_mask[0].dot(aow.T, out=vtmp), idx)
+                ozaki2_moduli = xc_ao_contraction_emulation_mode.value
+                rho4_max_workspace_nbytes = libgdft.GDFTcontract_rho4_to_fock_emulated_workspace_max_nbytes(
+                    ctypes.c_int(nao),
+                    ctypes.c_int(MIN_BLK_SIZE),
+                    ctypes.c_int(ozaki2_moduli),
+                )
+                rho4_min_workspace_nbytes = libgdft.GDFTcontract_rho4_to_fock_emulated_workspace_min_nbytes(
+                    ctypes.c_int(nao),
+                    ctypes.c_int(ozaki2_moduli),
+                )
+                heuristic_nbytes = max(nao * nao, 3 * ngrids_local) * 8
+                workspace_nbytes = min(heuristic_nbytes, rho4_max_workspace_nbytes)
+                workspace_nbytes = max(workspace_nbytes, rho4_min_workspace_nbytes)
+
+                workspace = cupy.empty(workspace_nbytes, dtype=cupy.uint8)
+                stream = cupy.cuda.get_current_stream()
+                ngrids_total = int(wv.shape[1])
+
+                p0 = p1 = 0
+                for ao_mask, idx, weight, _ in ni.block_loop(
+                        _sorted_mol, grids, nao, ao_deriv, max_memory=None,
+                        grid_range=(grid_start, grid_end)):
+                    p1 = p0 + weight.size
+                    nao_sub = len(idx)
+                    ngrids_block = int(weight.size)
+                    idx = cupy.asarray(idx, dtype=cupy.int32)
+                    assert vmat.dtype == cupy.float64 and vmat.shape == (nao, nao) and vmat.flags.c_contiguous
+                    assert wv.dtype == cupy.float64 and wv.shape == (4, ngrids_total) and wv.flags.c_contiguous
+                    assert workspace.dtype == cupy.uint8 and workspace.flags.c_contiguous
+                    assert ao_mask.dtype == cupy.float64 and ao_mask.shape == (4, nao_sub, ngrids_block) and ao_mask.flags.c_contiguous
+                    assert idx.dtype == cupy.int32 and idx.shape == (nao_sub,) and idx.flags.c_contiguous
+
+                    err = libgdft.GDFTcontract_rho4_to_fock_emulated(
+                        ctypes.cast(vmat.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(ao_mask.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(wv.data.ptr + p0 * 8, ctypes.c_void_p),
+                        ctypes.cast(idx.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(nao),
+                        ctypes.c_int(ngrids_total),
+                        ctypes.c_int(nao_sub),
+                        ctypes.c_int(ngrids_block),
+                        ctypes.c_int(ozaki2_moduli),
+                        ctypes.cast(stream.ptr, ctypes.c_void_p),
+                        ctypes.cast(workspace.data.ptr, ctypes.c_void_p),
+                        ctypes.c_size_t(workspace_nbytes),
+                    )
+                    if err != 0:
+                        raise RuntimeError('CUDA Error in GDFTcontract_rho4_to_fock_emulated')
+                    p0 = p1
+                assert p0 == ngrids_total
+
             elif xctype == 'NLC':
                 raise NotImplementedError('NLC')
             elif xctype == 'MGGA':
-                vtmp = _tau_dot(ao_mask, ao_mask, wv[4,p0:p1], buf=buf, out=vtmp)
-                aow = _scale_ao(ao_mask, wv[:4,p0:p1], out=buf)
-                vtmp = contract('ig,jg->ij', ao_mask[0], aow, beta=1., out=vtmp)
-                add_sparse(vmat, vtmp, idx)
+                ozaki2_moduli = xc_ao_contraction_emulation_mode.value
+                rho4_max_workspace_nbytes = libgdft.GDFTcontract_rho4_to_fock_emulated_workspace_max_nbytes(
+                    ctypes.c_int(nao),
+                    ctypes.c_int(MIN_BLK_SIZE),
+                    ctypes.c_int(ozaki2_moduli),
+                )
+                rho4_min_workspace_nbytes = libgdft.GDFTcontract_rho4_to_fock_emulated_workspace_min_nbytes(
+                    ctypes.c_int(nao),
+                    ctypes.c_int(ozaki2_moduli),
+                )
+                tau_max_workspace_nbytes = libgdft.GDFTcontract_tau_to_fock_emulated_workspace_max_nbytes(
+                    ctypes.c_int(nao),
+                    ctypes.c_int(MIN_BLK_SIZE),
+                    ctypes.c_int(ozaki2_moduli),
+                )
+                tau_min_workspace_nbytes = libgdft.GDFTcontract_tau_to_fock_emulated_workspace_min_nbytes(
+                    ctypes.c_int(nao),
+                    ctypes.c_int(MIN_BLK_SIZE),
+                    ctypes.c_int(ozaki2_moduli),
+                )
+                max_workspace_nbytes = max(rho4_max_workspace_nbytes, tau_max_workspace_nbytes)
+                min_workspace_nbytes = max(rho4_min_workspace_nbytes, tau_min_workspace_nbytes)
+                heuristic_nbytes = max(nao * nao, 3 * ngrids_local) * 8
+                workspace_nbytes = min(heuristic_nbytes, max_workspace_nbytes)
+                workspace_nbytes = max(workspace_nbytes, min_workspace_nbytes)
+
+                workspace = cupy.empty(workspace_nbytes, dtype=cupy.uint8)
+                stream = cupy.cuda.get_current_stream()
+                ngrids_total = int(wv.shape[1])
+
+                p0 = p1 = 0
+                for ao_mask, idx, weight, _ in ni.block_loop(
+                        _sorted_mol, grids, nao, ao_deriv, max_memory=None,
+                        grid_range=(grid_start, grid_end)):
+                    p1 = p0 + weight.size
+                    nao_sub = len(idx)
+                    ngrids_block = int(weight.size)
+                    idx = cupy.asarray(idx, dtype=cupy.int32)
+                    assert vmat.dtype == cupy.float64 and vmat.shape == (nao, nao) and vmat.flags.c_contiguous
+                    assert wv.dtype == cupy.float64 and wv.shape == (5, ngrids_total) and wv.flags.c_contiguous
+                    assert workspace.dtype == cupy.uint8 and workspace.flags.c_contiguous
+                    assert ao_mask.dtype == cupy.float64 and ao_mask.shape == (4, nao_sub, ngrids_block) and ao_mask.flags.c_contiguous
+                    assert idx.dtype == cupy.int32 and idx.shape == (nao_sub,) and idx.flags.c_contiguous
+
+                    err = libgdft.GDFTcontract_rho4_to_fock_emulated(
+                        ctypes.cast(vmat.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(ao_mask.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(wv.data.ptr + p0 * 8, ctypes.c_void_p),
+                        ctypes.cast(idx.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(nao),
+                        ctypes.c_int(ngrids_total),
+                        ctypes.c_int(nao_sub),
+                        ctypes.c_int(ngrids_block),
+                        ctypes.c_int(ozaki2_moduli),
+                        ctypes.cast(stream.ptr, ctypes.c_void_p),
+                        ctypes.cast(workspace.data.ptr, ctypes.c_void_p),
+                        ctypes.c_size_t(workspace_nbytes),
+                    )
+                    if err != 0:
+                        raise RuntimeError('CUDA Error in GDFTcontract_rho4_to_fock_emulated')
+                    err = libgdft.GDFTcontract_tau_to_fock_emulated(
+                        ctypes.cast(vmat.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(ao_mask.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(wv[4].data.ptr + p0 * 8, ctypes.c_void_p),
+                        ctypes.cast(idx.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(nao),
+                        ctypes.c_int(nao_sub),
+                        ctypes.c_int(ngrids_block),
+                        ctypes.c_int(ozaki2_moduli),
+                        ctypes.cast(stream.ptr, ctypes.c_void_p),
+                        ctypes.cast(workspace.data.ptr, ctypes.c_void_p),
+                        ctypes.c_size_t(workspace_nbytes),
+                    )
+                    if err != 0:
+                        raise RuntimeError('CUDA Error in GDFTcontract_tau_to_fock_emulated')
+                    p0 = p1
+                assert p0 == ngrids_total
+
             elif xctype == 'HF':
                 pass
             else:
                 raise NotImplementedError(f'numint.nr_rks for functional {xc_code}')
-            p0 = p1
+        else:
+            vtmp_buf = cupy.empty(nao*nao)
+            p0 = p1 = 0
+            for ao_mask, idx, weight, _ in ni.block_loop(
+                    _sorted_mol, grids, nao, ao_deriv, max_memory=None,
+                    grid_range=(grid_start, grid_end)):
+                p1 = p0 + weight.size
+                nao_sub = len(idx)
+                vtmp = cupy.ndarray((nao_sub, nao_sub), memptr=vtmp_buf.data)
+                if xctype == 'LDA':
+                    aow = _scale_ao(ao_mask, wv[0,p0:p1], out=buf)
+                    add_sparse(vmat, ao_mask.dot(aow.T, out=vtmp), idx)
+                elif xctype == 'GGA':
+                    aow = _scale_ao(ao_mask, wv[:,p0:p1], out=buf)
+                    add_sparse(vmat, ao_mask[0].dot(aow.T, out=vtmp), idx)
+                elif xctype == 'NLC':
+                    raise NotImplementedError('NLC')
+                elif xctype == 'MGGA':
+                    vtmp = _tau_dot(ao_mask, ao_mask, wv[4,p0:p1], buf=buf, out=vtmp)
+                    aow = _scale_ao(ao_mask, wv[:4,p0:p1], out=buf)
+                    vtmp = contract('ig,jg->ij', ao_mask[0], aow, beta=1., out=vtmp)
+                    add_sparse(vmat, vtmp, idx)
+                elif xctype == 'HF':
+                    pass
+                else:
+                    raise NotImplementedError(f'numint.nr_rks for functional {xc_code}')
+                p0 = p1
         t0 = log.timer_debug1(f'eval integration on {device_id}', *t0)
     return vmat, nelec, excsum
 
 
 def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
-           max_memory=2000, verbose=None):
+           max_memory=2000, verbose=None,
+           xc_ao_contraction_emulation_mode=XCAOContractionEmulationMode.FULL_DOUBLE):
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     xctype = ni._xc_type(xc_code)
@@ -602,7 +760,8 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             future = executor.submit(
                 _nr_rks_task,
                 ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
-                verbose=log.verbose, device_id=device_id, hermi=hermi)
+                verbose=log.verbose, device_id=device_id, hermi=hermi,
+                xc_ao_contraction_emulation_mode=xc_ao_contraction_emulation_mode)
             futures.append(future)
     dms = mo_coeff = mo_occ = None
     vmat_dist = []

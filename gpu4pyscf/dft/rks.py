@@ -20,7 +20,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.dft import numint, gen_grid
 from gpu4pyscf.scf import hf, j_engine
 from gpu4pyscf.lib.cupy_helper import tag_array, asarray
-from gpu4pyscf.dft.numint import VV10EmulationMode
+from gpu4pyscf.dft.numint import VV10EmulationMode, XCAOContractionEmulationMode
 from pyscf import __config__
 
 __all__ = [
@@ -96,7 +96,8 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
     if hermi == 2:  # because rho = 0
         n, exc, vxc = 0, 0, 0
     else:
-        n, exc, vxc = ni.nr_rks(mol, ks.grids, ks.xc, dm)
+        xc_ao_contraction_emulation_mode = getattr(ks, "_xc_ao_contraction_emulation_mode", XCAOContractionEmulationMode.FULL_DOUBLE)
+        n, exc, vxc = ni.nr_rks(mol, ks.grids, ks.xc, dm, xc_ao_contraction_emulation_mode=xc_ao_contraction_emulation_mode)
         if ks.do_nlc():
             if ni.libxc.is_nlc(ks.xc):
                 xc = ks.xc
@@ -283,7 +284,8 @@ class KohnShamDFT(rks.KohnShamDFT):
 # don't modify the following attributes, they are not input options
         self._numint = numint.NumInt()
 
-        self._vv10_emulation_mode = numint.VV10EmulationMode.FULL_DOUBLE
+        self._vv10_emulation_mode = VV10EmulationMode.FULL_DOUBLE
+        self._xc_ao_contraction_emulation_mode = XCAOContractionEmulationMode.FULL_DOUBLE
 
     @property
     def omega(self):
