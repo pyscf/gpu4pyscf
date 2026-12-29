@@ -1,4 +1,4 @@
-# Copyright 2021-2024 The PySCF Developers. All Rights Reserved.
+# Copyright 2021-2026 The PySCF Developers. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -25,7 +25,6 @@ from pyscf import lib
 from pyscf.scf import chkfile
 from pyscf.scf.addons import _fermi_smearing_occ, _gaussian_smearing_occ
 from gpu4pyscf.lib import logger
-from gpu4pyscf.scf import hf
 from gpu4pyscf.scf.hf import SCF
 from gpu4pyscf.scf.smearing import _SmearingSCF, _smearing_optimize
 from gpu4pyscf.scf.soscf import _CIAH_SOSCF, _davidson_cc
@@ -83,7 +82,7 @@ def get_active_rotation_index(f, equal_occupation_threshold):
 
 class ActiveOccupationRotationSpace:
     def __init__(self, nmo, unrestricted, rotation_idx_is, rotation_idx_js, occupation_idx, mu0, fix_spin):
-        assert isinstance(nmo, int)
+        assert isinstance(nmo, int) and nmo > 0
         self.nmo = nmo
         self.unrestricted = unrestricted
         self.mu0 = mu0
@@ -138,12 +137,11 @@ class ActiveOccupationRotationSpace:
     def from_f(cls, f, equal_occupation_threshold, zero_occupation_threshold, mu0, fix_spin, another_f=None):
         nmo = f.shape[-1]
         assert f.ndim == 1 or f.ndim == 2
-        if f.ndim == 2:
-            assert f.shape[0] == 2
         if another_f is not None:
             assert f.shape == another_f.shape
         unrestricted = (f.ndim == 2)
         if unrestricted:
+            assert f.shape[0] == 2
             rotation_idx_is = [None] * 2
             rotation_idx_js = [None] * 2
             occupation_idx = [None] * 2
@@ -179,18 +177,19 @@ class ActiveOccupationRotationSpace:
         if (self.occupation_sum_constraint_projector is None) != (other.occupation_sum_constraint_projector is None):
             return False
         if self.unrestricted:
-            _eq = True
             for s in range(2):
-                _eq &= bool(cp.array_equal(self.rotation_idx_is[s], other.rotation_idx_is[s]))
-                _eq &= bool(cp.array_equal(self.rotation_idx_js[s], other.rotation_idx_js[s]))
-                _eq &= bool(cp.array_equal(self.occupation_idx[s], other.occupation_idx[s]))
-            return _eq
+                if not (
+                    bool(cp.array_equal(self.rotation_idx_is[s], other.rotation_idx_is[s])) and
+                    bool(cp.array_equal(self.rotation_idx_js[s], other.rotation_idx_js[s])) and
+                    bool(cp.array_equal(self.occupation_idx[s], other.occupation_idx[s]))
+                ):
+                    return False
+            return True
         else:
             return (
-                True
-                and bool(cp.array_equal(self.rotation_idx_is, other.rotation_idx_is))
-                and bool(cp.array_equal(self.rotation_idx_js, other.rotation_idx_js))
-                and bool(cp.array_equal(self.occupation_idx, other.occupation_idx))
+                bool(cp.array_equal(self.rotation_idx_is, other.rotation_idx_is)) and
+                bool(cp.array_equal(self.rotation_idx_js, other.rotation_idx_js)) and
+                bool(cp.array_equal(self.occupation_idx, other.occupation_idx))
             )
 
     @property
@@ -271,7 +270,7 @@ class ActiveOccupationRotationSpace:
             else:
                 return self.occupation_sum_constraint_projector @ f
 
-    def pack(self, kappa, f, if_apply_occupation_sum_constraint = True):
+    def pack(self, kappa, f):
         if self.unrestricted:
             assert len(kappa) == 2
             for s in range(2):
@@ -284,22 +283,17 @@ class ActiveOccupationRotationSpace:
             assert kappa.dtype == np.float64
             assert kappa.size == self.n_full_kappa
 
-        if if_apply_occupation_sum_constraint:
-            if self.unrestricted:
-                assert len(f) == 2
-                for s in range(2):
-                    assert isinstance(f[s], cp.ndarray) and f[s].ndim == 1
-                    assert f[s].size == self.occupation_idx[s].size
-                    assert f[s].dtype == np.float64
-            else:
-                assert isinstance(f, cp.ndarray) and f.ndim == 1
-                assert f.size == self.occupation_idx.size
-                assert f.dtype == np.float64
-            f = self.apply_occupation_sum_constraint(f)
+        if self.unrestricted:
+            assert len(f) == 2
+            for s in range(2):
+                assert isinstance(f[s], cp.ndarray) and f[s].ndim == 1
+                assert f[s].size == self.occupation_idx[s].size
+                assert f[s].dtype == np.float64
         else:
             assert isinstance(f, cp.ndarray) and f.ndim == 1
+            assert f.size == self.occupation_idx.size
             assert f.dtype == np.float64
-            assert f.size == self.n_active_f
+        f = self.apply_occupation_sum_constraint(f)
         return cp.concatenate((kappa, f))
 
     def unpack(self, vector):
@@ -337,10 +331,16 @@ class ActiveOccupationRotationSpace:
         return rotation_generator, occupation
 
 def occupation_two(mf):
-    if mf.istype('RHF'):
+    if mf.istype('RHF') or mf.istype('KRHF'):
         return 2.0
     else:
         return 1.0
+
+def is_unrestricted(mf):
+    if mf.istype('UHF') or mf.istype('KUHF'):
+        return True
+    else:
+        return False
 
 def fock_ao2mo(fock_ao, mo_coeff):
     assert fock_ao.ndim == mo_coeff.ndim
@@ -365,7 +365,7 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
     mo_energy = mo_energy.real
     mo_energy_cpu = cp.asnumpy(mo_energy)
 
-    if mf.istype('UHF') and mf.fix_spin:
+    if is_unrestricted(mf) and mf.fix_spin:
         nocc = mf.nelec
         if mf.mu0 is None:
             mu_a, occa = _smearing_optimize(f_occ, mo_energy_cpu[0], nocc[0], mf.sigma)
@@ -392,7 +392,7 @@ def get_mo_energy_occupation_from_fock_mo(mf, fock_mo):
             mu = mf.mu0
             assert np.isscalar(mu)
             f = f_occ(mu, mo_energy_cpu.ravel(), mf.sigma)
-        if mf.istype('UHF'):
+        if is_unrestricted(mf):
             f = f.reshape(2, -1)
         f = cp.asarray(f)
 
@@ -403,7 +403,7 @@ def reset_active_rotation_occupation_space_from_distribution(mf, fock_mo, ref_f)
     assert f_from_distribution.dtype == np.float64
     assert ref_f.shape == f_from_distribution.shape
 
-    if mf.istype('UHF'):
+    if is_unrestricted(mf):
         assert f_from_distribution.ndim == 2 and f_from_distribution.shape[0] == 2
         f_from_distribution_order_corrected = cp.einsum("sij,sj->si", U * U.conj(), f_from_distribution)
     else:
@@ -535,9 +535,9 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
 
     g_kappa = (2 * fq_minus_fp[0] * fock[0, ps[0], qs[0]], 2 * fq_minus_fp[1] * fock[1, ps[1], qs[1]])
 
-    f_ab = cp.concatenate((f[0, active_rotation_occupation_space.occupation_idx[0]], f[1, active_rotation_occupation_space.occupation_idx[1]]))
+    active_f = cp.concatenate((f[0, active_rotation_occupation_space.occupation_idx[0]], f[1, active_rotation_occupation_space.occupation_idx[1]]))
     active_f = cp.clip(
-        f_ab,
+        active_f,
         0.0 + mf.zero_occupation_threshold,
         1.0 - mf.zero_occupation_threshold,
     )
@@ -599,7 +599,7 @@ def gen_g_hop_uhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, 
         return active_rotation_occupation_space.pack(x_kappa, x_f)
 
     hdiag_kappa = (2 * fq_minus_fp[0] * (fock_diag[0, ps[0]] - fock_diag[0, qs[0]]), 2 * fq_minus_fp[1] * (fock_diag[1, ps[1]] - fock_diag[1, qs[1]]))
-    hdiag_f = [mf.sigma * d2Sdf2[0], mf.sigma * d2Sdf2[1]]
+    hdiag_f = (mf.sigma * d2Sdf2[0], mf.sigma * d2Sdf2[1])
     def hdiag_op(trial_vector, eigenvalue):
         assert np.isscalar(eigenvalue)
 
@@ -793,7 +793,7 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                     mo_occ_kf = mo_occ
                 scale = scale_ah_step_preserve_occupation_range(mf, mo_occ_kf, dxi, dr, active_rotation_occupation_space)
                 if scale < mf.zero_occupation_threshold:
-                    reduced_space = freeze_outofbound_occupation_direction(mf, mo_occ_kf, dxi, dr, active_rotation_occupation_space)
+                    reduced_space = mf.freeze_outofbound_occupation_direction(mo_occ_kf, dxi, dr, active_rotation_occupation_space)
                     if reduced_space != active_rotation_occupation_space:
                         log.debug('    Freeze %d boundary occupations for the next macroiteration',
                                   active_rotation_occupation_space.n_active_f - reduced_space.n_active_f)
@@ -904,6 +904,8 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
         t3m = log.timer('aug_hess in %d inner iters' % imic, *t3m)
 
 def get_free_energy(mf, e_tot, mo_occ):
+    kpts = getattr(mf, 'kpts', [[0,0,0]])
+    nkpts = len(kpts)
     f = mo_occ * (1 / occupation_two(mf))
     f = f[(f>0) & (f<1)]
     if mf.smearing_method.lower() == 'fermi':
@@ -911,24 +913,24 @@ def get_free_energy(mf, e_tot, mo_occ):
     else:
         inv_erfc_f = ndtri(f) / np.sqrt(2.0)
         entropy = cp.sum(cp.exp(-inv_erfc_f**2)) / (2 * np.sqrt(np.pi))
-    entropy *= occupation_two(mf)
+    entropy *= occupation_two(mf) / nkpts
     mf.entropy = float(entropy)
     mf.e_free = e_tot - mf.sigma * mf.entropy
     mf.e_zero = e_tot - mf.sigma * mf.entropy * 0.5
 
     # Preserve PySCF's Helmholtz bookkeeping; optimize the grand potential at fixed mu.
     if mf.mu0 is not None:
-        if mf.istype('UHF'):
+        if is_unrestricted(mf):
             if np.isscalar(mf.mu0):
                 mu_a = mu_b = mf.mu0
             elif len(mf.mu0) == 2:
                 mu_a, mu_b = mf.mu0
             else:
                 raise TypeError(f"Unsupported mu0: {mf.mu0}")
-            grand_potential = mf.e_free - float(mu_a) * float(cp.sum(mo_occ[0])) - float(mu_b) * float(cp.sum(mo_occ[1]))
+            grand_potential = mf.e_free - (float(mu_a) * float(cp.sum(mo_occ[0])) + float(mu_b) * float(cp.sum(mo_occ[1]))) / nkpts
         else:
             assert np.isscalar(mf.mu0)
-            grand_potential = mf.e_free - float(mf.mu0) * float(cp.sum(mo_occ))
+            grand_potential = mf.e_free - float(mf.mu0) * float(cp.sum(mo_occ)) / nkpts
         return grand_potential
     else:
         return mf.e_free
@@ -989,7 +991,7 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
         chkfile.save_mol(mol, mf.chkfile)
     # Copy the integral file to soscf object to avoid the integrals being
     # cached twice.
-    if mol is mf.mol and not getattr(mf, 'with_df', None):
+    if mol is mf.mol and not getattr(mf, 'with_df', None) and hasattr(mf._scf, '_eri'):
         mf._eri = mf._scf._eri
 
     rotaiter = _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad, verbose=log)
@@ -1037,28 +1039,27 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
         if callable(mf.check_convergence):
             scf_conv = mf.check_convergence(locals())
         elif abs(e_free-last_e_free) < conv_tol and norm_gorb < conv_tol_grad:
-            fock_mo = fock_ao2mo(fock, mo_coeff)
-            mo_energy, U, new_f, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
+            fock_mo = mf.fock_ao2mo(fock, mo_coeff)
+            mo_energy, U, new_f, _ = mf.get_mo_energy_occupation_from_fock_mo(fock_mo)
             new_mo_occ = new_f * occupation_two(mf)
-            if new_f.ndim == 2:
-                new_dm_mo = cp.asarray([(U[0] * new_mo_occ[0]) @ U[0].conj().T, (U[1] * new_mo_occ[1]) @ U[1].conj().T])
-                old_dm_mo = cp.asarray([cp.diag(mo_occ[0]), cp.diag(mo_occ[1])])
-            else:
-                new_dm_mo = (U * new_mo_occ) @ U.conj().T # In fock_mo order
-                old_dm_mo = cp.diag(mo_occ)
+            new_dm_mo = (U * new_mo_occ[..., None, :]) @ U.conj().swapaxes(-1, -2)
+            old_dm_mo = cp.zeros_like(new_dm_mo)
+            idx_diagonal = cp.arange(mo_occ.shape[-1])
+            old_dm_mo[..., idx_diagonal, idx_diagonal] = mo_occ
             norm_occ_error = cp.linalg.norm(new_dm_mo - old_dm_mo)
             log.info('Smearing MO density fixed-point error = %g', norm_occ_error)
-            scf_conv = norm_occ_error < conv_tol_grad
+            scf_conv = bool(norm_occ_error < conv_tol_grad)
 
             if not scf_conv:
                 # A restricted AH solve can converge with frozen, incorrect occupations.
                 # Restore the distribution and restart at this new physical density.
-                mo_coeff = mo_coeff @ U
+                mo_coeff = mf.rotate_mo(mo_coeff, U)
                 mo_occ = new_mo_occ
                 dm_last = dm
                 dm = mf.make_rdm1(mo_coeff, mo_occ)
                 vhf = mf._scf.get_veff(mol, dm, dm_last=dm_last, vhf_last=vhf)
                 e_tot = mf._scf.energy_tot(dm, h1e, vhf)
+                e_free = get_free_energy(mf, e_tot, mo_occ)
                 restart_ah = True
                 log.info('Restart SOSCF with updated occupation distribution')
 
@@ -1077,9 +1078,9 @@ def kernel(mf, mo_coeff=None, mo_occ=None, dm=None,
     rotaiter.close()
     if not mf.canonicalization:
         log.info("For SOSCF with smearing, canonicalization is turned on regardless of mf.canonicalization option.")
-    fock_mo = fock_ao2mo(fock, mo_coeff)
-    mo_energy, U, f, _ = get_mo_energy_occupation_from_fock_mo(mf, fock_mo)
-    mo_coeff = mo_coeff @ U
+    fock_mo = mf.fock_ao2mo(fock, mo_coeff)
+    mo_energy, U, f, _ = mf.get_mo_energy_occupation_from_fock_mo(fock_mo)
+    mo_coeff = mf.rotate_mo(mo_coeff, U)
     mo_occ = f * occupation_two(mf)
     log.info('macro X = %d  E=%.15g  %s=%.15g  |g_orb|= %g  |g_occ|= %g  total %d KF %d JK',
              imacro+1, e_tot, energy_label, e_free, norm_gorb, norm_gocc, kftot+1, jktot+1)
@@ -1123,6 +1124,15 @@ class _CIAH_SOSCF_FON(_CIAH_SOSCF):
         return self.e_tot
 
     gen_g_hop = gen_g_hop_rhf
+
+    def fock_ao2mo(self, fock_ao, mo_coeff):
+        return fock_ao2mo(fock_ao, mo_coeff)
+
+    def get_mo_energy_occupation_from_fock_mo(self, fock_mo):
+        return get_mo_energy_occupation_from_fock_mo(self, fock_mo)
+
+    def freeze_outofbound_occupation_direction(self, mo_occ, dx, accumulated_dx, current_active_rotation_occupation_space):
+        return freeze_outofbound_occupation_direction(self, mo_occ, dx, accumulated_dx, current_active_rotation_occupation_space)
 
     def update_rotate_matrix(self, dx, mo_occ, u0=1, mo_coeff=None):
         nmo = mo_occ.shape[-1]
