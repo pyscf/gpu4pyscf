@@ -102,7 +102,7 @@ def _covariant_position(cell, topology, orbo, orbv, links, singular_tol):
     if not bool(cp.all(cp.isfinite(smin))) or float(smin.min()) <= singular_tol:
         raise np.linalg.LinAlgError(
             'Singular neighboring occupied overlap; refine the k-point mesh')
-    mminus = mplus[directions, backward].swapaxes(-1, -2).conj()
+    mminus = mplus[directions, backward].swapaxes(-1, -2).conj() #  M(k, k-d)  = M(k-d,k)^dagger
 
     def dual(m, c):
         # Right solve, with transpose rather than adjoint.
@@ -117,7 +117,8 @@ def _covariant_position(cell, topology, orbo, orbv, links, singular_tol):
 
 
 def eval_covariant_position(mf, kmesh=None, singular_tol=1e-10):
-    """Return Berry-covariant position VO matrices in Bohr.
+    """
+    Return Berry-covariant position VO matrices in Bohr.
 
     mf must be a converged closed-shell GPU KRHF/KRKS on a full uniform
     3D mesh with a positive gap. kmesh optionally supplies three sampling
@@ -133,7 +134,8 @@ def eval_covariant_position(mf, kmesh=None, singular_tol=1e-10):
 
 def eval_dielectric(mf, kmesh=None, max_cycle=50, tol=1e-9, level_shift=0,
                     singular_tol=1e-10, return_details=False):
-    """Return the clamped-ion relative dielectric tensor epsilon_inf.
+    """
+    Return the clamped-ion relative dielectric tensor epsilon_inf.
 
     mf is a converged closed-shell GPU KRHF/KRKS in 3D on a full uniform
     mesh (occupations 0/2, positive gap, no smearing). kmesh optionally
@@ -161,7 +163,9 @@ def eval_dielectric(mf, kmesh=None, max_cycle=50, tol=1e-9, level_shift=0,
             f'Zero-field SCF orbital residual {stationarity:.3g} is too large; '
             'tighten conv_tol_grad')
     links = build_ao_links(mf.cell, mf.kpts, topology=topology)
+    # r_cov (3, nkpts, nvir, nocc)
     r_cov = _covariant_position(mf.cell, topology, orbo, orbv, links, singular_tol)
+    # mo1 (3, nkpts, nvir, nocc)
     mo1 = cphf.solve(vind, mf.mo_energy, mf.mo_occ, r_cov,
                     max_cycle=max_cycle, tol=tol, level_shift=level_shift)[0]
     occupied, virtual = cphf._occupation_masks(mf.mo_occ)
