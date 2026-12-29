@@ -4467,8 +4467,7 @@ def get_mocc_list_cuest_order_for_xc(mol, dms):
                 cp.abs(mo_occ - 0.0) < numerical_zero,
             )):
                 log.warn("CuEST got a mo_occ that contains non-integers. It's ok for guess mo_coeff.")
-                mocc = mocc * cp.sqrt(mo_occ[mo_occ > numerical_zero])
-                nonzero_occupation = 1
+                mocc = mocc * cp.sqrt(mo_occ[mo_occ > numerical_zero] / nonzero_occupation)
 
             ### Please pay 100% attention here, that the mocc scaling wrt occupation number in XC is NOT the same as in JK!
 

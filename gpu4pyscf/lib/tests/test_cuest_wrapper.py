@@ -13,7 +13,7 @@
 # limitations under the License.
 
 try:
-    from gpu4pyscf.lib.cuest_wrapper import apply_cuest_wrapper
+    from gpu4pyscf.lib.cuest_wrapper import apply_cuest_wrapper, get_mocc_list_cuest_order_for_xc
 except ModuleNotFoundError:
     apply_cuest_wrapper = None
 
@@ -39,6 +39,30 @@ import cupy as cp
 pytestmark = pytest.mark.skipif(
     apply_cuest_wrapper is None,
     reason='cuest is not installed (CUDA-only package)')
+
+
+@pytest.mark.parametrize('occupations, tagged', [
+    pytest.param([2, 4/3, 2/3, 0], True, id='rks-fractional'),
+    pytest.param([2, 2, 0, 0], True, id='rks-integer'),
+    pytest.param([2, 4/3, 2/3, 0], False, id='rks-untagged'),
+    pytest.param([[1, 0.5, 0, 0], [0, 0.25, 1, 0]], True, id='uks-fractional'),
+    pytest.param([[1, 1, 0, 0], [0, 0, 1, 0]], True, id='uks-integer'),
+])
+def test_xc_occupied_orbitals_reconstruct_density(occupations, tagged):
+    # An s-only basis has the same AO order in PySCF and cuEST.
+    mol = pyscf.M(atom='H 0 0 0; H 0 0 1; H 0 0 2; H 0 0 3', basis='sto-3g', verbose=0)
+    mo_occ = cp.asarray(occupations)
+    mo_coeff = cp.broadcast_to(cp.eye(mol.nao) + 0.25, mo_occ.shape + (mol.nao,))
+    dm = (mo_coeff * mo_occ[..., None, :]) @ mo_coeff.swapaxes(-1, -2)
+    if tagged:
+        dm = tag_array(dm, mo_occ=mo_occ, mo_coeff=mo_coeff)
+
+    mocc_list = get_mocc_list_cuest_order_for_xc(mol, dm)
+    reconstructed = cp.stack([mocc.T @ mocc for mocc in mocc_list])
+    expected = dm[None] / 2 if dm.ndim == 2 else dm
+    assert reconstructed.shape == expected.shape
+    cp.testing.assert_allclose(reconstructed, expected, atol=1e-12, rtol=0)
+
 
 @pytest.mark.special
 class KnownValues(unittest.TestCase):
