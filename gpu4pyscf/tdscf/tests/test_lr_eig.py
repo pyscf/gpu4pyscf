@@ -86,6 +86,46 @@ def test_eigh_single_initial_guess():
     np.testing.assert_allclose((vectors @ a.T - cp.asarray(values)[:, None] * vectors).get(), 0, atol=1e-9)
 
 
+@pytest.mark.parametrize('solver', [lr.eigh, lr.real_eig])
+def test_lower_root_from_extra_initial_guess(solver):
+    # The second guess starts above the first (4 vs. 3), but its block
+    # contains the lowest eigenvalue once both residuals expand the space.
+    a = np.diag([3., 4., 7., 5.])
+    a[0, 2] = a[2, 0] = .5
+    a[1, 3] = a[3, 1] = 2.5
+    expected = np.linalg.eigvalsh(a)[:1]
+    if solver is lr.real_eig:
+        a = scipy.linalg.block_diag(a, -a)
+
+    operator = cp.asarray(a)
+    converged, values, vectors = solver(
+        lambda x: x @ operator.T, cp.eye(len(a))[:2],
+        preconditioner(cp.diag(operator)), nroots=1,
+        pick=positive_roots if solver is lr.eigh else None, tol_residual=1e-10)
+    assert bool(cp.asarray(converged).all())
+    np.testing.assert_allclose(values, expected, atol=1e-10, rtol=0)
+    np.testing.assert_allclose((vectors @ operator.T - cp.asarray(values)[:, None] * vectors).get(),
+                               0, atol=1e-10)
+
+
+def test_real_eig_extra_initial_guesses_tight_memory():
+    # max_memory=0.055 puts raw max_space (9) between 4*nroots (8) and len(x0) (12),
+    # verifying max_space is clamped to at least len(V).
+    a_size = 40
+    a = np.diag(np.arange(1., a_size + 1.))
+    a[0, 1] = a[1, 0] = 0.2
+    operator = cp.asarray(scipy.linalg.block_diag(a, -a))
+    x0 = cp.eye(len(operator))[:12]
+    converged, values, vectors = lr.real_eig(
+        lambda x: x @ operator.T, x0, preconditioner(cp.diag(operator)),
+        nroots=2, max_memory=0.055, tol_residual=1e-10)
+    expected = np.linalg.eigvalsh(a)[:2]
+    assert bool(cp.asarray(converged).all())
+    np.testing.assert_allclose(values, expected, atol=1e-10, rtol=0)
+    np.testing.assert_allclose((vectors @ operator.T - cp.asarray(values)[:, None] * vectors).get(),
+                               0, atol=1e-10)
+
+
 def test_eigh_with_symmetry():
     block = np.diag([2., 5., 8., 11.]) + .03 * (np.ones((4, 4)) - np.eye(4))
     matrix = scipy.linalg.block_diag(block, block + np.eye(4))

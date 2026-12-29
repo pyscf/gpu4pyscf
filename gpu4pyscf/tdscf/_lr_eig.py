@@ -40,6 +40,8 @@ except ImportError:
 # iteration may become slower. The overall cost of Davidson might not be
 # actually improved. Set this parameter with cautious, after benchmarking
 # performance.
+# With None, eigh and real_eig size the expansion block to include extra
+# initial guesses (e.g. degenerate orbital transitions).
 MAX_SPACE_INC = None
 
 def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
@@ -100,7 +102,7 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
 
     x0_size = x0.shape[1]
     if MAX_SPACE_INC is None:
-        space_inc = nroots
+        space_inc = max(nroots, len(x0))
     else:
         # Adding too many trial bases in each iteration may cause larger errors
         space_inc = max(nroots, min(MAX_SPACE_INC, x0_size//2))
@@ -595,7 +597,7 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
     W = x0[:,A_size:]
     x0 = (V, W)
     if MAX_SPACE_INC is None:
-        space_inc = nroots
+        space_inc = max(nroots, len(V))
     else:
         # Adding too many trial bases in each iteration may cause larger errors
         space_inc = max(nroots, min(MAX_SPACE_INC, A_size//2))
@@ -604,7 +606,7 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
     if max_space < nroots * 4 < A_size:
         log.warn('Not enough memory to store trial space in _lr_eig.eig')
         max_space = space_inc * 2
-    max_space = max(max_space, nroots * 4)
+    max_space = max(max_space, len(V), nroots * 4)
     max_space = min(max_space, A_size)
     log.debug(f'Set max_space {max_space}, space_inc {space_inc}')
 
