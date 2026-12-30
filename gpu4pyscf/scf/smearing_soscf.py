@@ -842,13 +842,10 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                     eta = deta
                     if ukf is not None:
                         u = mf.rotate_mo(ukf, u)
-                    ukf = u
                     if eta_kf is not None:
                         eta += eta_kf
-                    eta_kf = eta
-                    dr[:] = 0
                     mo1 = mf.rotate_mo(mo_coeff, u)
-                    mo_occ1 = mf.accumulate_occ(mo_occ, eta_kf)
+                    mo_occ1 = mf.accumulate_occ(mo_occ, eta)
                     dm = mf.make_rdm1(mo1, mo_occ1)
                     # use mf._scf.get_veff to avoid density-fit mf polluting get_veff
                     vhf0 = mf._scf.get_veff(mf._scf.mol, dm, dm_last=dm0, vhf_last=vhf0)
@@ -875,6 +872,9 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                         log.debug1('Set kf_trust_region = %g', kf_trust_region)
                         g_orb = g_kf = g_kf1
                         norm_gorb = norm_gkf = norm_gkf1
+                        ukf = u
+                        eta_kf = eta
+                        dr[:] = 0
                     else:
                         g_orb = g_orb - hdxi
                         dr -= dxi
