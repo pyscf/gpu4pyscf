@@ -113,8 +113,46 @@ class KnownValues(unittest.TestCase):
 
         gobj = mf.nuc_grad_method()
         gradient = gobj.kernel()
-        assert np.max(np.abs(gradient - np.array([[-3.81321503e-01,  3.21138282e-02, 0],
-                                                  [ 3.80450204e-01, -3.21486520e-02, 0]]))) < 1e-6
+        assert np.max(np.abs(gradient - np.array([[-3.84426999e-01,  3.25924620e-02, 0],
+                                                  [ 3.78331346e-01, -3.25821460e-02, 0]]))) < 1e-6
+
+    def test_density_fit_order(self):
+        # density_fit() before or after adding the MM charges must give the
+        # same energy and nuclear gradients
+        mm_coords = np.array([[0.0, 0.0, 3.0]])
+        mm_charges = np.array([-0.5])
+
+        for method in (gpu_scf.RHF, gpu_scf.UHF, gpu_dft.RKS, gpu_dft.UKS):
+            with self.subTest(method=method.__name__):
+                def run(df_first):
+                    mf = method(mol)
+                    if hasattr(mf, 'grids'):
+                        mf.xc = 'pbe'
+                        mf.grids.atom_grid = (50,194)
+                    mf.conv_tol = 1e-12
+                    if df_first:
+                        mf = gpu_qmmm.mm_charge(mf.density_fit(), mm_coords, mm_charges)
+                    else:
+                        mf = gpu_qmmm.mm_charge(mf, mm_coords, mm_charges).density_fit()
+                    mf.kernel()
+                    assert mf.converged
+                    return mf.e_tot, mf.nuc_grad_method().kernel()
+
+                e_ref, g_ref = run(True)
+                e, g = run(False)
+                assert abs(e - e_ref) < 1e-9
+                assert np.max(np.abs(g - g_ref)) < 1e-7
+
+    def test_density_fit_kwargs(self):
+        mf = gpu_qmmm.mm_charge(gpu_scf.RHF(mol), np.array([[0.0, 0.0, 3.0]]), np.array([-0.5]))
+        mf1 = mf.density_fit(auxbasis='weigend', only_dfj=True)
+        assert isinstance(mf1, gpu_qmmm.QMMM)
+        assert mf1.with_df.auxbasis == 'weigend'
+        assert mf1.only_dfj
+        assert mf1.mm_mol is mf.mm_mol
+        # The original object is not modified
+        assert isinstance(mf, gpu_qmmm.QMMM)
+        assert not hasattr(mf, 'with_df')
 
     def test_to_cpu(self):
         mm_coords = np.array([[-5, 0, 0], [5, 0, 0]])
