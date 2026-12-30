@@ -411,11 +411,29 @@ def reset_active_rotation_occupation_space_from_distribution(mf, fock_mo, ref_f,
     f_from_distribution = f_from_distribution_order_corrected
     del f_from_distribution_order_corrected
 
+    ref_f = time_reversal_symmetrize_occupation(mf, ref_f.copy())
+    f_from_distribution = time_reversal_symmetrize_occupation(mf, f_from_distribution)
     active_rotation_occupation_space = KActiveOccupationRotationSpace.from_f(
         ref_f, mf.equal_occupation_threshold, mf.zero_occupation_threshold, mf.mu0, mf.fix_spin, mo_dtype, f_from_distribution
     )
 
     return active_rotation_occupation_space
+
+def time_reversal_symmetrize_occupation(mf, f):
+    if is_unrestricted(mf):
+        if mf.time_reversal_symmetry and not mf.kpts.time_reversal:
+            spin_reverse_idx = conjugate_kpt_indices(mf.cell, mf.kpts)
+            f_averaged = 0.5 * (f[0] + f[1, spin_reverse_idx])
+            f[0] = f_averaged
+            f[1] = f_averaged[spin_reverse_idx]
+
+    if mf.kpts.time_reversal:
+        for k, k_conj in mf.iter_kpt_pairs():
+            if k_conj is not None and k != k_conj:
+                f_averaged = 0.5 * (f[..., k, :] + f[..., k_conj, :])
+                f[..., k, :] = f_averaged
+                f[..., k_conj, :] = f_averaged
+    return f
 
 def gen_g_hop_krhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False, active_rotation_occupation_space=None):
     assert mo_coeff.dtype in (np.float64, np.complex128)
@@ -469,6 +487,8 @@ def gen_g_hop_krhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False,
 
     def h_op(x):
         rotation_generator, eta = active_rotation_occupation_space.unpack_to_full(x)
+        rotation_generator = _time_reversal_symmetrize(rotation_generator, k_pairs)
+        eta = time_reversal_symmetrize_occupation(mf, eta)
         dm1 = 2 * (rotation_generator * f[:, None, :] - f[:, :, None] * rotation_generator)
         diagonal_idx_nmo = cp.arange(nmo)
         dm1[:, diagonal_idx_nmo, diagonal_idx_nmo] += 2 * eta
@@ -532,6 +552,12 @@ def gen_g_hop_kuhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False,
 
     nkpts, nao, nmo = mo_coeff.shape[1:]
     mo_dtype = mo_coeff.dtype
+
+    if mf.time_reversal_symmetry and not mf.kpts.time_reversal:
+        if mf.mu0 is None and mf.fix_spin and mf.nelec[0] != mf.nelec[1]:
+            raise ValueError('time_reversal_symmetry requires equal alpha and beta electron numbers')
+        if mf.mu0 is not None and not np.isscalar(mf.mu0) and mf.mu0[0] != mf.mu0[1]:
+            raise ValueError('time_reversal_symmetry requires equal alpha and beta chemical potentials')
 
     if fock_ao is None:
         dm0 = mf.make_rdm1(mo_coeff, mo_occ)
@@ -605,6 +631,8 @@ def gen_g_hop_kuhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False,
 
     def h_op(x):
         rotation_generator, eta = active_rotation_occupation_space.unpack_to_full(x)
+        rotation_generator = _time_reversal_symmetrize(rotation_generator, k_pairs, spin_reverse_idx)
+        eta = time_reversal_symmetrize_occupation(mf, eta)
         dm1 = rotation_generator * f[:, :, None, :] - f[:, :, :, None] * rotation_generator
         diagonal_idx_nmo = cp.arange(nmo)
         dm1[:, :, diagonal_idx_nmo, diagonal_idx_nmo] += eta
@@ -628,7 +656,7 @@ def gen_g_hop_kuhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False,
                 x_f[s].append(x_f_sk)
 
         x_kappa = (cp.concatenate(x_kappa[0]), cp.concatenate(x_kappa[1]))
-        x_f = (cp.concatenate(x_f[0]), cp.concatenate(x_f[1]))
+        x_f = [cp.concatenate(x_f[0]), cp.concatenate(x_f[1])]
 
         for s in range(2):
             eta_active = [eta[s, k, occupation_idx[s][k]] for k in range(nkpts)]
@@ -684,16 +712,32 @@ def gen_g_hop_kuhf(mf, mo_coeff, mo_occ, fock_ao=None, h1e=None, with_nlc=False,
 
 def freeze_outofbound_occupation_direction(mf, mo_occ, dx, accumulated_dx, current_active_rotation_occupation_space):
     _, df = current_active_rotation_occupation_space.unpack_to_full(dx)
+    df = time_reversal_symmetrize_occupation(mf, df)
     f = mo_occ * (1 / occupation_two(mf))
     assert isinstance(accumulated_dx, (float, cp.ndarray))
     if isinstance(accumulated_dx, cp.ndarray):
         _, accumulated_df = current_active_rotation_occupation_space.unpack_to_full(accumulated_dx)
+        accumulated_df = time_reversal_symmetrize_occupation(mf, accumulated_df)
         f = f + accumulated_df
 
     space_to_freeze = (
         ((f <= mf.zero_occupation_threshold) & (df < 0) & (f < -df * mf.freeze_occupation_step_ratio))
         | ((f >= 1 - mf.zero_occupation_threshold) & (df > 0) & (1 - f < df * mf.freeze_occupation_step_ratio))
     )
+
+    if is_unrestricted(mf):
+        if mf.time_reversal_symmetry and not mf.kpts.time_reversal:
+            spin_reverse_idx = conjugate_kpt_indices(mf.cell, mf.kpts)
+            space_to_freeze_symmetrized = space_to_freeze[0] | space_to_freeze[1, spin_reverse_idx]
+            space_to_freeze[0] = space_to_freeze_symmetrized
+            space_to_freeze[1] = space_to_freeze_symmetrized[spin_reverse_idx]
+    if mf.kpts.time_reversal:
+        for k, k_conj in mf.iter_kpt_pairs():
+            if k_conj is not None and k != k_conj:
+                space_to_freeze_symmetrized = space_to_freeze[..., k, :] | space_to_freeze[..., k_conj, :]
+                space_to_freeze[..., k, :] = space_to_freeze_symmetrized
+                space_to_freeze[..., k_conj, :] = space_to_freeze_symmetrized
+
     nkpts = current_active_rotation_occupation_space.nkpts
     if current_active_rotation_occupation_space.unrestricted:
         assert f.ndim == 3 and f.shape[0] == 2
@@ -744,12 +788,11 @@ class _CIAH_KSOSCF_FON(_CIAH_SOSCF_FON):
         nkpts, nmo = mo_occ.shape
         assert dx.shape == (nkpts, nmo, nmo)
 
+        k_pairs = list(self.iter_kpt_pairs())
+        dx = _time_reversal_symmetrize(dx.copy(), k_pairs)
         u = cp.empty_like(dx)
         for k in range(nkpts):
             u[k] = expm(dx[k])
-
-        k_pairs = list(self.iter_kpt_pairs())
-        u = _time_reversal_symmetrize(u, k_pairs)
         if isinstance(u0, cp.ndarray):
             u = contract('kpq,kqr->kpr', u0, u)
         return u
@@ -759,6 +802,7 @@ class _CIAH_KSOSCF_FON(_CIAH_SOSCF_FON):
 
     def accumulate_occ(self, mo_occ, eta):
         f = mo_occ * 0.5 + eta
+        f = time_reversal_symmetrize_occupation(self, f)
         if cp.any(f < 0) or cp.any(f > 1):
             raise RuntimeError('Occupation update left the interval [0, 1]')
         return 2 * f
@@ -773,17 +817,16 @@ class _SecondOrderFONKUHF(_CIAH_KSOSCF_FON):
         nkpts, nmo = mo_occ.shape[1:]
         assert dx.shape == (2, nkpts, nmo, nmo)
 
+        k_pairs = list(self.iter_kpt_pairs())
+        if self.time_reversal_symmetry and not self.kpts.time_reversal:
+            spin_reverse_idx = conjugate_kpt_indices(self.cell, self.kpts)
+            dx = _time_reversal_symmetrize(dx.copy(), k_pairs, spin_reverse_idx)
+        else:
+            dx = _time_reversal_symmetrize(dx.copy(), k_pairs)
         u = cp.empty_like(dx)
         for s in range(2):
             for k in range(nkpts):
                 u[s, k] = expm(dx[s, k])
-
-        k_pairs = list(self.iter_kpt_pairs())
-        if self.time_reversal_symmetry and not self.kpts.time_reversal:
-            spin_reverse_idx = conjugate_kpt_indices(self.cell, self.kpts)
-            u = _time_reversal_symmetrize(u, k_pairs, spin_reverse_idx)
-        else:
-            u = _time_reversal_symmetrize(u, k_pairs)
         if isinstance(u0, cp.ndarray):
             u = contract('skpq,skqr->skpr', u0, u)
         return u
@@ -793,9 +836,7 @@ class _SecondOrderFONKUHF(_CIAH_KSOSCF_FON):
 
     def accumulate_occ(self, mo_occ, eta):
         f = mo_occ + eta
-        if self.time_reversal_symmetry and not self.kpts.time_reversal:
-            spin_reverse_idx = conjugate_kpt_indices(self.cell, self.kpts)
-            f[1] = f[0, spin_reverse_idx]
+        f = time_reversal_symmetrize_occupation(self, f)
         if cp.any(f < 0) or cp.any(f > 1):
             raise RuntimeError('Occupation update left the interval [0, 1]')
         return f
