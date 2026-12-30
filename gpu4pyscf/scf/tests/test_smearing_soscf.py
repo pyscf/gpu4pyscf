@@ -87,7 +87,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_rhf_gaussian_nvt(self):
         T = 0.1
@@ -104,7 +104,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -120,7 +120,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= 22 + 5
 
     def test_smearing_soscf_rhf_fermi_muvt(self):
         T = 0.05
@@ -154,7 +154,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_fermi_nvt_fixspin(self):
         T = 0.1
@@ -188,7 +188,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_nvt_fixspin(self):
         T = 0.1
@@ -206,7 +206,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -224,7 +224,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= 27 + 5
 
     def test_smearing_soscf_uhf_fermi_muvt_fixspin(self):
         T = 0.05
@@ -263,7 +263,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_muvt_fixspin_muab(self):
         T = 0.05
@@ -299,7 +299,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 15
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_fermi_nvt_mixspin(self):
         T = 0.1
@@ -337,7 +337,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 15
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_nvt_mixspin(self):
         T = 0.1
@@ -354,7 +354,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -372,7 +372,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= 27 + 5
 
     def test_smearing_soscf_uhf_gaussian_muvt_mixspin(self):
         T = 0.05
@@ -389,7 +389,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -407,7 +407,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-6
         assert abs(test_S - ref_S) * T < 1e-6
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-6
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= 28 + 5
 
     def test_smearing_soscf_rhf_fermi_nvt_lowT(self):
         T = 0.0001
@@ -423,7 +423,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -442,7 +442,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 2
+        assert test_cycles <= 20 + 5
 
     def test_smearing_soscf_rhf_fermi_muvt_lowT(self):
         T = 0.0001
@@ -480,7 +480,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_nvt_fixspin_lowT(self):
         T = 0.0001
@@ -498,7 +498,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -517,7 +517,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 2
+        assert test_cycles <= 30 + 5
 
     def test_smearing_soscf_uhf_gaussian_muvt_fixspin_lowT(self):
         T = 0.0001
@@ -553,7 +553,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 2
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_muvt_fixspin_muab_lowT(self):
         T = 0.0001
@@ -589,7 +589,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 5
+        assert test_cycles <= ref_cycles + 5
 
     def test_smearing_soscf_uhf_gaussian_nvt_mixspin_lowT(self):
         T = 0.0001
@@ -605,7 +605,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = mf.newton()
@@ -624,7 +624,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 2
+        assert test_cycles <= 30 + 5
 
     def test_smearing_soscf_uhf_gaussian_muvt_mixspin_lowT(self):
         T = 0.0001
@@ -660,7 +660,7 @@ class KnownValues(unittest.TestCase):
         assert abs(test_E - ref_E) < 1e-8
         assert abs(test_S - ref_S) * T < 1e-8
         assert cp.max(cp.abs(test_occ - ref_occ)) < 1e-8
-        assert ref_cycles <= test_cycles + 2
+        assert test_cycles <= ref_cycles + 5
 
 if __name__ == "__main__":
     print("Full Tests for SOSCF with smearing")

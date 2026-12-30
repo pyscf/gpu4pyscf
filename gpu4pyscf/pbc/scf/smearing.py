@@ -148,6 +148,10 @@ class _SmearingKSCF(mol_smearing._SmearingSCF):
         else: # rhf and ghf
             return _get_grad_tril(mo_coeff_kpts, mo_occ_kpts, fock)
 
+    def newton(self):
+        from gpu4pyscf.pbc.scf.smearing_soscf import newton
+        return newton(self)
+
     def to_cpu(self):
         from pyscf.pbc.scf.addons import smearing
         obj = smearing(self.undo_smearing().to_cpu(), self.sigma,

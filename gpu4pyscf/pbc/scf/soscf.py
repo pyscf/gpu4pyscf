@@ -188,11 +188,13 @@ def _split_matrices(a, dim1_list, dim2_list=None):
     return z
 
 def _time_reversal_symmetrize(dm, k_pairs, spin_reverse_idx=None):
-    '''Enforce conjugate pairing due to time reversal symmetry'''
+    '''Enforce conjugate pairing due to time reversal symmetry (orthogonal projection)'''
     assert dm.ndim >= 3
     if spin_reverse_idx is not None:
         assert dm.ndim == 4
-        dm[1] = dm[0,spin_reverse_idx].conj()
+        dm_k_mk_averaged = 0.5 * (dm[0] + dm[1,spin_reverse_idx].conj())
+        dm[0] = dm_k_mk_averaged
+        dm[1] = dm_k_mk_averaged[spin_reverse_idx].conj()
         return dm
 
     for k, k_conj in k_pairs:
@@ -200,7 +202,9 @@ def _time_reversal_symmetrize(dm, k_pairs, spin_reverse_idx=None):
             if dm.dtype == cp.complex128:
                 dm[...,k,:,:].imag = 0
         elif k_conj is not None:
-            dm[...,k_conj,:,:] = dm[...,k,:,:].conj()
+            dm_k_mk_averaged = 0.5 * (dm[...,k,:,:] + dm[...,k_conj,:,:].conj())
+            dm[...,k,:,:] = dm_k_mk_averaged
+            dm[...,k_conj,:,:] = dm_k_mk_averaged.conj()
     return dm
 
 class _SecondOrderKRHF(_CIAH_SOSCF):
@@ -214,12 +218,11 @@ class _SecondOrderKRHF(_CIAH_SOSCF):
         dr[vmask[:,:,None] & omask[:,None]] = dx
         dr = dr - dr.conj().transpose(0,2,1)
 
+        k_pairs = list(self.iter_kpt_pairs())
+        dr = _time_reversal_symmetrize(dr, k_pairs)
         u = dr
         for k in range(nkpts):
             u[k] = mol_soscf.expm(dr[k])
-
-        k_pairs = list(self.iter_kpt_pairs())
-        u = _time_reversal_symmetrize(u, k_pairs)
         if u0 is not None:
             u = contract('kpq,kqr->kpr', u0, u)
         return u
@@ -244,17 +247,16 @@ class _SecondOrderKUHF(_CIAH_SOSCF):
         dr[1][vmaskb[:,:,None] & omaskb[:,None]] = dx[tot_vopair_a:]
         dr = dr - dr.conj().transpose(0,1,3,2)
 
+        k_pairs = list(self.iter_kpt_pairs())
+        if self.time_reversal_symmetry and not self.kpts.time_reversal:
+            spin_reverse_idx = conjugate_kpt_indices(self.cell, self.kpts)
+            dr = _time_reversal_symmetrize(dr, k_pairs, spin_reverse_idx)
+        else:
+            dr = _time_reversal_symmetrize(dr, k_pairs)
         u = dr
         for s in range(2):
             for k in range(nkpts):
                 u[s,k] = mol_soscf.expm(dr[s,k])
-
-        k_pairs = list(self.iter_kpt_pairs())
-        if self.time_reversal_symmetry and not self.kpts.time_reversal:
-            spin_reverse_idx = conjugate_kpt_indices(self.cell, self.kpts)
-            u = _time_reversal_symmetrize(u, k_pairs, spin_reverse_idx)
-        else:
-            u = _time_reversal_symmetrize(u, k_pairs)
         if u0 is not None:
             u = contract('skpq,skqr->skpr', u0, u)
         return u

@@ -197,7 +197,7 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                       norm_gkf, norm_dg)
             kf_trust_region = min(max(norm_gorb/(norm_dg+1e-9), mf.kf_trust_region), 10)
             log.debug1('Set  kf_trust_region = %g', kf_trust_region)
-            x0_guess = dxi
+            x0_guess = dxi if (dxi is not None and cp.linalg.norm(dxi) > mf.ah_lindep) else g_kf
         g_orb = g_kf
         norm_gorb = norm_gkf
 
@@ -273,8 +273,6 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                     u = mf.update_rotate_matrix(dr, mo_occ, mo_coeff=mo_coeff)
                     if ukf is not None:
                         u = mf.rotate_mo(ukf, u)
-                    ukf = u
-                    dr[:] = 0
                     mo1 = mf.rotate_mo(mo_coeff, u)
                     dm = mf.make_rdm1(mo1, mo_occ)
                     # use mf._scf.get_veff to avoid density-fit mf polluting get_veff
@@ -302,6 +300,8 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                         log.debug1('Set kf_trust_region = %g', kf_trust_region)
                         g_orb = g_kf = g_kf1
                         norm_gorb = norm_gkf = norm_gkf1
+                        ukf = u
+                        dr[:] = 0
                     else:
                         g_orb = g_orb - hdxi
                         dr -= dxi
