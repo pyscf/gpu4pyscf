@@ -337,7 +337,8 @@ class KnownValues(unittest.TestCase):
 
         td = ris.TDDFT(mf, gram_schmidt = True, Ktrunc = 0.0).set(nstates = 3)
         assert td.device == 'gpu'
-        td.conv_tol = 1e-6
+        # The fp32 eigensolver may not converge below 1e-5 (see ris.py)
+        td.conv_tol = 1e-5
         td.singlet = True
         test_state_energies, X, Y, test_oscillator_strength, test_rotatory_strength = td.kernel()
         assert np.all(td.converged)
