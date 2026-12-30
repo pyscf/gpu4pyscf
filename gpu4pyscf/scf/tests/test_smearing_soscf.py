@@ -104,7 +104,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -206,7 +206,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -354,7 +354,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -389,7 +389,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -423,7 +423,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -498,7 +498,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = newton(mf)
@@ -605,7 +605,7 @@ class KnownValues(unittest.TestCase):
         ref_S = mf.entropy
         ref_A = mf.e_free
         ref_occ = mf.mo_occ
-        ref_cycles = mf.cycles
+        # ref_cycles = mf.cycles
 
         mf = get_mf()
         mf = mf.newton()
