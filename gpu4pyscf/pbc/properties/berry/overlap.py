@@ -22,19 +22,21 @@ Reference:
 
 import itertools
 import operator
-import numpy as np
+
 import cupy as cp
+import numpy as np
 from pyscf.pbc.lib.kpts import KPoints
 from pyscf.pbc.lib.kpts_helper import is_zero
+
 from gpu4pyscf.pbc.df import ft_ao
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
-from gpu4pyscf.pbc.lib.kpts_helper import kpts_to_bvkmesh, _normalize_kpts, _get_kmesh
+from gpu4pyscf.pbc.lib.kpts_helper import _get_kmesh, _normalize_kpts, kpts_to_bvkmesh
 
 __all__ = [
     'KPointMesh',
-    'periodic_ao_overlap',
     'build_ao_links',
     'build_mmn',
+    'periodic_ao_overlap',
 ]
 
 

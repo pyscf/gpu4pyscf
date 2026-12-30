@@ -14,18 +14,17 @@
 
 """
 Clamped-ion static electronic dielectric tensor of a 3D insulator.
-
-The discrete Berry electric enthalpy is differentiated before solving CPKS
-(PEAD). References: 
-King-Smith and Vanderbilt, Phys. Rev. B 47, 1651 (1993);
+Reference:
 Souza, Iniguez and Vanderbilt, Phys. Rev. Lett. 89, 117602 (2002).
 """
 
 from dataclasses import dataclass
-import numpy as np
+
 import cupy as cp
-from gpu4pyscf.pbc.scf import khf, cphf
+import numpy as np
+
 from gpu4pyscf.pbc.properties.berry.overlap import KPointMesh, build_ao_links
+from gpu4pyscf.pbc.scf import cphf, khf
 
 __all__ = ['DielectricResult', 'eval_covariant_position', 'eval_dielectric']
 
@@ -102,7 +101,8 @@ def _covariant_position(cell, topology, orbo, orbv, links, singular_tol):
     if not bool(cp.all(cp.isfinite(smin))) or float(smin.min()) <= singular_tol:
         raise np.linalg.LinAlgError(
             'Singular neighboring occupied overlap; refine the k-point mesh')
-    mminus = mplus[directions, backward].swapaxes(-1, -2).conj() #  M(k, k-d)  = M(k-d,k)^dagger
+    # M(k, k-d) = M(k-d, k)^dagger.
+    mminus = mplus[directions, backward].swapaxes(-1, -2).conj()
 
     def dual(m, c):
         # Right solve, with transpose rather than adjoint.
@@ -145,9 +145,11 @@ def eval_dielectric(mf, kmesh=None, max_cycle=50, tol=1e-9, level_shift=0,
 
     Return a real NumPy (3,3) tensor with axes [polarization, field].
     With return_details=True return DielectricResult, retaining the three
-    field responses for mixed derivatives. All internal equations use
-    atomic units and cell volume in Bohr^3. chi_e=epsilon_inf-I includes
-    4*pi. No ionic, finite-frequency or nonzero-q response is included.
+    field responses for mixed derivatives. residual_norm reports the
+    unpreconditioned relative residual; tol controls the Krylov solve of the
+    preconditioned equation, not a bound on residual_norm. All internal
+    equations use atomic units and cell volume in Bohr^3. chi_e=epsilon_inf-I
+    includes 4*pi. No ionic, finite-frequency or nonzero-q response is included.
 
     The zero-field Fock VO residual must be below max(1e-8, tol); tighten
     SCF conv_tol_grad if this check fails. No SCF is run or orbitals changed.

@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import unittest
-import numpy as np
+
 import cupy as cp
+import numpy as np
 from pyscf.pbc import gto
+
 from gpu4pyscf.pbc import dft
 from gpu4pyscf.pbc.lib.kpts import KPointSampling
 from gpu4pyscf.pbc.properties import berry, dielectric

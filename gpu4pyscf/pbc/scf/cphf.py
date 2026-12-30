@@ -19,15 +19,22 @@ The density response contains U and U.conj().T: the operator is real-linear,
 not complex-linear. References: Shang et al., Comput. Phys. Commun. 215, 26 (2017).
 """
 
-import numpy as np
 import cupy as cp
+import numpy as np
+
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import krylov
-from gpu4pyscf.pbc.scf import khf
 from gpu4pyscf.pbc.dft import multigrid, multigrid_v2, multigrid_v3
+from gpu4pyscf.pbc.scf import khf
 
-__all__ = ['solve', 'kernel', 'solve_nos1', 'solve_withs1',
-           'gen_vind', 'make_rdm1']
+__all__ = [
+    'gen_vind',
+    'kernel',
+    'make_rdm1',
+    'solve',
+    'solve_nos1',
+    'solve_withs1',
+]
 
 
 def _occupation_masks(mo_occ):
@@ -53,7 +60,7 @@ def _orbitals(mo_coeff, mo_occ):
         raise ValueError('mo_coeff must have shape (nkpts, nao, nmo)')
     orbo = cp.stack([c[:, mask] for c, mask in zip(coeff, occupied)])
     orbv = cp.stack([c[:, mask] for c, mask in zip(coeff, virtual)])
-    # (npts, nao, nocc/vir)
+    # (nkpts, nao, nocc) and (nkpts, nao, nvir)
     return orbo, orbv
 
 
@@ -142,7 +149,7 @@ kernel = solve
 
 def solve_withs1(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50, tol=1e-9,
                  hermi=False, verbose=logger.WARN, level_shift=0, mo10=None):
-    """Reserve the field-dependent-basis interface; not implemented."""
+    """Reserve the perturbation-dependent-basis interface; not implemented."""
     raise NotImplementedError('Periodic CPHF with S1 != 0 is not implemented')
 
 
@@ -187,7 +194,7 @@ def solve_nos1(fvind, mo_energy, mo_occ, h1, max_cycle=50, tol=1e-9,
         raise ValueError(f'h1 must have trailing shape {gap.shape}')
     if not bool(cp.all(cp.isfinite(b))):
         raise ValueError('h1 must be finite')
-    mo1base = b.reshape(-1, *gap.shape) * -e_ai # (nset, nkpts, nvir, nocc)
+    mo1base = b.reshape(-1, *gap.shape) * -e_ai  # (nset, nkpts, nvir, nocc)
 
     def pack(u):
         # Casting before view is essential when a Gamma backend returns real data.
@@ -204,7 +211,7 @@ def solve_nos1(fvind, mo_energy, mo_occ, h1, max_cycle=50, tol=1e-9,
         if level_shift != 0:
             v = v - u * level_shift
         v = v * e_ai
-        return pack(v) # (nset, 2 * nkpts * nvir * nocc)
+        return pack(v)  # (nset, 2 * nkpts * nvir * nocc)
 
     x0 = None
     if mo10 is not None:
@@ -214,9 +221,9 @@ def solve_nos1(fvind, mo_energy, mo_occ, h1, max_cycle=50, tol=1e-9,
         x0 = pack(guess.reshape(-1, *gap.shape))
 
     lindep = max(tol**2, np.finfo(np.float64).eps)
-    # pack because fvind is real-linear
+    # Pack complex amplitudes as real vectors for the real-linear response.
     mo1 = krylov(vind_vo, pack(mo1base), x0=x0, tol=tol,
-                 max_cycle=max_cycle, lindep=lindep,
-                 hermi=hermi, verbose=log)
+                max_cycle=max_cycle, lindep=lindep,
+                hermi=hermi, verbose=log)
     log.timer('krylov solver in CPHF', *t0)
     return cp.ascontiguousarray(mo1).view(cp.complex128).reshape(shape), None
