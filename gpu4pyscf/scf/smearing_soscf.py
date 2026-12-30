@@ -751,7 +751,7 @@ def _rotate_orb_cc(mf, h1e, s1e, conv_tol_grad=None, verbose=None):
                       norm_gkf, norm_dg)
             kf_trust_region = min(max(norm_gorb/(norm_dg+1e-9), mf.kf_trust_region), 10)
             log.debug1('Set  kf_trust_region = %g', kf_trust_region)
-            x0_guess = dxi
+            x0_guess = dxi if (dxi is not None and cp.linalg.norm(dxi) > mf.ah_lindep) else g_kf
         g_orb = g_kf
         norm_gorb = norm_gkf
 
