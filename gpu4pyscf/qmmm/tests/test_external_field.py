@@ -176,6 +176,33 @@ class KnownValues(unittest.TestCase):
         assert np.max(np.abs(test_energy - ref_energy)) < 1e-9
         assert np.max(np.abs(test_gradient - ref_gradient)) < 1e-6
 
+    def test_density_fit_order(self):
+        # density_fit() before or after adding the field must give the same
+        # energy and nuclear gradients
+        field = np.array([0.004, -0.006, 0.008])
+        origin = np.array([0.1, -0.2, 0.3])
+
+        for method in (scf.RHF, scf.UHF, dft.RKS, dft.UKS):
+            with self.subTest(method=method.__name__):
+                def run(df_first):
+                    mf = method(mol)
+                    if hasattr(mf, 'grids'):
+                        mf.xc = 'pbe'
+                        mf.grids.atom_grid = (50,194)
+                    mf.conv_tol = 1e-12
+                    if df_first:
+                        mf = external_field.add_external_field(mf.density_fit(), field, origin)
+                    else:
+                        mf = external_field.add_external_field(mf, field, origin).density_fit()
+                    mf.kernel()
+                    assert mf.converged
+                    return mf.e_tot, mf.nuc_grad_method().kernel()
+
+                e_ref, g_ref = run(True)
+                e, g = run(False)
+                assert abs(e - e_ref) < 1e-9
+                assert np.max(np.abs(g - g_ref)) < 1e-7
+
     def test_undo_external_field(self):
         field = np.array([0.01, 0.02, -0.03])
 

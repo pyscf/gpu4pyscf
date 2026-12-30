@@ -107,6 +107,14 @@ class EXTFSCF(EXTF):
             nuc -= float(nuclear_dipole @ self.electric_field.get())
         return nuc
 
+    def density_fit(self, auxbasis=None, with_df=None, only_dfj=False):
+        # Apply density fitting to the underlying SCF method. If the DF class
+        # wrapped the external field class, _DFHF.Gradients would be called
+        # instead of the one below, and the field would be missing in the
+        # gradients.
+        obj = self.undo_external_field().density_fit(auxbasis, with_df, only_dfj)
+        return external_field_for_scf(obj, self.electric_field, self.origin)
+
     def Gradients(self):
         scf_grad = super().Gradients()
         return external_field_grad_for_scf(scf_grad)

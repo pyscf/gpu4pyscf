@@ -120,6 +120,13 @@ class QMMMSCF(QMMM):
         obj = pyscf.qmmm.itrf.qmmm_for_scf(obj, self.mm_mol)
         return utils.to_cpu(self, obj)
 
+    def density_fit(self, auxbasis=None, with_df=None, only_dfj=False):
+        # Apply density fitting to the underlying SCF method. If the DF class
+        # wrapped the QM/MM class, _DFHF.Gradients would be called instead of
+        # the one below, and the MM charges would be missing in the gradients.
+        obj = self.undo_qmmm().density_fit(auxbasis, with_df, only_dfj)
+        return qmmm_for_scf(obj, self.mm_mol)
+
     def Gradients(self):
         scf_grad = super().Gradients()
         return qmmm_grad_for_scf(scf_grad)
