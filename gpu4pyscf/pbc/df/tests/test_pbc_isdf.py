@@ -207,7 +207,8 @@ def test_krks(cell):
     gpu.with_df = KISDF(cell, gpu.kpts)
     gpu.kernel()
     assert gpu.converged
-    cpu.rsjk = gpu.with_df
+    # PySCF 2.8 KRKS.build reads the single-point kpt when rsjk is set.
+    cpu.with_df.get_jk = gpu.with_df.get_jk
     cpu.chkfile = None
     cpu.kernel(dm0=gpu.make_rdm1().get())
     assert cpu.converged
@@ -217,7 +218,7 @@ def test_krks(cell):
         e = td.kernel()[0]
         assert np.all(td.converged) and e[0][0] > 0
     uks = dft.KUKS(cell, kpts, xc='hse06', exxdiv=None)
-    uks.rsjk = cpu.rsjk
+    uks.rsjk = gpu.with_df
     d = cpu.make_rdm1()
     dm = np.stack([d*.5, d*.5])
     vk = uks.get_k(cell, dm, omega=-.11)
