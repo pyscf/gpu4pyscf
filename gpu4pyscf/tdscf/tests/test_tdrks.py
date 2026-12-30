@@ -302,6 +302,21 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(abs(es - ref).max(), 0, 8)
         self.assertAlmostEqual(lib.fp(es), -1.5620823865741496, 6)
 
+    def test_tda_rks_xc_hf(self):
+        # Regression test for issue #1088: TDA on dft.RKS(xc='hf') raises
+        # TypeError in nr_rks_fxc_st when fxc is scalar 0
+        mol = gto.M(atom='H 0 0 0.6; H 0 0 0', basis='6-31g', verbose=0)
+        mf_rks = mol.RKS(xc='hf').to_gpu().run()
+        mf_rhf = mol.RHF().to_gpu().run()
+        for singlet in (True, False):
+            td_rks = mf_rks.TDA()
+            td_rks.singlet = singlet
+            e_rks = td_rks.kernel(nstates=3)[0]
+            td_rhf = mf_rhf.TDA()
+            td_rhf.singlet = singlet
+            e_rhf = td_rhf.kernel(nstates=3)[0]
+            self.assertAlmostEqual(abs(e_rks - e_rhf).max(), 0, 7)
+
     def test_analyze(self):
         td_hf = self.td_hf
         assert td_hf.device == 'gpu'

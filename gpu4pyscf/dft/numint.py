@@ -1434,6 +1434,8 @@ def nr_rks_fxc_st(ni, mol, grids, xc_code, dm0=None, dms_alpha=None,
                   max_memory=2000, verbose=None):
     if fxc is None:
         raise RuntimeError('fxc was not initialized')
+    if np.ndim(fxc) == 0:
+        return cupy.zeros_like(cupy.asarray(dms_alpha))
     if singlet:
         fxc = fxc[0,:,0] + fxc[0,:,1]
     else:
