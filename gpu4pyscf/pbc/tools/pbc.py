@@ -199,8 +199,7 @@ def get_coulG(cell, k=np.zeros(3), exx=False, mf=None, mesh=None, Gv=None,
             coulG[0] = np.pi / _omega**2
         return coulG
 
-    is_gamma_point = k is None or abs(k).sum() < 1e-9
-    if not is_gamma_point:
+    if k is not None and abs(k).sum() > 1e-9:
         if wrap_around:
             kG = _Gv_wrap_around(cell, Gv, k, mesh)
         else:
@@ -208,22 +207,11 @@ def get_coulG(cell, k=np.zeros(3), exx=False, mf=None, mesh=None, Gv=None,
     else:
         kG = Gv
 
-    # absG2 = cp.einsum('gi,gi->g', kG, kG)
     absG2 = batched_vec_norm2(kG)
-    G0_idx = 0
-    if not is_gamma_point:
-        G0_idx = None
-
-    # Ewald probe charge method to get the leading term of the finite size
-    # error in exchange integrals
-
-    if cell.dimension == 3 or cell.low_dim_ft_type == 'inf_vacuum':
-        with np.errstate(divide='ignore'):
-            coulG = 4*np.pi/absG2
-            if G0_idx is not None:
-                coulG[G0_idx] = 0
-
-    elif cell.dimension == 2:
+    # Equivalent k-points can leave roundoff in k+G at a nonzero FFT index.
+    zero = absG2 < 1e-24
+    coulG = 4*np.pi / cp.where(zero, cp.inf, absG2)
+    if cell.dimension == 2 and cell.low_dim_ft_type != 'inf_vacuum':
         # The following 2D analytical fourier transform is taken from:
         # R. Sundararaman and T. Arias PRB 87, 2013
         b = cell.reciprocal_vectors()
@@ -231,12 +219,8 @@ def get_coulG(cell, k=np.zeros(3), exx=False, mf=None, mesh=None, Gv=None,
         Gz = kG[:,2]
         Gp = cp.linalg.norm(kG[:,:2], axis=1)
         weights = 1. - cp.cos(Gz*Ld2) * cp.exp(-Gp*Ld2)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            coulG = weights*4*np.pi/absG2
-        if G0_idx is not None:
-            coulG[G0_idx] = -2*np.pi*Ld2**2 #-pi*L_z^2/2
-
-    else:
+        coulG = cp.where(zero, -2*np.pi*Ld2**2, weights*coulG)
+    elif cell.dimension != 3 and cell.low_dim_ft_type != 'inf_vacuum':
         raise NotImplementedError(f'dimension={cell.dimension}')
 
     # Scale the coulG kernel for attenuated Coulomb integrals.
@@ -263,7 +247,7 @@ def get_coulG(cell, k=np.zeros(3), exx=False, mf=None, mesh=None, Gv=None,
     # interaction. The periodic part of (ii|ii) in exchange cannot be
     # cancelled out by Coulomb integrals. Its leading term is calculated
     # using Ewald probe charge (the function madelung below)
-    if cell.dimension > 0 and exxdiv == 'ewald' and G0_idx is not None:
+    if cell.dimension > 0 and exxdiv == 'ewald' and zero.any():
         if kpts is None:
             if mf is not None:
                 raise DeprecationWarning(
@@ -271,7 +255,8 @@ def get_coulG(cell, k=np.zeros(3), exx=False, mf=None, mesh=None, Gv=None,
                     'kpts should be passed to get_coulG explicitly.')
         kpts, _ = _normalize_kpts(cell, kpts)
         Nk = len(kpts)
-        coulG[G0_idx] += Nk*cell.vol*madelung(cell, kpts, omega)
+        probe_omega = None if omega is None else 0
+        coulG[zero] += Nk*cell.vol*madelung(cell, kpts, probe_omega)
     return coulG
 
 def probe_charge_sr_coulomb(cell, omega, kmesh=None):

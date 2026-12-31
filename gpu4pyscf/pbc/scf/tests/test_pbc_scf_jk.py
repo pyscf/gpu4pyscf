@@ -259,8 +259,33 @@ def test_sr_vk_hermi0_kpts_vs_fft():
     ref = fft.FFTDF(cell, kpts=kpts).get_jk(dm, hermi=0, kpts=kpts, with_j=False)[1].get()
     assert abs(vk - ref).max() < 1e-8
 
-def test_vk_kpts_band_vs_fft():
-    pass
+
+@pytest.mark.parametrize('exxdiv', [None, 'ewald'])
+@pytest.mark.parametrize('omega', [None, 0.5, -0.5])
+def test_fft_vk_equivalent_bands(exxdiv, omega):
+    # Converge the FFT boundary and grid overlap against PySCF 2.8's analytic Ewald correction.
+    cell = pyscf.M(
+        atom='H 0 0 0; H .73 0 0',
+        a=np.eye(3) * 3.2,
+        mesh=[37] * 3,
+        basis='gth-szv',
+        pseudo='gth-pbe',
+        precision=1e-12,
+        verbose=0,
+    )
+    kpts = cell.make_kpts([2, 1, 1], wrap_around=False)
+    bands = cell.get_abs_kpts(np.array([[-0.5, 0, 0], [0.17, 0, 0], [0.5, 0, 0]]))
+    dm = np.array([np.diag([0.1, 0.35]), np.diag([0.3, 0.29])])
+    kwargs = dict(kpts=kpts, with_j=False, omega=omega, exxdiv=exxdiv)
+    vk = fft.FFTDF(cell, kpts).get_jk(cp.asarray(dm), kpts_band=bands, **kwargs)[1].get()
+    np.testing.assert_allclose(vk[0], vk[2], atol=1e-10, rtol=0, equal_nan=False)
+
+    # Older FFTDF matches Ewald corrections by Cartesian coordinates only.
+    if Version(pyscf.__version__) < Version('2.14'):
+        bands[0] = bands[2]
+    ref = fft_cpu.FFTDF(cell, kpts).get_jk(dm, kpts_band=bands, **kwargs)[1]
+    np.testing.assert_allclose(vk, ref, atol=1e-10, rtol=0, equal_nan=False)
+
 
 def test_vk_hermi1_gamma_point_vs_fft():
     cell = pyscf.M(

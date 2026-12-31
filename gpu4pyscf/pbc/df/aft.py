@@ -209,9 +209,13 @@ class AFTDF(lib.StreamObject):
             omega = cell.omega
         Gv, Gvbase, kws = get_Gv_weights(cell, mesh)
 
+        def kernel(omega):
+            # Apply the same range separation to the kernel and Ewald probe.
+            with cell.with_range_coulomb(omega):
+                return get_coulG(cell, kpt, exx, mesh=mesh, Gv=Gv, kpts=kpts)
+
         if lr_factor == sr_factor:
-            coulG = get_coulG(cell, kpt, exx, mesh=mesh, Gv=Gv,
-                              wrap_around=True, omega=omega, kpts=kpts)
+            coulG = kernel(omega)
             if lr_factor is not None and lr_factor != 1:
                 coulG *= kws * lr_factor
             else:
@@ -220,18 +224,14 @@ class AFTDF(lib.StreamObject):
 
         assert omega > 0
         if lr_factor == 0:
-            coulG = get_coulG(cell, kpt, exx, mesh=mesh, Gv=Gv,
-                              wrap_around=True, omega=-omega, kpts=kpts)
+            coulG = kernel(-omega)
             coulG *= sr_factor * kws
-        if sr_factor == 0:
-            coulG = get_coulG(cell, kpt, exx, mesh=mesh, Gv=Gv,
-                              wrap_around=True, omega=omega, kpts=kpts)
+        elif sr_factor == 0:
+            coulG = kernel(omega)
             coulG *= lr_factor * kws
         else:
-            coulG = get_coulG(cell, kpt, exx, mesh=mesh, Gv=Gv,
-                              wrap_around=True, omega=0., kpts=kpts)
-            coulG_LR = get_coulG(cell, kpt, exx, mesh=mesh, Gv=Gv,
-                                 wrap_around=True, omega=omega, kpts=kpts)
+            coulG = kernel(0.)
+            coulG_LR = kernel(omega)
             coulG -= coulG_LR
             coulG *= sr_factor
             coulG += coulG_LR * lr_factor

@@ -55,6 +55,19 @@ def test_slab_coulomb_kernel(shifted):
     assert np.isfinite(actual).all()
 
 
+@pytest.mark.parametrize('dimension, omega', [(2, 0.), (3, 0.), (3, .5), (3, -.5)])
+@pytest.mark.parametrize('wrap_around', [False, True])
+def test_reciprocal_shift_coulomb_kernel(dimension, omega, wrap_around):
+    cell = gto.M(atom='He 0 0 0', basis='sto-3g', a=np.diag([5., 6., 12.]),
+                 unit='Bohr', dimension=dimension, mesh=[7, 9, 11], verbose=0)
+    k = cell.reciprocal_vectors()[0]
+    kwargs = dict(exx='ewald', wrap_around=wrap_around, omega=omega)
+    reference = cpu_tools.get_coulG(cell, k, **kwargs)
+    # Simulate roundoff from converting between Cartesian and scaled k-points.
+    actual = pbc.get_coulG(cell, np.nextafter(k, 0.), **kwargs).get()
+    np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=1e-13)
+
+
 def test_madelung_off_gamma():
     cell = gto.M(atom='H 0 0 0', spin=1, basis='sto-3g',
                  a=[[5., 0., 0.], [1., 6., 0.], [0., 1., 7.]],
