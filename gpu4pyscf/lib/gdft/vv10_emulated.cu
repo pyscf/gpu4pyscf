@@ -825,7 +825,7 @@ static inline size_t align256(size_t x)
 
 extern "C" {
 __host__
-size_t VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes(int ngrids)
+size_t VXC_vv10nlc_fock_eval_UWE_emulated_workspace_nbytes(int ngrids)
 {
     if (ngrids <= 0) {
         return 256;
@@ -859,7 +859,7 @@ int VXC_vv10nlc_fock_eval_UWE_emulated(
     if (ngrids <= 0) {
         return 0;
     }
-    size_t required_workspace_nbytes = VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes(ngrids);
+    size_t required_workspace_nbytes = VXC_vv10nlc_fock_eval_UWE_emulated_workspace_nbytes(ngrids);
     if (workspace_nbytes < required_workspace_nbytes) {
         return -2;
     }

@@ -20,6 +20,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(GPU_SRCS
   nr_eval_gto.cu
   contract_rho.cu
+  contract_rho_emulated.cu
   gen_grids.cu
   nr_numint_sparse.cu
   vv10.cu
