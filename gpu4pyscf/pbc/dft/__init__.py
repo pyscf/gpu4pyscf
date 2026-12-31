@@ -18,6 +18,7 @@
 from .gen_grid import UniformGrids, BeckeGrids
 from . import rks
 from . import uks
+from .roks import ROKS
 from . import krks
 from . import kuks
 from . import krkspu
@@ -47,7 +48,7 @@ def RKS(cell, *args, **kwargs):
     if cell.spin == 0:
         return rks.RKS(cell, *args, **kwargs)
     else:
-        raise NotImplementedError
+        return ROKS(cell, *args, **kwargs)
 
 def UKS(cell, *args, **kwargs):
     if 'kpts' in kwargs:
