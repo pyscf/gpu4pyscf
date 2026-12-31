@@ -31,8 +31,7 @@ def ri_reference(mol, dm, omega):
         keep = e > df.incore.LINEAR_DEP_THR
         c = df.incore.aux_e2(mol, auxmol) @ (u[:, keep] / np.sqrt(e[keep]))
     eri = np.einsum('ijp,klp->ijkl', c, c)
-    return (np.einsum('ijkl,...lk->...ij', eri, dm),
-            np.einsum('ijkl,...jk->...il', eri, dm))
+    return (np.einsum('ijkl,...lk->...ij', eri, dm), np.einsum('ijkl,...jk->...il', eri, dm))
 
 
 @pytest.mark.parametrize('hermi', [0, 1])
@@ -44,7 +43,7 @@ def test_complex_batch(hermi):
     dm = rng.normal(size=shape) + 1j * rng.normal(size=shape)
     if hermi:
         dm += dm.swapaxes(-1, -2).conj()
-    for w in (0., -.11, .33, 0.):
+    for w in (0.0, -0.11, 0.33, 0.0):
         jk = fit.get_jk(dm, hermi, omega=w)
         for a, b in zip(jk, ri_reference(mol, dm, w)):
             np.testing.assert_allclose(a.get(), b, atol=1e-8)
@@ -60,22 +59,22 @@ def test_ranges_reset():
     dm = cp.eye(mol.nao)
     j = mf.get_j(dm=dm)
     k = mf.get_k(dm=dm)
-    klr = mf.get_k(dm=dm, omega=.33)
-    short = mf.get_k(dm=dm, omega=-.11)
-    cp.testing.assert_allclose(mf.get_k(dm=dm, omega=.11, sr_factor=.25), .25*short)
-    cp.testing.assert_allclose(mf.get_k(dm=dm, omega=.33, lr_factor=.65, sr_factor=.19),
-                               .19*k + .46*klr, atol=1e-10)
+    klr = mf.get_k(dm=dm, omega=0.33)
+    short = mf.get_k(dm=dm, omega=-0.11)
+    cp.testing.assert_allclose(mf.get_k(dm=dm, omega=0.11, sr_factor=0.25), 0.25 * short)
+    cp.testing.assert_allclose(
+        mf.get_k(dm=dm, omega=0.33, lr_factor=0.65, sr_factor=0.19), 0.19 * k + 0.46 * klr, atol=1e-10
+    )
     moved = mol.set_geom_('O 0 0 0; H 0 .76 .72; H 0 -.76 .59', inplace=False)
     new = mf.copy().reset(moved).get_j(dm=dm)
     cp.testing.assert_allclose(mf.get_j(dm=dm), j, atol=1e-10)
-    assert abs(new-j).max() > 1e-3
+    assert abs(new - j).max() > 1e-3
     cp.testing.assert_allclose(new, ISDF(moved).get_jk(dm)[0], atol=1e-10)
 
 
 @pytest.mark.parametrize('spin,xc', [(0, 'cam-b3lyp'), (1, 'hse06')])
 def test_scf_and_response(spin, xc):
-    mol = water() if not spin else gto.M(
-        atom='N 0 0 0; H 0 .805 .62; H 0 -.805 .62', spin=1, basis='sto-3g', verbose=0)
+    mol = water() if not spin else gto.M(atom='N 0 0 0; H 0 .805 .62; H 0 -.805 .62', spin=1, basis='sto-3g', verbose=0)
     ref = (dft.UKS if spin else dft.RKS)(mol, xc=xc)
     ref.grids.level = 0
     ref.run()
@@ -96,8 +95,7 @@ def test_scf_and_response(spin, xc):
 
 
 def test_ecp():
-    mol = gto.M(atom='Ru 0 0 0; C 0 0 1.9; O 0 0 3.05',
-                basis='def2-svp', ecp={'Ru': 'def2-svp'}, verbose=0)
+    mol = gto.M(atom='Ru 0 0 0; C 0 0 1.9; O 0 0 3.05', basis='def2-svp', ecp={'Ru': 'def2-svp'}, verbose=0)
     ref = dft.RKS(mol, xc='pbe0')
     fit = isdf_fit(ref)
     dm = cp.eye(mol.nao)
@@ -109,13 +107,12 @@ def test_ecp():
 def test_separated_fragments():
     # Cross multiple pivot groups. A directed transition between distant
     # fragments must survive the short-range fit and range-cache changes.
-    mol = gto.M(atom=[('He', (0, 0, 2*i)) for i in range(16)],
-                basis='def2-svp', verbose=0)
+    mol = gto.M(atom=[('He', (0, 0, 2 * i)) for i in range(16)], basis='def2-svp', verbose=0)
     mf = isdf_fit(dft.RKS(mol))
     dm = cp.zeros((3, mol.nao, mol.nao))
     dm[0, 0, -1] = dm[1, -1, 0] = 1
     dm[2] = dm[0] + dm[1]
-    for w in (-.11, 0., .33, -.11):
+    for w in (-0.11, 0.0, 0.33, -0.11):
         k = mf.get_k(dm=dm, hermi=0, omega=w)
         cp.testing.assert_allclose(k[1], k[0].T, atol=1e-9)
         cp.testing.assert_allclose(k[2], k[0] + k[1], atol=1e-9)

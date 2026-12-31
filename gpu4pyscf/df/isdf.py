@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-'''Molecular interpolative separable density fitting for SCF and TDDFT.'''
+"""Molecular interpolative separable density fitting for SCF and TDDFT."""
 
 import cupy as cp
 import numpy as np
@@ -27,10 +27,17 @@ from gpu4pyscf.lib.rys import _check_rsh_factors
 
 
 def _select_points(mol, level, ratio):
-    '''Pivot normalized AO products in the orthonormal AO basis.'''
+    """Pivot normalized AO products in the orthonormal AO basis."""
     grid = dft.gen_grid.Grids(mol)
     grid.level = level
-    grid.build(sort_grids=False)
+    # Keep the Becke grids grouped by atom for the local pivot selections.
+    coords, weights = grid.get_partition(
+        mol,
+        radii_adjust=grid.radii_adjust,
+        atomic_radii=grid.atomic_radii,
+        becke_scheme=grid.becke_scheme,
+        concat=False,
+    )
     chol = cp.linalg.cholesky(cp.asarray(mol.intor_symmetric('int1e_ovlp')))
     offsets = np.append(mol.aoslice_by_atom()[:, 2], mol.nao)
     # Bound each CPU pivot matrix to about 64 MiB, sampling twice the
@@ -38,16 +45,15 @@ def _select_points(mol, level, ratio):
     group = max(1, int(np.sqrt((64 << 20) / 8) / (2 * ratio)))
     rows = []
     for a, b, n in balance_partition(offsets, group):
-        mask = (grid.atm_idx >= a) & (grid.atm_idx < b)
-        ao = cp.asarray(mol.eval_gto('GTOval', grid.coords[mask]))
+        ao = cp.asarray(mol.eval_gto('GTOval', np.vstack(coords[a:b])))
         y = solve_triangular(chol, ao.T, lower=True).T
         norm = cp.linalg.norm(y, axis=1)
         # Equal-probability quantiles of the Becke-weighted AO density.
         count = int(np.ceil(n * ratio))
-        cdf = np.cumsum(abs(grid.weights[mask]) * norm.get()**2)
+        cdf = np.cumsum(abs(np.hstack(weights[a:b])) * norm.get() ** 2)
         if not cdf[-1]:
             continue
-        q = (np.arange(2 * count) + .5) * (cdf[-1] / (2 * count))
+        q = (np.arange(2 * count) + 0.5) * (cdf[-1] / (2 * count))
         idx = np.unique(np.searchsorted(cdf, q))
         y = y[idx] / norm[idx, None]
         gram = (y @ y.T).get()
@@ -55,7 +61,7 @@ def _select_points(mol, level, ratio):
         # LAPACK's default stopping criterion is n * eps * max(diag).
         _, piv, rank, _ = dpstrf(gram.T, overwrite_a=True)
         if rank:
-            rows.append(y[piv[:min(rank, count)] - 1])
+            rows.append(y[piv[: min(rank, count)] - 1])
     if not rows:
         raise ValueError('No AO products on the integration grid')
     y, metric = _product_metric(rows)
@@ -66,7 +72,7 @@ def _select_points(mol, level, ratio):
 
 
 def _product_metric(rows):
-    '''Eliminate dependencies between local pivots by blocked Cholesky.'''
+    """Eliminate dependencies between local pivots by blocked Cholesky."""
     y = cp.concatenate(rows)
     n = len(y)
     # The normalized product Gram has unit diagonal. Use the LAPACK
@@ -81,15 +87,15 @@ def _product_metric(rows):
         cp.square(col, out=col)
         if rank:
             col -= factor[start:, :rank] @ factor[start:end, :rank].T
-        diag = col[:len(block)].get()
+        diag = col[: len(block)].get()
         l, piv, size, _ = dpstrf(diag, lower=True, tol=tol)
         if size:
             idx = piv[:size] - 1
-            cols = slice(rank, rank+size)
+            cols = slice(rank, rank + size)
             l = cp.asarray(np.tril(l[:size, :size]))
-            factor[start+idx, cols] = l
+            factor[start + idx, cols] = l
             if end < n:
-                factor[end:, cols] = solve_triangular(l, col[len(block):, idx].T, lower=True).T
+                factor[end:, cols] = solve_triangular(l, col[len(block) :, idx].T, lower=True).T
             indices.append(start + idx)
             rank += size
         start = end
@@ -100,27 +106,28 @@ def _product_metric(rows):
 
 
 _pair_products = cp.ElementwiseKernel(
-    'raw float64 dual, raw int64 row, raw int64 col, raw float64 scale, '
-    'int64 nao, int64 npair', 'float64 out',
-    '''
+    'raw float64 dual, raw int64 row, raw int64 col, raw float64 scale, int64 nao, int64 npair',
+    'float64 out',
+    """
     long long p = i % npair;
     long long g = (i / npair) * nao;
     out = dual[g + row[p]] * dual[g + col[p]] * scale[p];
-    ''', 'isdf_pair_products')
+    """,
+    'isdf_pair_products',
+)
 
 
 def _project(mol, auxmol, dual, omega):
-    '''Project analytical three-centre integrals without forming CDERI.'''
+    """Project analytical three-centre integrals without forming CDERI."""
     opt = Int3c2eOpt(mol, auxmol).build()
     # The evaluator splits at complete contraction-group pairs. Further
     # tile the product table independently of those boundaries.
-    evaluate, _, offsets, _ = opt.int3c2e_evaluator(
-        ao_pair_batch_size=1, cart=mol.cart, omega=omega)
+    evaluate, _, offsets, _ = opt.int3c2e_evaluator(ao_pair_batch_size=1, cart=mol.cart, omega=omega)
     addr, diag = opt.pair_and_diag_indices(cart=mol.cart)
     i, j = divmod(addr.astype(cp.int64), mol.nao)
     # Every diagonal shell block includes both AO pair orientations.
-    scale = cp.full(len(addr), 2.)
-    scale[diag] = 1.
+    scale = cp.full(len(addr), 2.0)
+    scale[diag] = 1.0
     coeff = opt.aux_coeff
     proj = cp.zeros((len(dual), len(coeff)))
     block = max(1, (512 << 20) // (8 * len(dual)))
@@ -128,16 +135,23 @@ def _project(mol, auxmol, dual, omega):
         eri = evaluate(k)
         for start in range(lo, hi, block):
             stop = min(start + block, hi)
-            pair = _pair_products(dual, i[start:stop], j[start:stop], scale[start:stop],
-                                  mol.nao, stop-start, size=len(dual)*(stop-start))
-            proj += pair.reshape(len(dual), -1) @ eri[start-lo:stop-lo]
+            pair = _pair_products(
+                dual,
+                i[start:stop],
+                j[start:stop],
+                scale[start:stop],
+                mol.nao,
+                stop - start,
+                size=len(dual) * (stop - start),
+            )
+            proj += pair.reshape(len(dual), -1) @ eri[start - lo : stop - lo]
             del pair
         del eri
     return proj @ coeff
 
 
 def _fit(mol, auxmol, dual, metric, omega):
-    '''Least-squares fit of RI factors in the requested Coulomb metric.'''
+    """Least-squares fit of RI factors in the requested Coulomb metric."""
     with auxmol.with_range_coulomb(omega):
         coul = cp.asarray(auxmol.intor('int2c2e', hermi=1))
     e, u = eigh_std(coul)
@@ -152,15 +166,18 @@ def _fit(mol, auxmol, dual, metric, omega):
 
 
 _scale_pairs = cp.ElementwiseKernel(
-    'float64 v, int64 nset, int64 stride', 'raw T pairs',
-    '''
+    'float64 v, int64 nset, int64 stride',
+    'raw T pairs',
+    """
     for (long long a = 0; a < nset; ++a)
         pairs[a * stride + i] *= v;
-    ''', 'isdf_scale_pairs')
+    """,
+    'isdf_scale_pairs',
+)
 
 
 def _contract(x, v, dm, with_j, with_k):
-    '''J = X.T diag(V diag(X D X.T)) X, K = X.T (V * (X D X.T)) X.'''
+    """J = X.T diag(V diag(X D X.T)) X, K = X.T (V * (X D X.T)) X."""
     npt, nao = x.shape
     dtype = cp.result_type(x.dtype, dm.dtype)
     dms = dm.reshape(-1, nao, nao)
@@ -171,28 +188,27 @@ def _contract(x, v, dm, with_j, with_k):
     work = min(get_avail_mem() // 4, 1 << 30) // dtype.itemsize
     batch = max(1, work // (npt * nao))
     for start in range(0, len(dms), batch):
-        d = dms[start:start+batch]
+        d = dms[start : start + batch]
         xd = x @ d
         if with_j:
             rho = cp.einsum('bpi,pi->bp', xd, x)
-            vj[start:start+batch] = x.T @ ((rho @ v)[:, :, None] * x)
+            vj[start : start + batch] = x.T @ ((rho @ v)[:, :, None] * x)
         if with_k:
             block = max(1, work // (len(d) * npt))
             for p in range(0, npt, block):
-                rows = slice(p, p+block)
+                rows = slice(p, p + block)
                 panel = xd[:, rows]
                 pair = panel.reshape(-1, nao) @ x.T
                 _scale_pairs(v[rows], len(d), v[rows].size, pair)
                 panel[:] = (pair @ x).reshape(panel.shape)
                 del pair, panel
-            vk[start:start+batch] = x.T @ xd
+            vk[start : start + batch] = x.T @ xd
         del xd
-    return (vj.reshape(dm.shape) if with_j else None,
-            vk.reshape(dm.shape) if with_k else None)
+    return (vj.reshape(dm.shape) if with_j else None, vk.reshape(dm.shape) if with_k else None)
 
 
 class ISDF:
-    '''Range-resolved molecular J/K on one set of interpolation points.'''
+    """Range-resolved molecular J/K on one set of interpolation points."""
 
     def __init__(self, mol, auxbasis='def2-universal-jkfit', ratio=20, level=1):
         if not np.isfinite(ratio) or ratio <= 0:
@@ -211,7 +227,7 @@ class ISDF:
         return self
 
     def build(self, omega=None):
-        '''Build one bare (0), short-range (-) or long-range (+) interaction.'''
+        """Build one bare (0), short-range (-) or long-range (+) interaction."""
         if omega is None:
             omega = self.mol.omega
         if omega in self._kernels:
@@ -230,8 +246,7 @@ class ISDF:
         self._kernels[omega] = f @ f.T
         return self
 
-    def get_jk(self, dm, hermi=1, with_j=True, with_k=True, omega=None,
-               lr_factor=None, sr_factor=None):
+    def get_jk(self, dm, hermi=1, with_j=True, with_k=True, omega=None, lr_factor=None, sr_factor=None):
         if not (with_j or with_k):
             return None, None
         dm = cp.asarray(dm)
@@ -241,7 +256,7 @@ class ISDF:
         if w and lr and sr:
             # Express a mixed operator in the same two ranges used by
             # gen_response, independent of the functional's mixing fractions.
-            terms = [(0., sr), (abs(w), lr-sr)]
+            terms = [(0.0, sr), (abs(w), lr - sr)]
         else:
             terms = [(w, lr if w > 0 else sr)]
         vj = vk = None
@@ -272,14 +287,12 @@ class _ISDFBase:
 class _ISDF(_ISDFBase):
     __name_mixin__ = 'ISDF'
 
-    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True,
-               omega=None, lr_factor=None, sr_factor=None):
+    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega=None, lr_factor=None, sr_factor=None):
         if self.mol is not self.with_isdf.mol or mol is not None and mol is not self.mol:
             raise ValueError('Call reset(mol) before changing the ISDF molecule')
         if dm is None:
             dm = self.make_rdm1()
-        return self.with_isdf.get_jk(dm, hermi, with_j, with_k, omega,
-                                     lr_factor, sr_factor)
+        return self.with_isdf.get_jk(dm, hermi, with_j, with_k, omega, lr_factor, sr_factor)
 
     def get_j(self, mol=None, dm=None, hermi=1, omega=None):
         return self.get_jk(mol, dm, hermi, True, False, omega)[0]
@@ -299,7 +312,7 @@ class _ISDFResponse(_ISDFBase):
 
 
 def isdf_fit(mf, auxbasis='def2-universal-jkfit', *, ratio=20, level=1, response_only=False):
-    '''Return a copy of a molecular GPU RKS or UKS object with ISDF J/K.
+    """Return a copy of a molecular GPU RKS or UKS object with ISDF J/K.
 
     ratio sets the target points per AO, level the Becke grid for selection.
     Use response_only=True on a converged reference to retain its orbitals,
@@ -311,8 +324,9 @@ def isdf_fit(mf, auxbasis='def2-universal-jkfit', *, ratio=20, level=1, response
     >>> fitted = isdf_fit(mf).run()
     >>> td = fitted.TDDFT().run()
     >>> td_fixed = isdf_fit(mf.run(), response_only=True).TDA().run()
-    '''
+    """
     from gpu4pyscf.dft import rks, uks
+
     if not isinstance(mf, (rks.RKS, uks.UKS)):
         raise TypeError('Expected a molecular GPU RKS or UKS object')
     obj = mf.copy()
