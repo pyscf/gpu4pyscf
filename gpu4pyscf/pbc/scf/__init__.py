@@ -17,6 +17,7 @@
 
 from .import hf
 from . import uhf
+from .rohf import ROHF
 from . import khf
 from . import kuhf
 from . import ghf
@@ -41,7 +42,7 @@ def RHF(cell, *args, **kwargs):
     if cell.spin == 0:
         return rhf.RHF(cell, *args, **kwargs)
     else:
-        raise NotImplementedError
+        return ROHF(cell, *args, **kwargs)
 
 def UHF(cell, *args, **kwargs):
     if 'kpts' in kwargs:
