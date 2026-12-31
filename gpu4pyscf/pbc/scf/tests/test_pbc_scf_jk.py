@@ -259,8 +259,18 @@ def test_sr_vk_hermi0_kpts_vs_fft():
     ref = fft.FFTDF(cell, kpts=kpts).get_jk(dm, hermi=0, kpts=kpts, with_j=False)[1].get()
     assert abs(vk - ref).max() < 1e-8
 
-def test_vk_kpts_band_vs_fft():
-    pass
+@pytest.mark.parametrize('exxdiv', [None, 'ewald'])
+@pytest.mark.parametrize('omega', [None, .5, -.5])
+def test_fft_vk_equivalent_bands(exxdiv, omega):
+    cell = pyscf.M(atom='H 0 0 0; H .73 0 0', a=np.eye(3)*3.2, mesh=[21]*3,
+                   basis='gth-szv', pseudo='gth-pbe', verbose=0)
+    kpts = cell.make_kpts([2, 1, 1], wrap_around=False)
+    bands = cell.get_abs_kpts(np.array([[-.5, 0, 0], [.17, 0, 0], [.5, 0, 0]]))
+    dm = np.array([np.diag([.1, .35]), np.diag([.3, .29])])
+    kwargs = dict(kpts=kpts, kpts_band=bands, with_j=False, omega=omega, exxdiv=exxdiv)
+    ref = fft_cpu.FFTDF(cell, kpts).get_jk(dm, **kwargs)[1]
+    vk = fft.FFTDF(cell, kpts).get_jk(cp.asarray(dm), **kwargs)[1].get()
+    np.testing.assert_allclose(vk, ref, atol=1e-10, rtol=0, equal_nan=False)
 
 def test_vk_hermi1_gamma_point_vs_fft():
     cell = pyscf.M(

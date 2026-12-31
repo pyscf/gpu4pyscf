@@ -1966,8 +1966,9 @@ def _get_vk_wcoulG_and_SR(cell, kpt, kpts, exxdiv, mesh, Gv, Gv_weight,
     if lr_factor == sr_factor:
         wcoulG *= lr_factor * Gv_weight
     else:
-        coulG_LR = get_coulG(cell, kpt, exx=exxdiv, mesh=mesh, Gv=Gv,
-                             wrap_around=True, omega=omega, kpts=kpts)
+        # The LR exchange operator also needs the LR Ewald probe charge.
+        with cell.with_range_coulomb(omega):
+            coulG_LR = get_coulG(cell, kpt, exx=exxdiv, mesh=mesh, Gv=Gv, kpts=kpts)
         wcoulG -= coulG_LR
         wcoulG *= sr_factor * Gv_weight
         coulG_LR *= lr_factor * Gv_weight
