@@ -15,12 +15,12 @@
 import unittest
 import numpy as np
 import pyscf
-from gpu4pyscf.dft import rks
+from gpu4pyscf.dft import rks, uks
 from gpu4pyscf.lib.multi_gpu import num_devices
 
 
 def setUpModule():
-    global mol
+    global mol_dz, mol_tz, mol_unrestricted_dz, mol_unrestricted_tz
 
     atom = '''
     O  0.0000  0.7375 -0.0528
@@ -28,20 +28,35 @@ def setUpModule():
     H  0.8190  0.8170  0.4220
     H -0.8190 -0.8170  1.4220
     '''
-    basis = 'def2-tzvp'
+    mol_dz = pyscf.M(atom=atom, basis='def2-svp', max_memory=32000,
+                     output='/dev/null', verbose=1)
+    mol_tz = pyscf.M(atom=atom, basis='def2-tzvp', max_memory=32000,
+                     output='/dev/null', verbose=1)
 
-    mol = pyscf.M(atom=atom, basis=basis, max_memory=32000,
-                  output='/dev/null', verbose=1)
+    atom_unrestricted = '''
+        C     0.000000    0.000000    0.000000
+        H     1.090000    0.000000    0.000000
+        H    -0.845000    0.943190    0.000000
+        H    -0.545000   -0.943190    0.000000
+    '''
+    mol_unrestricted_dz = pyscf.M(atom=atom_unrestricted, basis='def2-svp', charge=0, spin=1,
+                                  max_memory=32000, output='/dev/null', verbose=1)
+    mol_unrestricted_tz = pyscf.M(atom=atom_unrestricted, basis='def2-tzvp', charge=0, spin=1,
+                                  max_memory=32000, output='/dev/null', verbose=1)
 
 
 def tearDownModule():
-    global mol
-    mol.stdout.close()
-    del mol
+    global mol_dz, mol_tz, mol_unrestricted_dz, mol_unrestricted_tz
+    for m in (mol_dz, mol_tz, mol_unrestricted_dz, mol_unrestricted_tz):
+        m.stdout.close()
+    del mol_dz, mol_tz, mol_unrestricted_dz, mol_unrestricted_tz
 
 
-def run_energy_and_grad(mol, xc, density_fitting=False):
-    mf = rks.RKS(mol, xc = xc)
+def run_energy_and_grad(mol, xc, restricted=True, density_fitting=False):
+    if restricted:
+        mf = rks.RKS(mol, xc = xc)
+    else:
+        mf = uks.UKS(mol, xc = xc)
     mf.grids.atom_grid = (99, 590)
     mf.nlcgrids.atom_grid = (50, 194)
     mf.conv_tol = 1e-10
@@ -59,32 +74,32 @@ def run_energy_and_grad(mol, xc, density_fitting=False):
 
 
 class KnownValues(unittest.TestCase):
-    def _check_emulation(self, ref, mol_in, xc, density_fitting):
+    def _check_emulation(self, ref, mol_in, xc, restricted=True, density_fitting=False):
         e_ref = ref['energy']
         g_ref = ref['gradient']
         cyc_ref = ref['cycles']
         e_emul, g_emul, cyc_emul = run_energy_and_grad(
-            mol_in, xc, density_fitting=density_fitting,
+            mol_in, xc, restricted=restricted, density_fitting=density_fitting,
         )
         self.assertLess(abs(e_emul - e_ref), 1e-10)
         self.assertLessEqual(abs(cyc_emul - cyc_ref), 2)
         self.assertLess(np.max(np.abs(g_emul - g_ref)), 1e-6)
 
     @unittest.skipIf(num_devices > 1, '')
-    def test_gga_wb97x_rks(self):
+    def test_xc_emulation_gga_rks(self):
         ref = {
-            'energy': -151.4174551291986859,
-            'cycles': 13,
+            'energy': -151.1420797105525935,
+            'cycles': 12,
             'gradient': np.array([
-                [ 0.0011352434008896,  0.0440238409950275,  0.0224071861290112],
-                [ 0.0506219288537726, -0.0475906871782268, -0.0940732887176623],
-                [-0.0141529326144179, -0.0088024844714307, -0.0052236855640391],
-                [-0.0376042396403385,  0.0123693306543727,  0.0768897881527726],
+                [ 0.0143163072016554,  0.0372517690347038,  0.0349271017994202],
+                [ 0.0407906813653519, -0.0460029071259171, -0.0772169808807701],
+                [-0.0282408578181972, -0.0082300368703687, -0.0137207227020619],
+                [-0.0268661307488328,  0.0169811749616019,  0.0560106017834117],
             ]),
         }
-        self._check_emulation(ref, mol, 'wB97X', density_fitting=False)
+        self._check_emulation(ref, mol_dz, 'PBE', density_fitting=False)
 
-    def test_gga_wb97x_rks_df(self):
+    def test_xc_emulation_gga_rks_df(self):
         ref = {
             'energy': -151.4175314720754955,
             'cycles': 13,
@@ -95,23 +110,23 @@ class KnownValues(unittest.TestCase):
                 [-0.0376018647936514,  0.0123727535597625,  0.0768893975069911],
             ]),
         }
-        self._check_emulation(ref, mol, 'wB97X', density_fitting=True)
+        self._check_emulation(ref, mol_tz, 'wB97X', density_fitting=True)
 
     @unittest.skipIf(num_devices > 1, '')
-    def test_mgga_wb97mv_rks(self):
+    def test_xc_emulation_mgga_rks(self):
         ref = {
-            'energy': -151.4146554640952900,
-            'cycles': 13,
+            'energy': -151.2058290846513557,
+            'cycles': 12,
             'gradient': np.array([
-                [ 0.0031892409496785,  0.0392315252121360,  0.0227454336646071],
-                [ 0.0493046534610616, -0.0427215452374732, -0.0917001983893735],
-                [-0.0157827537530291, -0.0085795226810351, -0.0061621903749112],
-                [-0.0367111406576871,  0.0120695427064944,  0.0751169550996331],
+                [ 0.0067666582738479,  0.0395644879778878,  0.0301159308975476],
+                [ 0.0439700446393659, -0.0478212434475811, -0.0828398296950705],
+                [-0.0207210558133477, -0.0079878466622736, -0.0093536810017096],
+                [-0.0300156470998630,  0.0162446021318602,  0.0620775797992912],
             ]),
         }
-        self._check_emulation(ref, mol, 'wB97M-V', density_fitting=False)
+        self._check_emulation(ref, mol_dz, 'r2scan', density_fitting=False)
 
-    def test_mgga_wb97mv_rks_df(self):
+    def test_xc_emulation_mgga_rks_df(self):
         ref = {
             'energy': -151.4147240791673426,
             'cycles': 13,
@@ -122,16 +137,71 @@ class KnownValues(unittest.TestCase):
                 [-0.0367089323532712,  0.0120713963729472,  0.0751166154392289],
             ]),
         }
-        self._check_emulation(ref, mol, 'wB97M-V', density_fitting=True)
+        self._check_emulation(ref, mol_tz, 'wB97M-V', density_fitting=True)
 
-    def test_gga_wb97x_uks(self):
-        raise
-    def test_gga_wb97x_uks_df(self):
-        raise
-    def test_mgga_wb97mv_uks(self):
-        raise
-    def test_mgga_wb97mv_uks_df(self):
-        raise
+    @unittest.skipIf(num_devices > 1, '')
+    def test_xc_emulation_gga_uks(self):
+        ref = {
+            'energy': -39.7722986688767222,
+            'cycles': 10,
+            'gradient': np.array([
+                [ 0.0666491284045862, -0.0442729453585927,  0.0000000000000000],
+                [ 0.0007759640893459, -0.0101676683244149, -0.0000000000000000],
+                [-0.0628789389480990,  0.0475283831665110, -0.0000000000000000],
+                [-0.0045461535458291,  0.0069122305164955,  0.0000000000000000],
+            ]),
+        }
+        self._check_emulation(ref, mol_unrestricted_dz, 'wB97X', restricted=False, density_fitting=False)
+
+    def test_xc_emulation_gga_uks_df(self):
+        ref = {
+            'energy': -39.8171180863520746,
+            'cycles': 10,
+            'gradient': np.array([
+                [ 0.0638450603362501, -0.0388748441388527,  0.0000000000000001],
+                [ 0.0093818365694041, -0.0104403336804988,  0.0000000000000000],
+                [-0.0647615953335563,  0.0494419696860995, -0.0000000000000001],
+                [-0.0084653015721077, -0.0001267918667534, -0.0000000000000000],
+            ]),
+        }
+        self._check_emulation(ref, mol_unrestricted_tz, 'wB97X', restricted=False, density_fitting=True)
+
+    @unittest.skipIf(num_devices > 1, '')
+    def test_xc_emulation_mgga_uks(self):
+        ref = {
+            'energy': -39.7486332369439239,
+            'cycles': 10,
+            'gradient': np.array([
+                [ 0.0651434001537095, -0.0430126522223465,  0.0000000000000001],
+                [ 0.0022486761343339, -0.0099404685824303, -0.0000000000000001],
+                [-0.0623016929522555,  0.0475585748023843,  0.0000000000000000],
+                [-0.0050903833357823,  0.0053945460023892,  0.0000000000000001],
+            ]),
+        }
+        self._check_emulation(ref, mol_unrestricted_dz, 'wB97M-V', restricted=False, density_fitting=False)
+
+    def test_xc_emulation_mgga_uks_df(self):
+        ref = {
+            'energy': -39.8358861654798559,
+            'cycles': 10,
+            'gradient': np.array([
+                [ 0.0624414268163838, -0.0374696422866842, -0.0000000000000000],
+                [ 0.0109781936822155, -0.0103024251101817,  0.0000000000000000],
+                [-0.0643278048485807,  0.0494427712084579, -0.0000000000000001],
+                [-0.0090918156500138, -0.0016707038115896,  0.0000000000000000],
+            ]),
+        }
+        self._check_emulation(ref, mol_unrestricted_tz, 'wB97M-d3bj', restricted=False, density_fitting=True)
+
+    def test_xc_emulation_lda_not_implemented(self):
+        with self.assertRaisesRegex(NotImplementedError, 'LDA is not supported for XC AO contraction emulation'):
+            run_energy_and_grad(mol_dz, 'LDA', restricted=True, density_fitting=False)
+        with self.assertRaisesRegex(NotImplementedError, 'LDA is not supported for XC AO contraction emulation'):
+            run_energy_and_grad(mol_dz, 'LDA', restricted=True, density_fitting=True)
+        with self.assertRaisesRegex(NotImplementedError, 'LDA is not supported for XC AO contraction emulation'):
+            run_energy_and_grad(mol_unrestricted_dz, 'LDA', restricted=False, density_fitting=False)
+        with self.assertRaisesRegex(NotImplementedError, 'LDA is not supported for XC AO contraction emulation'):
+            run_energy_and_grad(mol_unrestricted_dz, 'LDA', restricted=False, density_fitting=True)
 
 if __name__ == '__main__':
     print("Full Tests for XC AO Contraction Emulation")
