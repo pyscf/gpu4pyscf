@@ -90,6 +90,12 @@ def get_ab(td, mf, mo_energy=None, mo_coeff=None, mo_occ=None):
     b = (b_aa, b_ab, b_bb)
 
     def add_solvent_(a, b, pcmobj):
+        from gpu4pyscf.solvent.pcm import _use_lowmem
+        if _use_lowmem(pcmobj):
+            raise NotImplementedError(
+                'get_ab with PCM requires the dense K matrix, which is not '
+                'stored in lowmem mode (lowmem_intermediate_storage = '
+                f'{pcmobj.lowmem_intermediate_storage!r}).')
         charge_exp  = pcmobj.surface['charge_exp']
         grid_coords = pcmobj.surface['grid_coords']
 

@@ -23,7 +23,7 @@ import ctypes
 from cupyx.scipy.special import erf
 from pyscf import lib, gto
 from gpu4pyscf import scf
-from gpu4pyscf.solvent.pcm import PI, switch_h, libsolvent, natm_without_ghost
+from gpu4pyscf.solvent.pcm import PI, switch_h, libsolvent, natm_without_ghost, _use_lowmem
 from gpu4pyscf.solvent.grad.pcm import grad_qv, get_dD_dS, get_dF_dA, get_dSii, grad_switch_h
 from gpu4pyscf.solvent.grad.pcm import left_multiply_dS_offdiagonal
 from gpu4pyscf.lib import logger
@@ -666,10 +666,19 @@ def get_v_dot_d2D_dot_q(d2D, v_left, q_right, natom, gridslice):
 def get_v_dot_d2DT_dot_q(d2D, v_left, q_right, natom, gridslice):
     return get_v_dot_d2D_dot_q(d2D.transpose(0,1,3,2), v_left, q_right, natom, gridslice)
 
+def _check_lowmem_support(pcmobj):
+    '''The Hessian of IEF-PCM and SS(V)PE requires the dense D and S matrices.'''
+    if not pcmobj.if_method_in_CPCM_category and _use_lowmem(pcmobj):
+        raise NotImplementedError(
+            f'PCM Hessian for {pcmobj.method} is not available in lowmem mode '
+            f'(lowmem_intermediate_storage = {pcmobj.lowmem_intermediate_storage!r}). '
+            'Set lowmem_intermediate_storage = False, or use C-PCM or COSMO.')
+
 def analytical_hess_solver(pcmobj, dm, verbose=None):
     if (not pcmobj._intermediates or
         not any(isinstance(x, cupy.ndarray) for x in pcmobj._intermediates.values())):
         pcmobj.build()
+    _check_lowmem_support(pcmobj)
     dm_cache = pcmobj._intermediates.get('dm', None)
     if dm_cache is not None and cupy.linalg.norm(dm_cache - dm) < 1e-10:
         pass
@@ -989,6 +998,7 @@ def analytical_hess_solver(pcmobj, dm, verbose=None):
 
 def get_dqsym_dx_fix_vgrids(pcmobj, atmlst):
     assert pcmobj._intermediates is not None
+    _check_lowmem_support(pcmobj)
 
     gridslice    = pcmobj.surface['gslice_by_atom']
     v_grids      = pcmobj._intermediates['v_grids']
@@ -1176,6 +1186,7 @@ def get_dvgrids(pcmobj, dm, atmlst, intopt_derivative):
     return dV_on_charge_dx
 
 def get_dqsym_dx_fix_K_R(pcmobj, dm, atmlst, intopt_derivative):
+    _check_lowmem_support(pcmobj)
     dV_on_charge_dx = get_dvgrids(pcmobj, dm, atmlst, intopt_derivative)
 
     f_epsilon = pcmobj._intermediates['f_epsilon']
@@ -1211,6 +1222,7 @@ def analytical_grad_vmat(pcmobj, dm, mo_coeff, mo_occ, atmlst=None, verbose=None
     if (not pcmobj._intermediates or
         not any(isinstance(x, cupy.ndarray) for x in pcmobj._intermediates.values())):
         pcmobj.build()
+    _check_lowmem_support(pcmobj)
     dm_cache = pcmobj._intermediates.get('dm', None)
     if dm_cache is not None and cupy.linalg.norm(dm_cache - dm) < 1e-10:
         pass

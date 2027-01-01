@@ -27,7 +27,8 @@ from pyscf.grad import rhf as rhf_grad
 from pyscf.data.elements import is_ghost_atom
 from gpu4pyscf.gto import int3c1e
 from gpu4pyscf.solvent.pcm import (PI, switch_h, libsolvent, left_multiply_S, left_multiply_D,
-                                   atom_coords_without_ghost, atom_charges_without_ghost, natm_without_ghost)
+                                   atom_coords_without_ghost, atom_charges_without_ghost, natm_without_ghost,
+                                   _use_lowmem)
 from gpu4pyscf.gto.int3c1e_ip import int1e_grids_ip1, int1e_grids_ip2
 from gpu4pyscf.lib.cupy_helper import contract
 from gpu4pyscf.lib import logger
@@ -524,7 +525,7 @@ def grad_solver(pcmobj, dm, v_grids = None, v_grids_l = None, q = None):
     if q is None:
         q = pcmobj._intermediates['q']
     f_epsilon = pcmobj._intermediates['f_epsilon']
-    lowmem_mode = getattr(pcmobj, "lowmem_intermediate_storage", False)
+    lowmem_mode = _use_lowmem(pcmobj)
     if (not pcmobj.if_method_in_CPCM_category) and (not lowmem_mode):
         A = pcmobj._intermediates['A']
         D = pcmobj._intermediates['D']

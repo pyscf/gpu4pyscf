@@ -33,7 +33,7 @@ from gpu4pyscf.solvent._solvent_data import solvent_db, resolve_solvent_name
 from gpu4pyscf.gto import int3c1e
 from gpu4pyscf.gto.int3c1e import int1e_grids
 from gpu4pyscf.lib import logger, utils
-from gpu4pyscf.lib.cupy_helper import dist_matrix, load_library
+from gpu4pyscf.lib.cupy_helper import dist_matrix, load_library, get_avail_mem
 from cupyx.scipy.linalg import lu_factor, lu_solve
 from cupyx.scipy.sparse.linalg import LinearOperator, gmres, minres
 
@@ -43,6 +43,11 @@ EPS_WATER = 78.3553
 # Optical (high-frequency) dielectric constant of water, roughly the square of
 # its refractive index. See the QChem manual, the non-equilibrium PCM section.
 EPS_OPTICAL_WATER = 1.78
+
+# With lowmem_intermediate_storage = 'auto', the matrix-free iterative solver is
+# selected when the dense O(ngrids**2) intermediates are estimated to exceed
+# this fraction of the available GPU memory.
+LOWMEM_AUTO_MEM_FRACTION = 0.5
 
 try:
     libsolvent = load_library('libsolvent')
@@ -467,6 +472,53 @@ def left_solve_K_SSVPE(surface, _intermediates, right_vector, conv_tol = 1e-10, 
     solution = solution.reshape(right_vector.shape)
     return solution
 
+def _normalize_lowmem_option(val):
+    '''Validate the value of PCM.lowmem_intermediate_storage.
+
+    Allowed values are True, False (None is treated as False) and 'auto'.
+    '''
+    if isinstance(val, str):
+        if val.lower() == 'auto':
+            return 'auto'
+    elif val is None or isinstance(val, (bool, numpy.bool_)):
+        return bool(val)
+    elif isinstance(val, (int, numpy.integer)) and val in (0, 1):
+        return bool(val)
+    raise ValueError(
+        f"lowmem_intermediate_storage must be True, False or 'auto', got {val!r}")
+
+def _use_lowmem(pcmobj):
+    '''Whether the matrix-free (lowmem) solver is used for pcmobj.
+
+    An explicit True/False setting is returned as is. For 'auto', the decision
+    made in PCM.build() is returned, so that the energy, gradient, Hessian and
+    TDSCF code paths consistently work with the intermediates that were built.
+
+    Note: for 'auto', if the decision has not been made yet (PCM.build() has
+    not been called since the last reset()), this function calls
+    pcmobj.build(), which generates the surface and the intermediates.
+    '''
+    flag = getattr(pcmobj, 'lowmem_intermediate_storage', False)
+    if not (isinstance(flag, str) and flag == 'auto'):
+        return bool(flag)
+    resolved = getattr(pcmobj, '_lowmem_resolved', None)
+    if resolved is None:
+        pcmobj.build()
+        resolved = pcmobj._lowmem_resolved
+    return resolved
+
+def estimate_dense_intermediate_bytes(method, ngrids):
+    '''Estimated peak GPU memory (in bytes) of the dense PCM intermediates.
+
+    C-PCM and COSMO hold S and the lu_factor workspace. IEF-PCM and SS(V)PE
+    additionally hold D and K.
+    '''
+    if method.upper() in ['C-PCM', 'CPCM', 'COSMO']:
+        nmat = 2
+    else:
+        nmat = 4
+    return nmat * ngrids * ngrids * 8
+
 def from_cpu(method):
     out = lib.to_gpu(method, out=PCM(method.mol))
     out.reset()
@@ -509,7 +561,12 @@ class PCM(lib.StreamObject):
         self.r_probe = 0.0
         self.radii_table = None
         self.lebedev_order = 29
+        # True: matrix-free iterative solver, nothing of size O(ngrids**2) is stored.
+        # False: dense matrices and LU factorization of K.
+        # 'auto': choose lowmem mode if the dense intermediates do not fit
+        # comfortably in the available GPU memory (decided in build()).
         self.lowmem_intermediate_storage = False
+        self._lowmem_resolved = None
         self.eps = None
         self.solvent = solvent or ''
         self.surface_discretization_method = "SWIG"
@@ -530,9 +587,17 @@ class PCM(lib.StreamObject):
     def __setattr__(self, key, val):
         if key == 'solvent':
             val = self._set_solvent(val)
+        elif key == 'lowmem_intermediate_storage':
+            val = _normalize_lowmem_option(val)
+            old = self.__dict__.get(key, None)
         super().__setattr__(key, val)
         if key in ('solvent', 'eps', 'eps_optical'):
             self.reset()
+        elif key == 'lowmem_intermediate_storage':
+            # The intermediates (and the 'auto' decision) were built for the
+            # previous setting. Rebuild them for the new one on next use.
+            if '_intermediates' in self.__dict__ and val != old:
+                self.reset()
 
     def _set_solvent(self, solvent):
         return resolve_solvent_name(solvent)
@@ -575,10 +640,41 @@ class PCM(lib.StreamObject):
         logger.info(self, 'frozen = %s'       , self.frozen)
         logger.info(self, 'equilibrium_solvation = %s', self.equilibrium_solvation)
         logger.debug2(self, 'radii_table %s', self.radii_table)
-        if getattr(self, "lowmem_intermediate_storage", False):
+        lowmem = self.lowmem_intermediate_storage
+        if lowmem == 'auto':
+            lowmem = getattr(self, '_lowmem_resolved', None)
+            if lowmem is None:
+                logger.info(self, 'lowmem_intermediate_storage = auto '
+                            '(decided in build() based on the available GPU memory)')
+            else:
+                logger.info(self, 'lowmem_intermediate_storage = auto (resolved to %s)', lowmem)
+        if lowmem:
             logger.info(self, 'running in lowmem PCM mode, nothing with size O(ngrids**2) is stored')
             logger.info(self, 'Iterative inversion convergence tolerance for K^-1 = %s', self.conv_tol)
         return self
+
+    def _resolve_lowmem(self):
+        '''Decide whether the lowmem solver is used for the current surface.'''
+        flag = self.lowmem_intermediate_storage
+        if flag != 'auto':
+            return bool(flag)
+        ngrids = self.surface['grid_coords'].shape[0]
+        dense_bytes = estimate_dense_intermediate_bytes(self.method, ngrids)
+        avail_mem = get_avail_mem()
+        use_lowmem = dense_bytes > LOWMEM_AUTO_MEM_FRACTION * avail_mem
+        if use_lowmem:
+            logger.info(self, 'lowmem_intermediate_storage = auto: dense %s intermediates '
+                        'for %d surface grids require ~%.2f GB, more than %g of the '
+                        'available GPU memory (%.2f GB). Switching to lowmem PCM mode '
+                        '(matrix-free iterative solver).',
+                        self.method, ngrids, dense_bytes/1e9, LOWMEM_AUTO_MEM_FRACTION,
+                        avail_mem/1e9)
+        else:
+            logger.debug(self, 'lowmem_intermediate_storage = auto: dense %s intermediates '
+                         'for %d surface grids require ~%.2f GB, available GPU memory '
+                         '%.2f GB. Using dense PCM mode.',
+                         self.method, ngrids, dense_bytes/1e9, avail_mem/1e9)
+        return use_lowmem
 
     def build(self, ng=None):
         if self.radii_table is None:
@@ -605,7 +701,8 @@ class PCM(lib.StreamObject):
         else:
             raise RuntimeError(f"Unknown implicit solvent model: {self.method}")
 
-        if not getattr(self, "lowmem_intermediate_storage", False):
+        self._lowmem_resolved = self._resolve_lowmem()
+        if not self._lowmem_resolved:
             if self.method.upper() in ['C-PCM', 'CPCM', 'COSMO']:
                 _, S = get_D_S(self.surface, with_S = True, with_D = False)
                 K = S
@@ -617,6 +714,7 @@ class PCM(lib.StreamObject):
                 DA = D*A
                 DAS = cupy.dot(DA, S)
                 K = S - f_epsilon/(2.0*PI) * DAS
+                DA = DAS = None
                 # R = -f_epsilon * (cupy.eye(K.shape[0]) - 1.0/(2.0*PI)*DA)
             elif self.method.upper() == 'SS(V)PE':
                 _, A = get_F_A(self.surface)
@@ -624,6 +722,7 @@ class PCM(lib.StreamObject):
                 DA = D*A
                 DAS = cupy.dot(DA, S)
                 K = S - f_epsilon/(4.0*PI) * (DAS + DAS.T)
+                DA = DAS = None
                 # R = -f_epsilon * (cupy.eye(K.shape[0]) - 1.0/(2.0*PI)*DA)
             else:
                 raise RuntimeError(f"Unknown implicit solvent model: {self.method}")
@@ -809,6 +908,7 @@ class PCM(lib.StreamObject):
         if mol is not None:
             self.mol = mol
         self._intermediates = None
+        self._lowmem_resolved = None
         self.surface = None
         self.intopt = None
         self.e = None
@@ -850,7 +950,7 @@ class PCM(lib.StreamObject):
             return -f_epsilon * right_vector
         else:
             # R = -f_epsilon * (cupy.eye(K.shape[0]) - 1.0/(2.0*PI)*DA)
-            if not getattr(self, "lowmem_intermediate_storage", False):
+            if not _use_lowmem(self):
                 A = self._intermediates['A']
                 D = self._intermediates['D']
                 DA = D*A
@@ -869,7 +969,7 @@ class PCM(lib.StreamObject):
 
     def left_solve_K(self, right_vector, K_transpose = False):
         ''' K^{-1} @ right_vector '''
-        if not getattr(self, "lowmem_intermediate_storage", False):
+        if not _use_lowmem(self):
             K_LU       = self._intermediates['K_LU']
             K_LU_pivot = self._intermediates['K_LU_pivot']
             return lu_solve((K_LU, K_LU_pivot), right_vector, trans = K_transpose, overwrite_b = False, check_finite = False)
