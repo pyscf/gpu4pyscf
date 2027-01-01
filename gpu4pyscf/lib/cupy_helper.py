@@ -82,15 +82,24 @@ def print_mem_info():
     return msg
 
 def get_avail_mem(exclude_memory_pool=False):
-    if exclude_memory_pool:
+    '''Estimate the current device's available memory in bytes.
+
+    With exclude_memory_pool=True, the physical budget is the free memory
+    reported by the driver. Otherwise it also includes unused pool blocks.
+    In both cases, only live pool allocations reduce the headroom under
+    an active limit because CuPy can reuse or release idle blocks.
+    '''
+    mempool = cupy.get_default_memory_pool()
+    limit = mempool.get_limit()
+    if exclude_memory_pool and limit == 0:
         return cupy.cuda.runtime.memGetInfo()[0]
 
-    mempool = cupy.get_default_memory_pool()
     used_mem = mempool.used_bytes()
-    total_mem = mempool.total_bytes()
-    # get memGetInfo() is slow
-    mem_avail = cupy.cuda.runtime.memGetInfo()[0]
-    return mem_avail + total_mem - used_mem
+    cached_mem = 0 if exclude_memory_pool else mempool.total_bytes() - used_mem
+    mem_avail = cupy.cuda.runtime.memGetInfo()[0] + cached_mem
+    if limit > 0:
+        mem_avail = min(mem_avail, max(0, limit - used_mem))
+    return mem_avail
 
 def concatenate(array_list):
     ''' Concatenate axis=0 only
