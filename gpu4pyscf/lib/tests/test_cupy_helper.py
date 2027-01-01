@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 import numpy as np
 import numpy
 import cupy
@@ -50,6 +51,38 @@ def cart2sph_cutensor(t, axis=0, ang=1, out=None):
     return t_sph.reshape(out_shape)
 
 class KnownValues(unittest.TestCase):
+    def _check_get_avail_mem(self, limit, expected, expected_excluding_pool):
+        with mock.patch.object(cupy_helper, 'cupy') as mock_cupy:
+            mock_cupy.cuda.runtime.memGetInfo.return_value = (800, 2000)
+            mempool = mock_cupy.get_default_memory_pool.return_value
+            mempool.total_bytes.return_value = 600
+            mempool.used_bytes.return_value = 200
+            mempool.get_limit.return_value = limit
+
+            self.assertEqual(cupy_helper.get_avail_mem(), expected)
+            self.assertEqual(cupy_helper.get_avail_mem(exclude_memory_pool=True),
+                             expected_excluding_pool)
+
+    def test_get_avail_mem_unlimited_pool(self):
+        self._check_get_avail_mem(0, 1200, 800)
+
+    def test_get_avail_mem_tight_pool_limit(self):
+        self._check_get_avail_mem(700, 500, 500)
+
+    def test_get_avail_mem_loose_pool_limit(self):
+        self._check_get_avail_mem(1600, 1200, 800)
+
+    def test_get_avail_mem_pool_limit_between_the_two_physical_budgets(self):
+        self._check_get_avail_mem(1100, 900, 800)
+
+    def test_get_avail_mem_cached_blocks_fill_the_pool(self):
+        self._check_get_avail_mem(600, 400, 400)
+
+    def test_get_avail_mem_live_allocations_at_or_above_limit(self):
+        for limit in (200, 100):
+            with self.subTest(limit=limit):
+                self._check_get_avail_mem(limit, 0, 0)
+
     def test_take_last2d(self):
         n = 3
         count = 4
